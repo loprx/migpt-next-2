@@ -79,8 +79,10 @@ docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运�
 **第 1 步：拉取镜像**
 
 ```shell
-docker pull ghcr.io/loprx/migpt-next-2:latest
+docker pull ghcr.io/loprx/migpt-next-2:edge
 ```
+
+> 标签说明：`:edge` 是手动构建的最新版本（当前可用）；发过 `v` 开头的版本 tag 之后才会出现 `:latest` 和 `:1.2.3` 这类版本号标签。
 
 **第 2 步：运行**
 
@@ -95,7 +97,7 @@ docker run -d --restart=always \
   -e OPENAI_API_KEY="你的模型 API Key" \
   -e OPENAI_MODEL="模型名或接入点" \
   -e API_TOKEN="自定一个调用口令" \
-  ghcr.io/loprx/migpt-next-2:latest
+  ghcr.io/loprx/migpt-next-2:edge
 ```
 
 各参数的含义：
@@ -127,15 +129,11 @@ curl -X POST http://localhost:3000/ask \
   -d '{"text":"今天有什么新闻"}'
 ```
 
-**可用版本**：`:latest`（最新）、`:1.2.3`（具体版本号）、`:edge`（手动构建的最新测试版）。
+**可用版本**：`:edge`（手动构建的最新版，现在就能用）、`:sha-xxxxxxxx`（某次提交的构建）、`:latest` 和 `:1.2.3`（打完 `v` tag 发布后才有）。
 
-> 🇨🇳 **国内网络说明**：`ghcr.io` 在部分地区直连较慢或超时。若拉取卡住，可换用 DaoCloud 镜像站（实测能拉到同一镜像，内容和官方一致）：
+> 🇨🇳 **国内网络说明**：`ghcr.io` 在部分地区直连较慢或超时，拉取时可能需要开代理或给 Docker 配加速。
 >
-> ```shell
-> docker pull ghcr.m.daocloud.io/loprx/migpt-next-2:latest
-> ```
->
-> 注意镜像站只做加速、不保证长期可用；若它也失效，建议用下面的「自己发布镜像」把镜像发到阿里云 ACR 等国内仓库。
+> 公共镜像站（如 `ghcr.m.daocloud.io`）只同步部分知名仓库，**本仓库的镜像实测拉不到**，所以这里只给官方地址。如果你在国内拉取困难，建议用下面的「自己发布镜像」把镜像发布到阿里云 ACR 等国内仓库，或自己给 Docker 配好代理。
 
 ### 自己发布镜像
 
