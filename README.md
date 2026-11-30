@@ -139,7 +139,7 @@ curl -X POST http://localhost:3000/ask \
 
 如果你 Fork 了本仓库、想发布到自己的账号下：
 
-1. 仓库 **Settings → Actions → General → Workflow permissions** 选 **Read and write permissions**（默认是只读，不改会推送失败）；
+1. 不用改仓库设置。workflow 里已经声明了 `permissions: packages: write`，仓库默认的只读权限不影响它推送镜像（本仓库实测在默认 `read` 下构建推送成功）。
 2. 打 tag 推送即可触发构建：
 
    ```shell
@@ -147,7 +147,7 @@ curl -X POST http://localhost:3000/ask \
    ```
 
    也可以到 **Actions → Publish Docker image → Run workflow** 手动构建一次（默认标签 `edge`）。
-3. 首次发布后镜像默认是**私有**的，别人拉不到。到个人主页 **Packages → 该镜像 → Package settings → Change visibility → Public** 改成公开。
+3. 镜像默认对外公开（本仓库已用匿名拉取验证过）。如果你的 Fork 发布后别人拉不到，到个人主页 **Packages → 该镜像 → Package settings → Change visibility → Public** 改成公开。
 
 镜像地址规则：`ghcr.io/<你的GitHub用户名>/migpt-next-2:<标签>`（ghcr 要求用户名和仓库名全小写）。
 
