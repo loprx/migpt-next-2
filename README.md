@@ -70,6 +70,91 @@ docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运�
 
 > 💡 想让它联网回答实时问题？在 `config.js` 里把 `openai.webSearch.enabled` 设为 `true` 即可。
 
+## 直接用现成镜像（不用自己构建）
+
+本仓库已配置 GitHub Actions：推送版本 tag 后自动构建 **多架构镜像（amd64 + arm64）** 并发布到 GitHub 容器仓库。**你不需要装 Node.js，也不需要 `pnpm build`**，装好 Docker 拉下来就能跑。
+
+发布的是 **HTTP API 服务版**镜像：配置全部通过环境变量注入，对外提供 `/health`、`/say`、`/ask` 三个接口，适合给其他程序（Home Assistant、自建脚本、智能体）调用。
+
+**第 1 步：拉取镜像**
+
+```shell
+docker pull ghcr.io/loprx/migpt-next-2:latest
+```
+
+**第 2 步：运行**
+
+```shell
+docker run -d --restart=always \
+  -p 3000:3000 \
+  -v migpt-data:/data \
+  -e MI_USER_ID="你的小米ID" \
+  -e MI_PASSWORD="你的小米密码" \
+  -e MI_DID="小爱音箱在米家里显示的名字" \
+  -e OPENAI_BASE_URL="https://ark.cn-beijing.volces.com/api/v3" \
+  -e OPENAI_API_KEY="你的模型 API Key" \
+  -e OPENAI_MODEL="模型名或接入点" \
+  -e API_TOKEN="自定一个调用口令" \
+  ghcr.io/loprx/migpt-next-2:latest
+```
+
+各参数的含义：
+- `-v migpt-data:/data`：保存小米登录凭证缓存，重启后不用重新登录（**建议保留**）；
+- `API_TOKEN`：调用 `/say`、`/ask` 时需要带 `Authorization: Bearer <口令>`；不设则不鉴权，公网部署务必设一个；
+- 想用 `passToken` 登录（密码登录触发安全验证时）：去掉 `MI_USER_ID` / `MI_PASSWORD`，改传 `-e MI_PASS_TOKEN="..."`。
+
+**第 3 步：确认它在正常工作**
+
+```shell
+curl http://localhost:3000/health
+```
+
+返回 `{"ok":true,...}` 表示音箱通道已连上。如果凭据没给全，服务**不会崩溃**，而是照常启动并在 `missingEnv` 里列出缺哪些变量——照着补 `-e` 重启即可。
+
+**第 4 步：调用接口**
+
+```shell
+# 让音箱直接说一段话
+curl -X POST http://localhost:3000/say \
+  -H "Authorization: Bearer 你的API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"该睡觉啦"}'
+
+# 问一句，模型回答后由音箱播出来（speak:false 则只返回文字不播报）
+curl -X POST http://localhost:3000/ask \
+  -H "Authorization: Bearer 你的API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"今天有什么新闻"}'
+```
+
+**可用版本**：`:latest`（最新）、`:1.2.3`（具体版本号）、`:edge`（手动构建的最新测试版）。
+
+> 🇨🇳 **国内网络说明**：`ghcr.io` 在部分地区直连较慢或超时。若拉取卡住，可换用 DaoCloud 镜像站（实测能拉到同一镜像，内容和官方一致）：
+>
+> ```shell
+> docker pull ghcr.m.daocloud.io/loprx/migpt-next-2:latest
+> ```
+>
+> 注意镜像站只做加速、不保证长期可用；若它也失效，建议用下面的「自己发布镜像」把镜像发到阿里云 ACR 等国内仓库。
+
+### 自己发布镜像
+
+如果你 Fork 了本仓库、想发布到自己的账号下：
+
+1. 仓库 **Settings → Actions → General → Workflow permissions** 选 **Read and write permissions**（默认是只读，不改会推送失败）；
+2. 打 tag 推送即可触发构建：
+
+   ```shell
+   git tag v1.2.3 && git push origin v1.2.3
+   ```
+
+   也可以到 **Actions → Publish Docker image → Run workflow** 手动构建一次（默认标签 `edge`）。
+3. 首次发布后镜像默认是**私有**的，别人拉不到。到个人主页 **Packages → 该镜像 → Package settings → Change visibility → Public** 改成公开。
+
+镜像地址规则：`ghcr.io/<你的GitHub用户名>/migpt-next-2:<标签>`（ghcr 要求用户名和仓库名全小写）。
+
+想发到阿里云 ACR 等国内仓库，改 `.github/workflows/docker-publish.yml` 顶部的 `REGISTRY` / `IMAGE_NAME` 两个变量，并把登录步骤换成该仓库的用户名密码 secret 即可。
+
 ## 其他部署方式
 
 **本项目以 Docker 部署为主**，Windows / macOS / Linux / NAS 通用。如果你不想用 Docker，也有以下方式：

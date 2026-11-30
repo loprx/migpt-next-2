@@ -1,3 +1,4 @@
-# build_image 每次构建都会从 Dockerfile.migpt 重新生成的注入副本，不纳入版本管理
+# build_image 每次构建都会重新生成的注入副本，不纳入版本管理
+# （CI 用的 Dockerfile 已移到 docker/，与 Sealos 部署文件无关）
 Dockerfile.migpt-next-2
 Dockerfile.*-next-2

@@ -1,0 +1,93 @@
+name: Publish Docker image
+
+# 发布规则：
+#   - 推送 v 开头的 tag（如 v1.2.3）→ 发布 1.2.3 / 1.2 / latest
+#   - 在 Actions 页面手动 Run workflow   → 发布 edge（或用输入的 tag 名）
+# 镜像地址：ghcr.io/<owner>/<repo>
+# 多架构：linux/amd64（PC / x86 服务器）+ linux/arm64（Apple 芯片 / 群晖、飞牛等 NAS）
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '本次手动构建的镜像标签'
+        required: false
+        default: 'edge'
+
+env:
+  REGISTRY: ghcr.io
+  # 想换成阿里云 ACR 只需改这两行：
+  #   REGISTRY: registry.cn-hangzhou.aliyuncs.com
+  #   IMAGE_NAME: <你的命名空间>/migpt-next
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 计算镜像名（ghcr 要求全小写）
+        run: echo "IMAGE=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_ENV"
+
+      - name: 生成镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=${{ github.event.inputs.tag || 'edge' }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=sha,format=short,prefix=sha-
+          labels: |
+            org.opencontainers.image.title=MiGPT-Next 增强版
+            org.opencontainers.image.description=让小爱音箱接入大模型，并对外提供 HTTP API
+
+      - name: 登录镜像仓库
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 准备 QEMU（构建 arm64 需要）
+        uses: docker/setup-qemu-action@v3
+
+      - name: 准备 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 构建并推送
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # 关闭 attestation：部分第三方镜像站同步不了带 attestation 的清单
+          provenance: false
+          sbom: false
+
+      - name: 输出结果
+        run: |
+          echo "### 镜像已发布" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
