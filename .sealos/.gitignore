@@ -1,0 +1,3 @@
+# build_image 每次构建都会从 Dockerfile.migpt 重新生成的注入副本，不纳入版本管理
+Dockerfile.migpt-next-2
+Dockerfile.*-next-2

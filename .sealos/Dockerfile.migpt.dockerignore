@@ -1,0 +1,18 @@
+**/node_modules
+**/dist
+.turbo
+.git
+.github
+.vscode
+.changeset
+docs
+tests
+*.log
+.env
+.env.*
+.DS_Store
+*.pem
+.vercel
+
+# Deployment files are read separately by the builder, never copied into the image.
+.sealos
