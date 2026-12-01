@@ -40,8 +40,14 @@ export type OpenAIConfig = DeepPartial<{
    */
   webSearch: {
     enabled: boolean;
-    /** `hybrid` 先本地判断时效性，`auto` 则每次都交给模型判断。 */
-    strategy: 'auto' | 'hybrid';
+    /**
+     * 谁来决定「要不要搜」：
+     * - `rule`：只认关键词规则，命中就搜（最确定，0ms 决策，但换个说法就漏）。
+     * - `tools`：只交给模型，同轮挂 `web_search` 工具由它自己决定（能懂换说法，但可能误判）。
+     * - `hybrid`：规则命中就强制搜；没命中再交给模型兜底（推荐）。
+     * - `auto`：每次都搜，不做判断。
+     */
+    strategy: 'auto' | 'hybrid' | 'rule' | 'tools';
     /**
      * 联网方式：
      * - `exa`：调 Exa 搜索 API（需 EXA_API_KEY），自带正文抽取，最稳。
@@ -49,6 +55,13 @@ export type OpenAIConfig = DeepPartial<{
      * - `responses`：交给服务商的 Responses API + `web_search` 工具（需服务商支持）。
      */
     provider: 'exa' | 'local' | 'responses';
+    /**
+     * 运行时读取的外部规则文件（JSON）路径。
+     *
+     * 留空则用内置的 `web-search-rules.json`。指向一个挂载进容器的 JSON 即可
+     * 在部署后调整关键词，不用重新构建镜像。
+     */
+    rulesFile: string;
     /** `provider: exa` 时的搜索参数。 */
     exa: {
       apiKey: string;
@@ -87,6 +100,7 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     enabled: false,
     strategy: 'hybrid',
     provider: 'local',
+    rulesFile: '',
     exa: {
       apiKey: '',
       endpoint: 'https://api.exa.ai/search',
