@@ -64,6 +64,39 @@ test('detects only questions that need fresh information', () => {
   );
 });
 
+test('does not search for local actions that merely contain time words', () => {
+  const shouldUseWebSearch = OpenAIModule.shouldUseWebSearch;
+
+  // 「明天 / 现在」等时效词容易把本地操作误判成需要联网：
+  // 定闹钟、问几点这类问题的答案来自本机，联网只会搜到「如何设置闹钟」的教程。
+  const localOnly = [
+    '定一个明天早上六点钟的闹钟',
+    '明天早上六点叫我起床',
+    '帮我定个今晚十点的提醒',
+    '取消明天早上的闹钟',
+    '设个三分钟计时器',
+    '现在几点了',
+    '今天几号',
+    '把音量调到50',
+    '暂停播放',
+  ];
+  for (const content of localOnly) {
+    assert.equal(shouldUseWebSearch?.([{ role: 'user', content }]), false, content);
+  }
+
+  // 真正需要外部信息的仍要联网，排除规则不能误伤
+  const needsSearch = [
+    '今天有什么新闻',
+    '明天天气怎么样',
+    '现在茅台股价多少',
+    '明天限行吗',
+    '联网查一下茅台股价',
+  ];
+  for (const content of needsSearch) {
+    assert.equal(shouldUseWebSearch?.([{ role: 'user', content }]), true, content);
+  }
+});
+
 test('parses sources and removes URLs from text spoken by the speaker', () => {
   const parse = OpenAIModule.parseWebSearchResponse;
   assert.equal(typeof parse, 'function');
@@ -100,7 +133,7 @@ test('parses sources and removes URLs from text spoken by the speaker', () => {
 });
 
 test('lets Responses API decide whether web search is needed', async () => {
-  const messages = [{ role: 'user', content: '今天 AI 圈有什么大事' }];
+  const messages = [{ role: 'user', content: 'AI 圈有什么新闻' }];
   const calls = useFakeClient({
     response: {
       output_text: '这是联网后的回答',

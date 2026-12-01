@@ -37,6 +37,22 @@ function resolveSearchProvider(): 'exa' | 'local' | 'responses' {
   return env('EXA_API_KEY') ? 'exa' : 'local';
 }
 
+/**
+ * 决定「要不要搜」的策略。
+ *
+ * - `rule`：只认关键词白名单，命中才搜（最确定，但换个说法就漏）
+ * - `tools`：全交给模型判断（能懂换说法，但可能误判）
+ * - `hybrid`：规则命中就强制搜，没命中再问模型（默认，兼顾召回和覆盖）
+ * - `auto`：每次都搜
+ */
+function resolveSearchStrategy(): 'auto' | 'hybrid' | 'rule' | 'tools' {
+  const explicit = env('WEB_SEARCH_STRATEGY')?.toLowerCase();
+  if (explicit === 'auto' || explicit === 'hybrid' || explicit === 'rule' || explicit === 'tools') {
+    return explicit;
+  }
+  return 'hybrid';
+}
+
 export const kPort = Number(env('PORT') ?? 3000);
 export const kApiToken = env('API_TOKEN');
 
@@ -104,10 +120,13 @@ export function createConfig(): MiGPTConfig {
       enableProxy: envBool('OPENAI_ENABLE_PROXY', false),
       webSearch: {
         enabled: envBool('WEB_SEARCH_ENABLED', false),
-        strategy: 'hybrid',
+        // 决定「要不要搜」：hybrid（规则强制 + 模型兜底，默认）/ rule / tools / auto
+        strategy: resolveSearchStrategy(),
         // 联网方式：exa（Exa 搜索 API，最稳）/ local（抓必应页面）/ responses（服务商自带）。
         // 默认 local；配置了 EXA_API_KEY 就自动优先用 exa。
         provider: resolveSearchProvider(),
+        // 外部规则文件：挂载一份 JSON 到容器里并指向它，改关键词就不用重建镜像。
+        rulesFile: env('WEB_SEARCH_RULES_FILE') ?? '',
         exa: {
           apiKey: env('EXA_API_KEY') ?? '',
           endpoint: env('EXA_ENDPOINT') ?? 'https://api.exa.ai/search',
