@@ -1,0 +1,94 @@
+name: PR Check
+
+# 依据：docs/release-rules.md §4 §10
+# 校验四件事：
+#   1. PR 标题符合 <type>(<scope>): <subject>
+#   2. PR 带有恰好一个 release 标签（release:major / minor / patch / skip-changelog）
+#   3. biome 检查通过
+#   4. build 与 test 通过（测试 import 的是 packages/*/dist/，必须先 build）
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title-and-label:
+    name: 标题与标签
+    runs-on: ubuntu-latest
+    steps:
+      - name: 校验 PR 标题格式
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          echo "标题: $TITLE"
+          if ! printf '%s' "$TITLE" | grep -Eq '^(feat|fix|docs|refactor|test|chore|ci|perf|style|build)(\([a-z0-9_-]+\))?: .+'; then
+            echo "::error::PR 标题不符合规范，应形如 feat(openai): 联网搜索支持双后端"
+            echo "允许的 type: feat fix docs refactor test chore ci perf style build"
+            exit 1
+          fi
+
+      - name: 校验 release 标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          LABELS=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '.labels[].name')
+          echo "现有标签: $(echo "$LABELS" | tr '\n' ' ')"
+
+          REL=$(echo "$LABELS" | grep -cE '^release:(major|minor|patch)$' || true)
+          SKIP=$(echo "$LABELS" | grep -cx 'skip-changelog' || true)
+
+          if [ "$SKIP" -ge 1 ] && [ "$REL" -ge 1 ]; then
+            echo "::error::skip-changelog 与 release:* 不能同时存在"
+            exit 1
+          fi
+          if [ "$SKIP" -eq 0 ] && [ "$REL" -eq 0 ]; then
+            echo "::error::缺少发布标签，请打上 release:major / release:minor / release:patch 之一，或 skip-changelog"
+            exit 1
+          fi
+          if [ "$REL" -gt 1 ]; then
+            echo "::warning::同时打了多个 release:* 标签，发布时取最高档"
+          fi
+          echo "标签校验通过（release:* 共 $REL 个，skip-changelog 共 $SKIP 个）"
+
+  build-and-test:
+    name: 构建与测试
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+        env:
+          CI: 'true'
+
+      - name: biome 检查
+        run: npx @biomejs/biome check packages tests
+
+      - name: 构建
+        run: pnpm build
+
+      - name: 测试
+        run: node --test tests/*.test.mjs

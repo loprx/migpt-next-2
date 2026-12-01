@@ -4,7 +4,7 @@
   "scripts": {
     "build": "turbo run build",
     "postinstall": "[ -n \"$CI\" ] || lefthook install",
-    "publish-packages": "changeset version && turbo run build && changeset publish && git push --follow-tags"
+    "publish-packages": "echo '已停用：发布走 GitHub Actions 的 Release workflow（见 docs/release-rules.md）。changeset publish 会尝试发布上游 @mi-gpt/* 的 npm 包名，禁止运行。' && exit 1"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
