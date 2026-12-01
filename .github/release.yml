@@ -1,0 +1,19 @@
+# 更新日志分组规则（由 release workflow 调 releases/generate-notes 时使用）
+# 依据：docs/release-rules.md §3 §10
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+  categories:
+    - title: 破坏性变更
+      labels:
+        - release:major
+    - title: 新功能
+      labels:
+        - release:minor
+    - title: 修复
+      labels:
+        - release:patch
+    - title: 其他变更
+      labels:
+        - '*'

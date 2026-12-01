@@ -1,0 +1,300 @@
+name: Release
+
+# 依据：docs/release-rules.md §3 §5 §9
+#
+# 它做什么：
+#   收集基线之后合并的 PR → 按 release:* 标签算版本号 →
+#   生成分组更新日志 → 创建 GitHub Release 与 v 标签 → 直接调用镜像发布
+#
+# 为什么直接调用 docker-publish 而不是靠 tag 触发：
+#   GITHUB_TOKEN 产生的 push 不会触发新 workflow（GitHub 防递归），
+#   靠 push: tags: v* 会断链，所以用 workflow_call 在同一 run 内闭环。
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '手动指定版本号（不带 v，如 0.2.0）。留空则按 PR 标签自动计算'
+        required: false
+        default: ''
+      baseline:
+        description: '对比基线 tag（留空则取最新的 v* 标签）'
+        required: false
+        default: ''
+      dry_run:
+        description: '只计算并打印，不创建 tag / Release，不触发镜像构建'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: 计算版本与更新日志
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      major_minor: ${{ steps.ver.outputs.major_minor }}
+      tag: ${{ steps.ver.outputs.tag }}
+      should_release: ${{ steps.ver.outputs.should_release }}
+      baseline: ${{ steps.base.outputs.baseline }}
+      notes: ${{ steps.notes.outputs.body }}
+    steps:
+      - name: 检出代码（含完整历史与标签）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 拉取全部标签
+        run: git fetch --tags --force
+
+      - name: 确定对比基线
+        id: base
+        env:
+          INPUT_BASELINE: ${{ github.event.inputs.baseline }}
+        run: |
+          if [ -n "$INPUT_BASELINE" ]; then
+            BASE="$INPUT_BASELINE"
+          else
+            BASE=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          fi
+
+          if [ -z "$BASE" ]; then
+            echo "::error::没有可用的对比基线。首次发版请先建一个不以 v 开头的基线标签，例如："
+            echo "::error::  git tag baseline-20261130 main && git push origin baseline-20261130"
+            echo "::error::理由：否则会把 fork 继承的全部上游历史算成本次变更（docs/release-rules.md §9）"
+            exit 1
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/$BASE" >/dev/null; then
+            echo "::error::基线标签 $BASE 不存在（generate-notes 要求它是真实存在的 tag）"
+            exit 1
+          fi
+
+          echo "baseline=$BASE" >> "$GITHUB_OUTPUT"
+          echo "基线: $BASE ($(git log -1 --format=%cI "$BASE"))"
+
+      - name: 收集基线之后的已合并 PR
+        id: prs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ steps.base.outputs.baseline }}
+        run: |
+          BASE_DATE=$(git log -1 --format=%cI "refs/tags/$BASE")
+          echo "基线时间: $BASE_DATE"
+
+          gh pr list --repo "$REPO" --state merged --base main --limit 200 \
+            --json number,title,mergedAt,labels > /tmp/all_prs.json
+
+          python3 - "$BASE_DATE" <<'PY'
+          import json, os, sys
+
+          base_date = sys.argv[1]
+          prs = json.load(open('/tmp/all_prs.json'))
+          picked = [p for p in prs if p.get('mergedAt') and p['mergedAt'] > base_date]
+          picked.sort(key=lambda p: p['mergedAt'])
+
+          REL = ('release:major', 'release:minor', 'release:patch')
+
+          def rel_labels(p):
+              return [l['name'] for l in p['labels'] if l['name'] in REL]
+
+          def is_skip(p):
+              return any(l['name'] == 'skip-changelog' for l in p['labels'])
+
+          lines, unlabeled = [], []
+          for p in picked:
+              tags = rel_labels(p)
+              if is_skip(p):
+                  lines.append(f"  #{p['number']} [skip-changelog] {p['title']}")
+              elif tags:
+                  lines.append(f"  #{p['number']} [{','.join(tags)}] {p['title']}")
+              else:
+                  lines.append(f"  #{p['number']} [无标签] {p['title']}")
+                  unlabeled.append(str(p['number']))
+
+          print("基线之后合并的 PR：")
+          print("\n".join(lines) if lines else "  (无)")
+
+          with open('/tmp/collected.json', 'w') as f:
+              json.dump(picked, f)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"count={len(picked)}\n")
+              f.write(f"unlabeled={','.join(unlabeled)}\n")
+          PY
+
+          UNLABELED=$(grep '^unlabeled=' "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2-)
+          if [ -n "$UNLABELED" ]; then
+            echo "::error::以下 PR 既没有 release:* 也没有 skip-changelog 标签，无法归入发布：#$UNLABELED"
+            echo "::error::请补标签后重新触发（docs/release-rules.md §3）"
+            exit 1
+          fi
+
+      - name: 计算版本号
+        id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          python3 <<'PY'
+          import json, os, re, subprocess
+
+          picked = json.load(open('/tmp/collected.json'))
+          REL = ('release:major', 'release:minor', 'release:patch')
+          order = {'major': 3, 'minor': 2, 'patch': 1}
+
+          def bump_of(p):
+              names = [l['name'] for l in p['labels']]
+              for n in REL:
+                  if n in names:
+                      return n.split(':')[1]
+              return None
+
+          bumps = [b for b in (bump_of(p) for p in picked) if b]
+          top = max(bumps, key=lambda b: order[b]) if bumps else None
+
+          input_version = os.environ.get('INPUT_VERSION', '').strip().lstrip('v')
+          if input_version:
+              cur = input_version
+          else:
+              tags = subprocess.run(['git', 'tag', '-l', 'v*', '--sort=-v:refname'],
+                                    capture_output=True, text=True).stdout.split()
+              cur = tags[0].lstrip('v') if tags else \
+                  json.load(open('packages/server/package.json'))['version']
+
+          if not re.fullmatch(r'\d+\.\d+\.\d+', cur):
+              print(f"::error::无法确定当前版本号（得到 '{cur}'），请用 version 输入指定")
+              raise SystemExit(1)
+
+          out = {}
+          if input_version:
+              new = cur
+              out['should_release'] = 'true'
+              print(f"使用手动指定版本：{new}")
+          elif top is None:
+              new = cur
+              out['should_release'] = 'false'
+              print("::warning::基线之后没有带 release:* 标签的 PR，没有需要发布的内容")
+          else:
+              major, minor, patch = map(int, cur.split('.'))
+              if top == 'major':
+                  major, minor, patch = major + 1, 0, 0
+              elif top == 'minor':
+                  minor, patch = minor + 1, 0
+              else:
+                  patch += 1
+              new = f"{major}.{minor}.{patch}"
+              out['should_release'] = 'true'
+              print(f"当前版本 {cur} + 最高档位 {top} → {new}")
+
+          parts = new.split('.')
+          out['version'] = new
+          out['major_minor'] = f"{parts[0]}.{parts[1]}"
+          out['tag'] = f"v{new}"
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              for k, v in out.items():
+                  f.write(f"{k}={v}\n")
+          PY
+
+      - name: 生成分组更新日志
+        id: notes
+        if: steps.ver.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          BASE: ${{ steps.base.outputs.baseline }}
+        run: |
+          # generate-notes 读仓库的 .github/release.yml 做分组与排除
+          gh api --method POST "repos/$REPO/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish=main \
+            -f previous_tag_name="$BASE" \
+            --jq .body > /tmp/notes.md
+
+          if [ ! -s /tmp/notes.md ]; then
+            echo "（本次发布无可列出的条目）" > /tmp/notes.md
+          fi
+
+          echo "----- 更新日志预览 -----"
+          cat /tmp/notes.md
+
+          # 用分隔符写入 job output，供 release job 复用（/tmp 不跨 job）
+          {
+            echo 'body<<__NOTES_EOF__'
+            cat /tmp/notes.md
+            echo '__NOTES_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 汇总
+        run: |
+          {
+            echo "### 发布预览"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 基线 | \`${{ steps.base.outputs.baseline }}\` |"
+            echo "| 收集 PR 数 | ${{ steps.prs.outputs.count }} |"
+            echo "| 版本 | \`${{ steps.ver.outputs.version }}\` |"
+            echo "| 标签 | \`${{ steps.ver.outputs.tag }}\` |"
+            echo "| 是否发布 | ${{ steps.ver.outputs.should_release }} |"
+            echo "| dry_run | ${{ github.event.inputs.dry_run }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: 创建 Release 与标签
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true' && github.event.inputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 防止标签被复用
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          git fetch --tags --force
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::标签 $TAG 已存在，禁止移动或复用（docs/release-rules.md §11）"
+            exit 1
+          fi
+
+      - name: 创建 Release 与标签
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NOTES: ${{ needs.prepare.outputs.notes }}
+        run: |
+          printf '%s\n' "$NOTES" > /tmp/notes.md
+          gh release create "$TAG" \
+            --repo "$REPO" \
+            --target main \
+            --title "MiGPT-Next 增强版 $VERSION" \
+            --notes-file /tmp/notes.md
+
+  publish:
+    name: 构建并发布镜像
+    needs: [prepare, release]
+    if: needs.prepare.outputs.should_release == 'true' && github.event.inputs.dry_run != 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      version_major_minor: ${{ needs.prepare.outputs.major_minor }}

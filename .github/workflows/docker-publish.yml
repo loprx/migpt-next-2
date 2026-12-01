@@ -1,10 +1,15 @@
 name: Publish Docker image
 
-# 发布规则：
-#   - 推送 v 开头的 tag（如 v1.2.3）→ 发布 1.2.3 / 1.2 / latest
-#   - 在 Actions 页面手动 Run workflow   → 发布 edge（或用输入的 tag 名）
+# 依据：docs/release-rules.md §2 §5 §6 §7
+#
+# 三种触发方式：
+#   1. push v* tag            → 由 release.yml 之外的途径手工推 tag 时兜底
+#   2. workflow_dispatch      → 手动快测，产出 edge / 自定义标签
+#   3. workflow_call          → 由 release.yml 在同一个 run 内直接调用
+#                               （GITHUB_TOKEN 推的 tag 不会触发 push 事件，故必须直调）
+#
 # 镜像地址：ghcr.io/<owner>/<repo>
-# 多架构：linux/amd64（PC / x86 服务器）+ linux/arm64（Apple 芯片 / 群晖、飞牛等 NAS）
+# 多架构：linux/amd64 + linux/arm64
 
 on:
   push:
@@ -13,15 +18,23 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '本次手动构建的镜像标签'
+        description: '本次手动构建的镜像标签（快测用；禁止填 latest）'
         required: false
         default: 'edge'
+  workflow_call:
+    inputs:
+      version:
+        description: '正式发布版本号，不带 v 前缀，如 0.2.0'
+        required: true
+        type: string
+      version_major_minor:
+        description: '主次版本号，如 0.2'
+        required: false
+        type: string
+        default: ''
 
 env:
   REGISTRY: ghcr.io
-  # 想换成阿里云 ACR 只需改这两行：
-  #   REGISTRY: registry.cn-hangzhou.aliyuncs.com
-  #   IMAGE_NAME: <你的命名空间>/migpt-next
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
@@ -34,6 +47,17 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+
+      - name: 拒绝用 latest 做快测（规则 §7）
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG_INPUT: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "$TAG_INPUT" = "latest" ]; then
+            echo "::error::禁止手动发布 latest。latest 只由正式发布流程更新（docs/release-rules.md §7）"
+            echo "快测请留空（产出 edge + sha-xxx）或填一个唯一标签，如 dev-20261201-1530"
+            exit 1
+          fi
 
       - name: 计算镜像名（ghcr 要求全小写）
         run: echo "IMAGE=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_ENV"
@@ -48,6 +72,9 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=${{ github.event.inputs.tag || 'edge' }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_call' }}
+            type=raw,value=${{ inputs.version_major_minor }},enable=${{ github.event_name == 'workflow_call' && inputs.version_major_minor != '' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_call' }}
             type=sha,format=short,prefix=sha-
           labels: |
             org.opencontainers.image.title=MiGPT-Next 增强版
