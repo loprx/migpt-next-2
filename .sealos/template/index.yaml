@@ -59,13 +59,75 @@ spec:
       type: string
       default: ''
       required: false
+    web_search_enabled:
+      description: 是否启用联网搜索（true/false）。开启但未填 Exa Key 时自动用本地抓取必应
+      type: string
+      default: 'true'
+      required: false
+    exa_api_key:
+      description: Exa 联网搜索 API Key（可选；留空则联网搜索回落到本地抓取，无需此值）
+      type: string
+      default: ''
+      required: false
+    exa_limit:
+      description: 每次联网搜索返回的结果条数
+      type: string
+      default: '4'
+      required: false
+    web_search_strategy:
+      description: 谁决定要不要搜 —— rule（只认关键词）/ hybrid（规则命中就搜，否则问模型）/ tools（全交给模型）/ auto（每次都搜）
+      type: string
+      default: hybrid
+      required: false
+    image_tag:
+      description: 镜像标签，完整地址为 harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:<tag>。填 GitHub Release 产出的版本号或 Sealos 构建的时间戳
+      type: string
+      default: '20261130-115208'
+      required: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ${{ defaults.app_name }}-web-search-rules
+  labels:
+    app: ${{ defaults.app_name }}-api
+    cloud.sealos.io/app-deploy-manager: ${{ defaults.app_name }}-api
+data:
+  web-search-rules.json: |
+    {
+      "_comment": "联网搜索触发规则。改这份文件后重启应用即可生效，不需要重新构建镜像。留空数组（[]）等于关闭该类判断。",
+      "_about": "判断只看关键词，不做语义猜测。宁可漏搜（用户可以说「联网查一下」），也不要把「定闹钟」「现在几点」误判成需要联网。",
+      "matchCurrentYear": true,
+      "explicit": {
+        "_comment": "显式要求联网：前缀 {0,6} 字内出现动词，或直接命中短语。",
+        "prefixes": ["联网", "上网", "网上", "互联网"],
+        "verbs": ["查", "搜", "搜索"],
+        "phrases": ["查一下", "查下", "搜一下", "搜下", "搜索一下", "网上查查"]
+      },
+      "keywords": [
+        "新闻", "资讯", "动态", "热搜", "热点", "天气", "气温", "空气质量",
+        "价格", "多少钱", "股价", "股票", "行情", "汇率", "利率", "金价",
+        "油价", "票价", "比分", "赛程", "战绩", "排名", "榜单", "政策",
+        "法规", "规定", "版本", "更新", "发布", "上线", "开售", "发售",
+        "库存", "营业时间", "开放时间", "航班", "高铁", "列车", "路况", "限行"
+      ],
+      "roles": {
+        "_comment": "易变职位：titles 与 questions 组合成立即视为需要联网。",
+        "titles": [
+          "总统", "总理", "首相", "主席", "ceo", "首席执行官",
+          "负责人", "领导人", "市长", "省长", "部长", "教皇"
+        ],
+        "questions": ["是谁", "叫什么", "哪位"],
+        "prefixQuestions": ["谁是"]
+      }
+    }
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: ${{ defaults.app_name }}-api
   annotations:
-    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:20261130-094706
+    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:${{ inputs.image_tag }}
     deploy.cloud.sealos.io/minReplicas: '1'
     deploy.cloud.sealos.io/maxReplicas: '1'
   labels:
@@ -87,9 +149,13 @@ spec:
       terminationGracePeriodSeconds: 10
       imagePullSecrets:
       - name: harbor-registry-cred-hp-ns-pqlrtlvc
+      volumes:
+      - name: web-search-rules
+        configMap:
+          name: ${{ defaults.app_name }}-web-search-rules
       containers:
       - name: ${{ defaults.app_name }}-api
-        image: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:20261130-094706
+        image: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:${{ inputs.image_tag }}
         imagePullPolicy: IfNotPresent
         env:
         - name: API_TOKEN
@@ -110,6 +176,16 @@ spec:
           value: ${{ inputs.openai_model }}
         - name: PORT
           value: '3000'
+        - name: WEB_SEARCH_ENABLED
+          value: ${{ inputs.web_search_enabled }}
+        - name: EXA_API_KEY
+          value: ${{ inputs.exa_api_key }}
+        - name: EXA_LIMIT
+          value: ${{ inputs.exa_limit }}
+        - name: WEB_SEARCH_STRATEGY
+          value: ${{ inputs.web_search_strategy }}
+        - name: WEB_SEARCH_RULES_FILE
+          value: /etc/migpt/web-search-rules.json
         resources:
           requests:
             cpu: 20m
@@ -123,6 +199,9 @@ spec:
         volumeMounts:
         - name: vn-data
           mountPath: /data
+        - name: web-search-rules
+          mountPath: /etc/migpt
+          readOnly: true
   volumeClaimTemplates:
   - metadata:
       annotations:
