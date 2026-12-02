@@ -5,8 +5,11 @@ import {
   getMIoT,
   getMiNA,
 } from '@mi-gpt/miot';
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { assert } from './utils.js';
+
+const log = createLogger('next');
 
 export type MiServiceConfig = _MiServiceConfig;
 
@@ -33,18 +36,14 @@ class _MiService {
 
     if (debug) {
       const device: any = this.MiOT!.account?.device;
-      console.debug(
-        '🐛 设备信息：',
-        jsonEncode(
-          {
-            name: device?.name,
-            desc: device?.desc,
-            model: device?.model,
-            rom: device?.extra?.fw_version,
-          },
-          { prettier: true },
-        ),
-      );
+      log.debug('设备信息', {
+        device: jsonEncode({
+          name: device?.name,
+          desc: device?.desc,
+          model: device?.model,
+          rom: device?.extra?.fw_version,
+        }),
+      });
     }
   }
 }

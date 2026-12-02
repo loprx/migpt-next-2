@@ -56,12 +56,26 @@ export type OpenAIConfig = DeepPartial<{
      */
     provider: 'exa' | 'local' | 'responses';
     /**
-     * 运行时读取的外部规则文件（JSON）路径。
+     * 运行时读取的外部意图规则文件路径。
      *
-     * 留空则用内置的 `web-search-rules.json`。指向一个挂载进容器的 JSON 即可
-     * 在部署后调整关键词，不用重新构建镜像。
+     * 留空则用内置的 `intent.yaml`（编译进产物，随镜像走）。指向一个挂载进
+     * 容器的 **YAML 文件**（`.yaml` / `.yml`）即可在部署后调整关键词与设施词表，
+     * 不用重新构建镜像。
+     *
+     * 只认 YAML：指向 `.json` 时会报告格式不受支持并回落到内置词表，不读其内容。
+     * 这是硬切换，没有「JSON 也能用」的兼容分支——两份配置各写一种格式，
+     * 运维得记两套写法，比不支持更麻烦。
      */
     rulesFile: string;
+    /**
+     * 用户所在地区，比如「重庆」。
+     *
+     * 只对本地型问题（天气、限行、油价…）生效：搜索词前会补上这个地名，
+     * 否则搜「今天天气」回来的是随机的某个城市。查询里已经写了地名就不重复补。
+     *
+     * 留空表示不做任何补充。地区名写宽一点（「重庆」而不是「渝北区」）命中率更高。
+     */
+    location: string;
     /** `provider: exa` 时的搜索参数。 */
     exa: {
       apiKey: string;
@@ -80,6 +94,63 @@ export type OpenAIConfig = DeepPartial<{
     };
     /** Responses 或搜索失败时，普通模型回答前的提示。 */
     fallbackNotice: string;
+    /**
+     * 真正发起联网搜索前先播报的一句提示语。
+     *
+     * 只在确实要搜索时出现（规则命中或模型判定需要），不搜索不会播。
+     * 留空则不播报任何提示。
+     */
+    notice: string;
+  };
+  /**
+   * 高德地点搜索。
+   *
+   * 和 `webSearch` 完全独立：自己的开关、自己的 Key。关掉联网搜索不影响它，
+   * 反过来也一样。默认关闭，并且必须配了服务端 Key 才可用。
+   */
+  amap: {
+    enabled: boolean;
+    /** 高德 Web 服务 Key（服务端注入，不进镜像、不进 ConfigMap） */
+    apiKey: string;
+    /**
+     * 音箱所在坐标，高德坐标系（GCJ-02），`经度,纬度`。
+     *
+     * 只用于「附近」类查询的中心点；没配就让工具追问，绝不拿模型生成的坐标兜底。
+     */
+    deviceLocation: string;
+    /** 地点搜索接口地址（text / around 共用域名） */
+    endpoint: string;
+    /** 地理编码接口地址，用于把「合肥南站」解析成坐标 */
+    geocodeEndpoint: string;
+    /**
+     * 驾车路径规划接口地址（v5 `direction/driving`）。
+     *
+     * 和 `endpoint` 分开：地点搜索在 `/v5/place` 下，路径规划在 `/v5/direction` 下，
+     * 拼字符串省不了事，改一个还会顺手改坏另一个。
+     */
+    directionEndpoint: string;
+    /**
+     * 公共交通路径规划接口地址（v5 `direction/transit/integrated`）。
+     *
+     * 它和驾车不是同一份响应结构：公交返回的是 `transits[].segments[]`
+     * （地铁/公交/火车/步行分段），所以单独一项，便于单独替换。
+     */
+    transitEndpoint: string;
+    /**
+     * 逆地理编码接口地址（v3 `geocode/regeo`）。
+     *
+     * 公共交通必须带 `city1`/`city2`（只认城市编码，不认城市名），而音箱坐标
+     * 本身没有城市编码——「去机场怎么坐车」这种没说起点的问法就靠它补上。
+     */
+    regeoEndpoint: string;
+    /** 单次请求超时（毫秒） */
+    timeout: number;
+    /** 最多播报几条结果 */
+    maxResults: number;
+    /** 周边查询半径（米） */
+    radius: number;
+    /** 真正查地图前先播的一句提示语，留空则不播 */
+    notice: string;
   };
   /**
    * 扩展配置
@@ -101,6 +172,7 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     strategy: 'hybrid',
     provider: 'local',
     rulesFile: '',
+    location: '',
     exa: {
       apiKey: '',
       endpoint: 'https://api.exa.ai/search',
@@ -117,6 +189,21 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     },
     fallbackNotice: '联网搜索暂时不可用，以下内容可能不是最新。',
+    notice: '我去搜索一下，请稍等。',
+  },
+  amap: {
+    enabled: false,
+    apiKey: '',
+    deviceLocation: '',
+    endpoint: 'https://restapi.amap.com/v5/place',
+    geocodeEndpoint: 'https://restapi.amap.com/v3/geocode/geo',
+    directionEndpoint: 'https://restapi.amap.com/v5/direction/driving',
+    transitEndpoint: 'https://restapi.amap.com/v5/direction/transit/integrated',
+    regeoEndpoint: 'https://restapi.amap.com/v3/geocode/regeo',
+    timeout: 8000,
+    maxResults: 2,
+    radius: 3000,
+    notice: '我查一下地图，请稍等。',
   },
   extra: {
     clientOptions: {},

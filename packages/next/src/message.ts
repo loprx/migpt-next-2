@@ -1,8 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { IMessage } from '@mi-gpt/chat';
 import { firstOf, lastOf, sleep } from '@mi-gpt/utils';
+import { createLogger } from '@mi-gpt/utils/log';
 import { extractNativeAnswer } from './native-answer.js';
 import { MiService } from './service.js';
+
+const log = createLogger('next');
+
+/** 记住已经打过日志的消息 id 的上限，够覆盖一次连续对话即可 */
+const kLoggedIdsLimit = 200;
 
 interface ConversationRecord {
   answers: Array<{
@@ -28,6 +34,8 @@ interface MiMessageManagerOptions {
 export class MiMessageManager {
   private _lastQueryMsg?: IMessage;
   private _tempQueryMsgs: IMessage[] = [];
+  /** 已经记过日志的消息 id：保证每句用户消息在日志里只出现一条，不刷屏 */
+  private _loggedIds = new Set<string>();
   private readonly _getConversations: NonNullable<MiMessageManagerOptions['getConversations']>;
   private readonly _sleep: NonNullable<MiMessageManagerOptions['sleep']>;
   private readonly _pendingPollInterval: number;
@@ -57,6 +65,12 @@ export class MiMessageManager {
       filterAnswer: false,
     });
     this._lastQueryMsg = msgs[0];
+    // 记下起点：之后每句话都要比它新才会被当成新消息，排查「说了话没反应」时
+    // 第一件事就是确认这个游标停在哪。
+    log.info('消息轮询起点已确定', {
+      text: this._lastQueryMsg?.text ?? '(空)',
+      timestamp: this._lastQueryMsg?.timestamp ?? 0,
+    });
     return undefined;
   }
 
@@ -177,6 +191,39 @@ export class MiMessageManager {
     return nextMsg;
   }
 
+  /**
+   * 给小米云端返回的每一条用户消息留痕。
+   *
+   * 同一句话在轮询过程中会被反复拉取（每次都在最新的 N 条里），所以按
+   * requestId 去重，保证「用户说一句 = 日志里一条」，而不是每次轮询刷一遍。
+   * 没有 requestId 的记录退回用「时间 + 文本」当键。
+   *
+   * 只记录文字，不记录任何凭据；正文交给 logger 按 `log.maxField` 截断。
+   */
+  private _logUserMessages(records: ConversationRecord[]) {
+    for (const record of records) {
+      const text = typeof record?.query === 'string' ? record.query : '';
+      if (!text.trim()) continue;
+
+      const key = record.requestId ?? `${record.time}:${text}`;
+      if (this._loggedIds.has(key)) continue;
+      this._loggedIds.add(key);
+
+      // 集合无限增长会随运行时长泄漏，到上限就丢掉最早的那批
+      if (this._loggedIds.size > kLoggedIdsLimit) {
+        const oldest = this._loggedIds.values().next().value;
+        if (oldest !== undefined) this._loggedIds.delete(oldest);
+      }
+
+      const answer = extractNativeAnswer(record);
+      log.info('用户消息', {
+        text,
+        timestamp: record.time,
+        nativeAnswer: answer ? `${answer.type}:${answer.text}` : '(无)',
+      });
+    }
+  }
+
   private async _fetchHistoryMsgs(options?: {
     limit?: number;
     timestamp?: number;
@@ -185,6 +232,13 @@ export class MiMessageManager {
     const filterAnswer = options?.filterAnswer ?? true;
     const conversation = await this._getConversations(options);
     let records = conversation?.records ?? [];
+
+    // 先给「小米云端返回的每一条用户消息」留痕，再谈过滤和判断。
+    // 放在过滤之前是有意为之：被 filterAnswer 筛掉的消息、以及在等待小爱原生
+    // 回答时超时的消息，后面都不会再走到任何一条日志里。用户想知道「我说了话
+    // 到底有没有到服务端」，答案就在这一行。
+    this._logUserMessages(records);
+
     if (filterAnswer) {
       // 过滤有小爱回答的消息
       records = records.filter(

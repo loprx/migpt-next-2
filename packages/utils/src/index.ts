@@ -1,4 +1,7 @@
 import { isEmpty } from './is.js';
+import { createLogger } from './log.js';
+
+const log = createLogger('utils');
 
 export function timestamp() {
   return new Date().getTime();
@@ -9,11 +12,11 @@ export async function sleep(time: number) {
 }
 
 export function println(...v: any[]) {
-  console.log(...v);
+  log.info(v.map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join(' '));
 }
 
 export function printJson(obj: any) {
-  console.log(JSON.stringify(obj, undefined, 4));
+  log.info('输出 JSON', { data: obj });
 }
 
 export function firstOf<T>(items?: T[]) {

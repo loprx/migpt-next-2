@@ -59,6 +59,16 @@ spec:
       type: string
       default: ''
       required: false
+    amap_api_key:
+      description: 高德 Web 服务 Key（可选，填了才能查地点，例如「附近最近的药店在哪」）
+      type: string
+      default: ''
+      required: false
+    amap_device_location:
+      description: 音箱坐标（可选），高德坐标系 GCJ-02，格式「经度,纬度」，例如 117.227239,31.820586
+      type: string
+      default: ''
+      required: false
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -108,6 +118,12 @@ spec:
           value: ${{ inputs.openai_base_url }}
         - name: OPENAI_MODEL
           value: ${{ inputs.openai_model }}
+        - name: AMAP_ENABLED
+          value: 'true'
+        - name: AMAP_API_KEY
+          value: ${{ inputs.amap_api_key }}
+        - name: AMAP_DEVICE_LOCATION
+          value: ${{ inputs.amap_device_location }}
         - name: PORT
           value: '3000'
         resources:

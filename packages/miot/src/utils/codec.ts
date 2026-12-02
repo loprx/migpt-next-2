@@ -1,8 +1,11 @@
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import * as pako from 'pako';
 import type { MiPass } from '../mi/typing.js';
 import { randomNoise, signNonce } from './hash.js';
 import { RC4, rc4Hash } from './rc4.js';
+
+const log = createLogger('miot');
 
 export function encodeBase64(text: string) {
   return Buffer.from(text).toString('base64');
@@ -112,7 +115,7 @@ export function decodeMIoT(
   }
   const res = jsonDecode(decrypted.toString());
   if (!res) {
-    console.error('❌ decodeMIoT failed', error);
+    log.error('decodeMIoT 解析失败', { err: error });
   }
   return Promise.resolve(res);
 }

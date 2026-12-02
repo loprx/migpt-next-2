@@ -30,9 +30,16 @@ export class _ChatBot {
     OpenAI.dispose();
   }
 
-  async chat(msg: IMessage) {
+  async chat(
+    msg: IMessage,
+    options?: {
+      /** 真正发起联网搜索前的回调，用于先播报一句提示语 */
+      onSearchStart?: (query: string) => void | Promise<void>;
+    },
+  ) {
     const answer = await OpenAI.chat({
       requestId: msg.id,
+      onSearchStart: options?.onSearchStart,
       createParams: {
         messages: this._getMessages(msg),
         stream: false,
@@ -54,11 +61,19 @@ export class _ChatBot {
   /**
    * 处理用户消息，返回流式响应
    */
-  async chatWithStream(msg: IMessage, onError?: (error: Error) => Promise<void>) {
+  async chatWithStream(
+    msg: IMessage,
+    onError?: (error: Error) => Promise<void>,
+    options?: {
+      /** 真正发起联网搜索前的回调，用于先播报一句提示语 */
+      onSearchStart?: (query: string) => void | Promise<void>;
+    },
+  ) {
     const stream = new StreamResponse();
 
     OpenAI.chat({
       requestId: msg.id,
+      onSearchStart: options?.onSearchStart,
       createParams: {
         messages: this._getMessages(msg),
         stream: true,

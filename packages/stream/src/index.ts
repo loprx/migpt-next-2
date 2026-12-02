@@ -40,6 +40,11 @@ export class StreamResponse {
     if (this.status !== 'responding') {
       return;
     }
+    // 先累积整段结果（保留原文，不做 emoji 清理）：`result()` / `flush()` /
+    // `cancel()` 都靠它返回。以前这里只喂分句队列、`_result` 恒为空串——
+    // 按句播报的消费方（音箱）走 `read()` 拿分片，所以没暴露；
+    // 要「整段文本」的消费方（/ask）会拿到空，接口因此报「模型没有返回内容」。
+    this._result += _text;
     // 移除不发音字符（emoji）
     const text = removeEmojis(_text);
     if (!text) {

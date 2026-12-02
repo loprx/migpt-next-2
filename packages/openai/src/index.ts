@@ -1,41 +1,61 @@
 import { deepMerge } from '@mi-gpt/utils';
+import { createLogger } from '@mi-gpt/utils/log';
 import type { Prettify } from '@mi-gpt/utils/typing';
 import OpenAIClient from 'openai';
 import type { RequestOptions } from 'openai/core';
 import type { ChatCompletionCreateParamsBase } from 'openai/resources/chat/completions';
 import { ProxyAgent } from 'proxy-agent';
 import { type OpenAIConfig, kDefaultOpenAIConfig } from './config.js';
+import { injectContextText } from './search.js';
 import {
-  type SearchHit,
-  injectSearchContext,
-  latestUserText,
-  searchExa,
-  searchWeb,
-} from './search.js';
+  type AgentTool,
+  type ToolContext,
+  describeRegistry,
+  describeTools,
+  findTool,
+  getAvailableTools,
+  getFacilityWords,
+  isToolReply,
+  matchToolByRule,
+  setFacilityWords,
+} from './tools/index.js';
 import {
-  kWebSearchTool,
+  getWebSearchRules,
+  getWebSearchRulesSource,
+  kDefaultIntentRules,
   loadWebSearchRules,
-  parseToolQuery,
   parseWebSearchResponse,
   setWebSearchRules,
-  shouldUseWebSearch,
 } from './web-search.js';
 
 export {
   compileWebSearchRules,
+  createWebSearchTool,
   getWebSearchRules,
+  getWebSearchRulesSource,
+  kDefaultIntentRules,
   kWebSearchTool,
   loadWebSearchRules,
+  needsLocationContext,
+  normalizeIntentRules,
+  parseIntentRules,
   parseToolQuery,
   parseWebSearchResponse,
   sanitizeWebSearchText,
   setWebSearchRules,
   shouldUseWebSearch,
+  withLocationQuery,
 } from './web-search.js';
-export type { WebSearchResult, WebSearchRules, WebSearchSource } from './web-search.js';
+export type {
+  WebSearchResult,
+  WebSearchRules,
+  WebSearchSource,
+  WordlistSource,
+} from './web-search.js';
 export {
   decodeHtmlEntities,
   formatSearchContext,
+  injectContextText,
   injectSearchContext,
   latestUserText,
   parseBingHtml,
@@ -45,6 +65,69 @@ export {
   stripHtml,
 } from './search.js';
 export type { ExaSearchConfig, LocalSearchConfig, SearchHit } from './search.js';
+export type { AgentTool, ToolContext, ToolOutcome } from './tools/index.js';
+export {
+  applyToolRegistry,
+  describeRegistry,
+  getAgentTools,
+  getAvailableTools,
+  getFacilityWords,
+  kDefaultFacilityWords,
+  kToolImplementations,
+  parseToolRegistry,
+  resetToolRegistry,
+  setFacilityWords,
+  ToolRegistryError,
+} from './tools/index.js';
+
+const log = createLogger('openai');
+
+/**
+ * 内置规则的两个词表大小。
+ *
+ * 启动日志里打出来，是为了让「规则到底生效了没有」一眼可查：线上没挂外部
+ * 文件时，日志里这几个数字就是镜像里那份 `intent.yaml` 的真实内容量。
+ */
+function builtInRuleCounts() {
+  return {
+    source: 'intent.yaml（内置）',
+    freshKeywords: kDefaultIntentRules.keywords?.length ?? 0,
+    localKeywords: kDefaultIntentRules.locationKeywords?.length ?? 0,
+    facilityKeywords: getFacilityWords().length,
+  };
+}
+
+/**
+ * 当前生效词表的来源与条数，供 `/health` 上报。
+ *
+ * 只报条数不够：外部文件恰好和内置条数一样时，看数字分不出「生效了」还是
+ * 「回落了」。`source` 直接说清是哪一份，`rulesFile` 给出实际读到的路径。
+ */
+export function describeWordlists() {
+  const { source, rulesFile } = getWebSearchRulesSource();
+  const rules = getWebSearchRules();
+  return {
+    source,
+    ...(rulesFile ? { rulesFile } : {}),
+    freshKeywords: rules.keywords?.length ?? 0,
+    localKeywords: rules.locationKeywords?.length ?? 0,
+    facilityKeywords: getFacilityWords().length,
+  };
+}
+
+/** 把发给模型的 messages 原样展开，用于核对注入的搜索资料到底是什么 */
+function formatMessagesForLog(messages: any[]): string {
+  return messages
+    .map((message) => {
+      const role = String(message?.role ?? 'unknown');
+      const content =
+        typeof message?.content === 'string'
+          ? message.content
+          : JSON.stringify(message?.content ?? null);
+      return `  ── [${role}] ──\n${content}`;
+    })
+    .join('\n');
+}
 
 class _OpenAI {
   private _client?: OpenAIClient;
@@ -55,6 +138,9 @@ class _OpenAI {
   init(config?: OpenAIConfig) {
     this.config = deepMerge(kDefaultOpenAIConfig, config);
     this._initWebSearchRules();
+    // 启动时把生效的工具清单打出来：线上「某个工具到底注册上了没有」一眼可查，
+    // 不用去翻镜像里的 YAML。
+    log.info('内置工具清单', describeRegistry());
     this._client ??= new OpenAIClient({
       baseURL: this.config.baseURL,
       apiKey: this.config.apiKey,
@@ -66,22 +152,86 @@ class _OpenAI {
   /**
    * 应用联网搜索规则。
    *
-   * 配了 `webSearch.rulesFile` 就从该 JSON 文件读，读不到（文件不在、不是合法
-   * JSON）只告警并保留内置规则；没配就显式恢复内置规则，避免上一次的外部规则
-   * 残留在内存里。这样部署后只改挂载的 JSON 再重启即可调整关键词。
+   * 默认什么都不做：规则随代码走（`web-search.ts` 里由 `intent.yaml` 内联而来）。
+   * 配了 `webSearch.rulesFile` 才去读那个文件（只认 `.yaml` / `.yml`），读不到
+   * 只告警并保留内置规则；没配就显式恢复内置规则，避免上一次的外部规则残留在
+   * 内存里。所以外部文件是「不改镜像调词表」的逃生口，不是必需品。
+   *
+   * 三条失败路径的文案各不相同：格式不对是可以直接改的配置错误，文件不在多半是
+   * 挂载没跟上，语法坏要去看内容——混成一句「读不到」等于让人自己猜。
    */
   private _initWebSearchRules() {
     const rulesFile = this.config.webSearch?.rulesFile;
     if (!rulesFile) {
-      setWebSearchRules(undefined);
+      this._resetRules();
+      log.info('使用内置意图判定规则', builtInRuleCounts());
       return;
     }
-    if (loadWebSearchRules(rulesFile)) {
-      console.log(`🌐 已加载外部联网搜索规则：${rulesFile}`);
-    } else {
-      console.warn(`⚠️ 外部规则文件无法读取，继续使用内置规则：${rulesFile}`);
-      setWebSearchRules(undefined);
+
+    const result = loadWebSearchRules(rulesFile);
+    if (result.ok) {
+      this._applyFacilityWords(getWebSearchRules().facilityKeywords);
+      const rules = getWebSearchRules();
+      log.info('已加载意图判定规则', {
+        rulesFile: result.path,
+        freshKeywords: rules.keywords?.length ?? 0,
+        localKeywords: rules.locationKeywords?.length ?? 0,
+        facilityKeywords: getFacilityWords().length,
+      });
+      return;
     }
+
+    if (result.reason === 'unsupported-format') {
+      log.warn('意图判定规则只认 YAML，该路径已忽略，继续使用内置规则', {
+        rulesFile: result.path,
+        hint: '把文件扩展名改成 .yaml 或 .yml，并同步改挂载点',
+      });
+    } else if (result.reason === 'missing') {
+      log.warn('意图判定规则文件不存在，继续使用内置规则', {
+        rulesFile: result.path,
+        ...(result.legacyFile
+          ? {
+              legacyFile: result.legacyFile,
+              hint: '检测到旧的 JSON 词表，但本版本只读 YAML：把文件改名并同步改挂载点',
+            }
+          : {}),
+      });
+    } else {
+      log.warn('意图判定规则无法解析（语法有误或根节点不是映射），继续使用内置规则', {
+        rulesFile: result.path,
+      });
+    }
+
+    this._resetRules();
+    log.info('使用内置意图判定规则', builtInRuleCounts());
+  }
+
+  /**
+   * 恢复内置词表：联网规则与设施词表都要回到兜底值。
+   *
+   * 两件事分开写在 `_resetRules` 里，是因为「加载失败」和「根本没配」都要走它，
+   * 漏掉一处就会出现「规则回内置了、设施词还留着上一次外部文件的内容」。
+   */
+  private _resetRules() {
+    setWebSearchRules(undefined);
+    setFacilityWords(undefined);
+  }
+
+  /**
+   * 应用外部文件里的设施词表。
+   *
+   * `undefined` 表示文件里没写这一项——此时用兜底清单；写了就整份替换
+   * （包括显式空数组＝关闭设施识别）。结构或规模不合规时 `facilityWordsError`
+   * 有值，按「整项未采纳」告警后同样回落到兜底。
+   */
+  private _applyFacilityWords(words?: string[]) {
+    const error = getWebSearchRules().facilityWordsError;
+    if (error) {
+      log.warn('设施词表未采纳，回落到内置清单', { error });
+      setFacilityWords(undefined);
+      return;
+    }
+    setFacilityWords(words);
   }
 
   dispose() {
@@ -100,10 +250,12 @@ class _OpenAI {
     requestId?: string;
     onStream?: (text: string) => void;
     onError?: (error: Error) => Promise<void>;
+    /** 真正发起联网搜索前的回调：先播一句提示语，再去取资料 */
+    onSearchStart?: (query: string) => void | Promise<void>;
     requestOptions?: Prettify<RequestOptions>;
     createParams: Prettify<Partial<ChatCompletionCreateParamsBase>>;
   }) {
-    const { requestId, onStream, requestOptions, createParams, onError } = options;
+    const { requestId, onStream, requestOptions, createParams, onError, onSearchStart } = options;
 
     let signal: AbortSignal | undefined;
     if (requestId) {
@@ -129,41 +281,209 @@ class _OpenAI {
 
     let fallbackNotice = '';
     const webSearch = this.config.webSearch;
-    const webSearchActive = !params.stream && !!webSearch?.enabled;
     const strategy = webSearch?.strategy ?? 'hybrid';
     const provider = webSearch?.provider ?? 'local';
 
-    // 规则是确定性的：命中就一定搜。实测模型会把「今天天气怎么样」判成不用搜，
-    // 所以凡是关键词白名单能覆盖的，不给模型否决的机会。
-    // 例外是 `tools` 模式——那是「全交给模型」的语义，规则不参与。
-    const ruleHit =
-      webSearchActive &&
-      (strategy === 'auto' ||
-        (strategy !== 'tools' && shouldUseWebSearch(params.messages as any[])));
+    /**
+     * 工具的运行时上下文：配置和地区在这里汇总，工具自己不碰全局状态。
+     *
+     * 地区同时喂给两个工具，但**不依赖联网搜索开关**：关掉搜索后高德照样要知道
+     * 用户在哪个城市（`profile.location` 由配置层传进来）。
+     */
+    const toolCtx: ToolContext = {
+      webSearch,
+      amap: this.config.amap,
+      location: webSearch?.location ?? '',
+      onStart: onSearchStart,
+    };
+
+    /**
+     * 本次请求可用的工具（按 `registry.yaml` 的顺序）。
+     *
+     * 规则匹配、挂给模型的工具列表、按名执行都从这一份集合取——三处共用同一个
+     * 判断，才不会出现「规则还命中着但配置已经关掉」或者「模型选得到、执行时
+     * 找不到」这种半开状态。
+     *
+     * 流式**也要**挂工具：以前这里写 `params.stream ? [] : ...`，等于语音链路
+     * （永远走流式）完全拿不到工具，只能靠规则层命中——而规则层正是那个「补到
+     * 猴年马月也补不完」的东西。实测（pod 内直连供应商）流式与 tool_calls 同轮
+     * 可用：不需要工具时首字 168ms 就是答案，需要工具时流里先出现 tool_calls。
+     */
+    const availableTools = getAvailableTools(toolCtx);
+    const hasTools = availableTools.length > 0;
+    /** 供应商自带的联网搜索只在 `web_search` 本次可用时才走 */
+    const webSearchAvailable = availableTools.some((tool) => tool.name === 'web_search');
+
+    /**
+     * 规则层：本地正则命中就一定用这个工具。
+     *
+     * 实测模型会把「今天天气怎么样」判成不用搜，所以凡是关键词能覆盖的，不给
+     * 模型否决的机会。例外是 `tools` 模式——那是「全交给模型」的语义，规则不参与。
+     * `auto` 是「每次都要搜」，但**先看有没有明确的地点请求**：那类问法交给高德
+     * 才有意义，多余地搜一遍网页既慢又答不对。
+     */
+    const ruleTool = (() => {
+      if (!hasTools || strategy === 'tools') return undefined;
+      const messages = params.messages as any[];
+
+      if (strategy === 'auto') {
+        // 清单顺序本来就保证更具体的工具先命中（地点查询排在搜索前面）
+        const matched = matchToolByRule(messages, toolCtx);
+        if (matched && matched.name !== 'web_search') return matched;
+        // 其余情况沿用原语义：强制用可用的联网搜索
+        return availableTools.find((tool) => tool.name === 'web_search') ?? matched;
+      }
+
+      return matchToolByRule(messages, toolCtx);
+    })();
+    const ruleHit = !!ruleTool;
+
     // 规则没命中时才把决定权交给模型；`rule` 模式下不给模型这个机会。
-    // `responses` 由服务商自己判断，不再叠一层工具探测（见 useResponses）。
+    // `responses` 由服务商自己判断，不再叠一层工具探测——但那条只对**联网搜索可用**
+    // 的部署成立：只开了高德时，没有供应商搜索可依赖，模型仍要能选高德。
     const modelDecides =
-      webSearchActive &&
+      hasTools &&
       !ruleHit &&
-      provider !== 'responses' &&
+      !(webSearchAvailable && provider === 'responses') &&
       (strategy === 'tools' || strategy === 'hybrid');
 
     let requestParams: any = params;
 
-    /** 按 provider 查一次；`responses` 由服务商自己搜，不走这里。 */
-    const searchOnce = async (query: string): Promise<SearchHit[]> => {
-      const text = query.trim();
-      if (!text) return [];
-      return provider === 'exa'
-        ? await searchExa(text, webSearch?.exa)
-        : await searchWeb(text, webSearch?.localSearch);
+    /**
+     * 工具结局有三种，调用方必须分开处理：
+     * - `injected`：拿到资料并拼进了提示词，继续走模型回答；
+     * - `empty`：调了但没拿到可用内容，按原逻辑回退；
+     * - `reply`：工具直接给出播报文本，**不再请求模型**。
+     *
+     * `text` 只在 `reply` 时有值。
+     */
+    type ToolRunResult =
+      | { status: 'injected' }
+      | { status: 'empty' }
+      | { status: 'reply'; text: string };
+
+    const runTool = async (
+      tool: AgentTool,
+      args: Record<string, unknown>,
+      reason: string,
+    ): Promise<ToolRunResult> => {
+      const outcome = await tool.run(args, toolCtx);
+
+      // 直接答复：缺位置、查无结果、服务不可用。这类话不能交给模型，
+      // 它会把「没找到」说成「附近有三家药店」。
+      if (isToolReply(outcome)) {
+        log.info('工具直接给出答复，跳过模型', {
+          tool: tool.name,
+          reason,
+          replyReason: outcome.reason,
+          ...outcome.summary,
+        });
+        return { status: 'reply', text: outcome.text };
+      }
+
+      if (!outcome?.context) {
+        log.info('工具没有返回可用结果，改用普通回答', { tool: tool.name, reason, provider });
+        return { status: 'empty' };
+      }
+
+      log.info('已注入工具结果', { tool: tool.name, reason, ...outcome.summary });
+      requestParams = {
+        ...params,
+        messages: injectContextText(params.messages as any[], outcome.context) as any,
+      };
+      return { status: 'injected' };
+    };
+
+    /** 直接答复的分支共用收尾：清理请求状态，原样返回播报文本 */
+    const finishWithReply = (text: string) => {
+      log.llm('LLM 输出', { content: text, stage: '工具直接答复' });
+      if (requestId) delete this._abortCallbacks[requestId];
+      return text;
+    };
+
+    /**
+     * 同轮流式请求：一次往返里既拿正文也拿工具调用。
+     *
+     * 为什么能同轮（而不是「先探测一轮、再正式一轮」）：pod 内直连线上供应商实测，
+     * 流式响应里 `tool_calls` 与正文可以同轮出现——不需要工具时首个 delta 就是正文
+     * （首字 168ms），需要工具时先吐 `tool_calls` 且正文为空。所以判定成本等于首字
+     * 延迟本身，不必为「要不要搜」单跑一次往返。
+     *
+     * 逐字放行（`options.emit`）是有前提的：一旦已经播出去半句，就不能再改走工具
+     * 路径，否则同一句话会说两遍。实测工具路径的正文恒为空，所以这条前提成立；
+     * 万一确实出现了「先说后调」，调用方按已播报内容收尾并告警。
+     */
+    const streamOnce = async (
+      payload: any,
+      options: { tools?: boolean; emit?: boolean; forceTool?: string },
+    ) => {
+      // `forceTool` 用来保住 `strategy: auto` 的语义（「每次都搜」）：流式下不再由
+      // 规则代劳，就显式点名要哪个工具，否则这条策略会被悄悄降级成「模型自己看着办」。
+      const toolChoice = options.forceTool
+        ? { type: 'function', function: { name: options.forceTool } }
+        : 'auto';
+      const res = await this._client!.chat.completions.create(
+        options.tools
+          ? { ...payload, tools: describeTools(toolCtx), tool_choice: toolChoice }
+          : payload,
+        mergedRequestOptions,
+      );
+
+      let text = '';
+      let emitted = false;
+      const toolCalls: any[] = [];
+
+      for await (const chunk of (res ?? []) as any) {
+        if (signal?.aborted) break;
+        // 绝大多数供应商把增量放在 `delta` 里；少数在流模式下仍回 `message`，
+        // 那种把整段当一段增量处理即可，不必分叉成第二条解析路径。
+        const choice = chunk?.choices?.[0];
+        const delta = choice?.delta ?? choice?.message;
+        if (!delta) continue;
+
+        // 工具调用是分片到达的：id 只来一次，name 和 arguments 靠拼接。
+        if (Array.isArray(delta.tool_calls)) {
+          for (const partial of delta.tool_calls) {
+            const index = typeof partial?.index === 'number' ? partial.index : 0;
+            toolCalls[index] ??= {
+              id: '',
+              type: 'function',
+              function: { name: '', arguments: '' },
+            };
+            const slot = toolCalls[index];
+            if (partial?.id) slot.id = partial.id;
+            if (partial?.function?.name) slot.function.name += partial.function.name;
+            if (partial?.function?.arguments) {
+              slot.function.arguments += partial.function.arguments;
+            }
+          }
+        }
+
+        const piece = typeof delta.content === 'string' ? delta.content : '';
+        // 已经确定这一轮是工具调用：正文不可信（模型在没资料的情况下编），丢掉。
+        if (!piece || toolCalls.length > 0) continue;
+
+        text += piece;
+        if (options.emit && onStream) {
+          emitted = true;
+          onStream(piece);
+        }
+      }
+
+      return { text, toolCalls: toolCalls.filter(Boolean), emitted };
     };
 
     // `responses` 由服务商自己做判断和搜索，一次调用就够。
     // 只在规则命中、或显式要求模型主导（`tools`）时使用：`hybrid` 未命中时
     // 保持「稳定知识直接回答」的语义，不为了联网多付一次调用。
+    //
+    // 流式不走这条：它返回的是一整段文本，没法边生成边播；流式交给下面的
+    // 同轮工具调用处理，供应商侧搜索对语音链路没有额外价值。
     const useResponses =
-      webSearchActive && provider === 'responses' && (ruleHit || strategy === 'tools');
+      !params.stream &&
+      webSearchAvailable &&
+      provider === 'responses' &&
+      (ruleHit || strategy === 'tools');
 
     if (useResponses) {
       try {
@@ -182,12 +502,12 @@ class _OpenAI {
         }
         if (result.searched) {
           if (result.sources.length > 0) {
-            console.log(
-              '🌐 联网来源：',
-              result.sources.map((source) => `${source.title}: ${source.url}`).join('\n'),
-            );
+            log.info('联网来源', {
+              provider,
+              sources: result.sources.map((source) => `${source.title}: ${source.url}`),
+            });
           } else {
-            console.log('🌐 已使用联网搜索');
+            log.info('已使用联网搜索', { provider });
           }
         }
         if (requestId) {
@@ -202,36 +522,102 @@ class _OpenAI {
           return '';
         }
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`❌ 联网搜索异常，将使用普通模型回答：${message}`);
+        log.error('联网搜索异常，将使用普通模型回答', { error: message });
         fallbackNotice = webSearch?.fallbackNotice ?? '';
       }
-    } else if (webSearchActive && provider !== 'responses' && ruleHit) {
-      // 规则强制：先拿到资料，注入提示词再回答，任何 chat-only 模型都能联网。
+    } else if (provider !== 'responses' && ruleTool && (!params.stream || strategy === 'rule')) {
+      /**
+       * 规则强制：先拿到资料，注入提示词再回答，任何 chat-only 模型都能联网。
+       *
+       * 流式默认**不走**这条：规则命中就强制取数，正是「帮我翻译，明天天气怎么样」
+       * 被劫持成天气搜索的原因——关键词只看到「天气」，看不到这是个翻译任务。
+       * 语音链路交给下面的同轮流式判定，由模型结合整句语义决定；规则退到非流式
+       * 路径和显式 `strategy: rule` 上做兜底。
+       */
       try {
-        const hits = await searchOnce(latestUserText(params.messages as any[]));
-        if (hits.length > 0) {
-          console.log(
-            `🌐 已注入 ${hits.length} 条联网搜索结果（${provider}，规则命中）：`,
-            hits.map((hit) => hit.title).join(' | '),
-          );
-          requestParams = {
-            ...params,
-            messages: injectSearchContext(params.messages as any[], hits) as any,
-          };
-        } else {
-          console.log('🌐 联网搜索没有返回结果，改用普通回答');
-        }
+        const args = ruleTool.ruleArgs?.(params.messages as any[], toolCtx) ?? {};
+        const result = await runTool(ruleTool, args, '规则命中');
+        // 工具要用户补位置、或地图服务这次不可用：直接播报，不再问模型。
+        if (result.status === 'reply') return finishWithReply(result.text);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`❌ 联网搜索异常，将使用普通模型回答：${message}`);
+        log.error('工具执行异常，将使用普通模型回答', { tool: ruleTool.name, error: message });
         fallbackNotice = webSearch?.fallbackNotice ?? '';
+      }
+    } else if (params.stream && hasTools && strategy !== 'rule') {
+      /**
+       * 流式同轮工具调用：语音链路走的就是这条。
+       *
+       * 一次请求里让模型自己决定调不调工具——
+       * - 不调：流里的正文边到边播，判定成本等于首字延迟（实测 168ms）；
+       * - 调：流里先出 `tool_calls`、正文为空，执行工具拿到资料后**第二轮**再流式生成。
+       *
+       * 这条分支替代了原来的「先非流式探测一轮、再正式一轮」：旧写法在流式下
+       * 甚至会读不到 `choices`（返回的是异步迭代器），所以以前流式干脆不挂工具。
+       */
+      try {
+        // `auto` 的语义是「每次都要搜」，流式下没有规则代劳，就点名要联网搜索；
+        // 其余策略一律 `auto`，由模型判断。
+        const forceTool = strategy === 'auto' && webSearchAvailable ? 'web_search' : undefined;
+        const first = await streamOnce(params, { tools: true, emit: true, forceTool });
+
+        if (first.toolCalls.length === 0) {
+          log.info('模型判定无需工具，首轮流式内容即答案', { provider });
+          log.llm('LLM 输出', { content: first.text || '(空)', stage: '同轮流式' });
+          // 有正文就直接收工；空正文（供应商偶发）往下走一次普通生成，
+          // 不要把一个空回答交给播报链路。
+          if (first.text) {
+            if (requestId) delete this._abortCallbacks[requestId];
+            return first.text;
+          }
+        }
+
+        // 已经播出去半句就不能再改走工具，否则同一句话会念两遍。
+        // 实测工具路径的正文恒为空，所以这条只是保险。
+        if (first.toolCalls.length > 0 && first.emitted) {
+          log.warn('模型先输出正文又要求调用工具，按已播内容收尾', {
+            tool: first.toolCalls[0]?.function?.name,
+            provider,
+          });
+          if (requestId) delete this._abortCallbacks[requestId];
+          return first.text;
+        }
+
+        const call = first.toolCalls[0];
+        if (call) {
+          const calledName = String(call?.function?.name ?? '');
+          // 和探测路径同一条规矩：只执行**本次可用**集合里的工具
+          const tool = findTool(calledName, toolCtx);
+          if (!tool) {
+            log.info('模型返回的工具不在本次可用清单内，改为直接生成回答', {
+              calledName,
+              available: availableTools.map((item) => item.name),
+              provider,
+            });
+          } else {
+            const parsedArgs = tool.parseArgs?.(String(call?.function?.arguments ?? ''));
+            const args = parsedArgs ?? tool.ruleArgs?.(params.messages as any[], toolCtx) ?? {};
+            const result = await runTool(tool, args, '模型判定需要');
+            // 追问位置、查无结果这类确定性答复优先，不问模型
+            if (result.status === 'reply') return finishWithReply(result.text);
+          }
+        }
+      } catch (error) {
+        if (signal?.aborted) {
+          if (requestId) delete this._abortCallbacks[requestId];
+          return '';
+        }
+        // 这一层只是「问模型要不要工具」。它失败说明不了工具不可用，
+        // 安静回落到普通流式回答。
+        const message = error instanceof Error ? error.message : String(error);
+        log.error('流式工具判定失败，改为直接生成回答', { error: message });
       }
     } else if (modelDecides) {
       // 模型兜底：同轮挂工具由模型自己决定。实测不搜索的请求几乎不增加延迟
       // （平均 1011ms vs 997ms），只有确实要搜的才多跑一轮。
       try {
         const probe = await this._client!.chat.completions.create(
-          { ...params, tools: [kWebSearchTool], tool_choice: 'auto' } as any,
+          { ...params, tools: describeTools(toolCtx), tool_choice: 'auto' } as any,
           mergedRequestOptions,
         );
         const probeMessage = (probe as any)?.choices?.[0]?.message;
@@ -239,30 +625,53 @@ class _OpenAI {
 
         if (toolCalls.length === 0) {
           // 模型判断不需要搜索，这一轮的回答就是最终结果，不再发起第二次调用。
+          log.llm('LLM 输入', {
+            model: params?.model,
+            stage: '首轮工具探测',
+            messages: formatMessagesForLog(params?.messages ?? []),
+          });
+          log.info('模型判定无需联网，直接采用首轮回答', { provider });
+          log.llm('LLM 输出', { content: probeMessage?.content || '(空)' });
           if (requestId) delete this._abortCallbacks[requestId];
           return probeMessage?.content ?? '';
         }
 
-        const query = parseToolQuery(toolCalls[0]) || latestUserText(params.messages as any[]);
-        const hits = await searchOnce(query);
-        if (hits.length > 0) {
-          console.log(
-            `🌐 已注入 ${hits.length} 条联网搜索结果（${provider}，模型判定需要）：`,
-            hits.map((hit) => hit.title).join(' | '),
-          );
-          requestParams = {
-            ...params,
-            messages: injectSearchContext(params.messages as any[], hits) as any,
-          };
-        } else {
-          // 没搜到东西时，第一轮模型已经给过回答就直接用它，别再跑一次一模一样的调用。
+        // 模型自己选了工具：按名字反查实现，参数用它的；解析不出来就回落到用户原话。
+        const call = toolCalls[0];
+        const calledName = String(call?.function?.name ?? '');
+        // 只在**本次可用**的集合里反查：模型返回一个不在清单里（或已被配置关掉）的名字时，
+        // 不执行任何工具，直接走普通回答。以前这里默认回落到 web_search，
+        // 结果「关掉搜索」也能被模型绕过去。
+        const tool = findTool(calledName, toolCtx);
+        if (!tool) {
+          log.info('模型返回的工具不在本次可用清单内，改用普通回答', {
+            calledName,
+            available: availableTools.map((item) => item.name),
+            provider,
+          });
           const fallbackText = String(probeMessage?.content ?? '').trim();
           if (fallbackText) {
-            console.log('🌐 搜索没有返回结果，沿用模型第一轮回答');
+            log.llm('LLM 输出', { content: fallbackText });
             if (requestId) delete this._abortCallbacks[requestId];
             return fallbackText;
           }
-          console.log('🌐 模型判定需要联网，但搜索没有返回结果，改用普通回答');
+        } else {
+          const parsedArgs = tool.parseArgs?.(String(call?.function?.arguments ?? ''));
+          const args = parsedArgs ?? tool.ruleArgs?.(params.messages as any[], toolCtx) ?? {};
+          const result = await runTool(tool, args, '模型判定需要');
+          // 直接答复优先于首轮回答：模型那一轮说的话（可能已经在编地点）不能用。
+          if (result.status === 'reply') return finishWithReply(result.text);
+          if (result.status === 'empty') {
+            // 没搜到东西时，第一轮模型已经给过回答就直接用它，别再跑一次一模一样的调用。
+            const fallbackText = String(probeMessage?.content ?? '').trim();
+            if (fallbackText) {
+              log.info('工具没有返回结果，沿用模型第一轮回答', { tool: tool.name, provider });
+              log.llm('LLM 输出', { content: fallbackText });
+              if (requestId) delete this._abortCallbacks[requestId];
+              return fallbackText;
+            }
+            log.info('模型判定需要调用工具，但工具没有返回结果，改用普通回答', { provider });
+          }
         }
       } catch (error) {
         if (signal?.aborted) {
@@ -272,16 +681,24 @@ class _OpenAI {
         // 这一层只是「问模型要不要搜」。它失败说明不了联网不可用，
         // 所以不加「内容可能不是最新」的提示，安静回落到普通回答。
         const message = error instanceof Error ? error.message : String(error);
-        console.error(`❌ 联网判定失败，直接使用普通回答：${message}`);
+        log.error('工具判定失败，直接使用普通回答', { error: message });
       }
     }
+
+    // 把真正发给模型的完整输入打印出来：这是核对「搜索结果有没有进到提示词」
+    // 以及「模型看到了什么」的唯一可靠依据，日志里必须有。
+    log.llm('LLM 输入', {
+      model: requestParams?.model,
+      stream: Boolean(params.stream),
+      messages: formatMessagesForLog(requestParams?.messages ?? []),
+    });
 
     const res = await this._client!.chat.completions.create(
       requestParams,
       mergedRequestOptions,
     ).catch(async (e) => {
       const message = e instanceof Error ? e.message : String(e);
-      console.error(`❌ LLM 响应异常：${message}`);
+      log.error('LLM 响应异常', { error: message });
       await onError?.(e);
       return null;
     });
@@ -311,6 +728,8 @@ class _OpenAI {
     if (requestId) {
       delete this._abortCallbacks[requestId];
     }
+
+    log.llm('LLM 输出', { content: result || '(空)' });
 
     return result;
   }

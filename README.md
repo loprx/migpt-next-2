@@ -177,6 +177,39 @@ curl -X POST http://localhost:3000/ask \
 - **失败自动降级**：搜索异常时回退普通模型补全，并在回答前拼接 `fallbackNotice` 提示；
 - **TTS 清洗**：播放前移除 Markdown 链接、URL 与引用角标，避免音箱念出网址。
 
+### 2b. 高德地点搜索
+回答「附近最近的药店在哪」「合肥有哪些科技馆」「合肥南站附近有什么药店」这类问题：
+
+- **和联网搜索完全独立**：自己的开关 `amap.enabled` 和 Key，关掉联网搜索照样能查地点，反过来也一样；
+- **三条查询路径**：说了地标就用那个地标查周边；只说「附近」就用配置的音箱坐标查周边；说了城市就按城市查。城市取用户说的，没说明用 `profile.location`；
+- **查不了就直说**：缺位置会追问（绝不拿模型编的坐标去查），查无结果说没找到，接口失败说这次没查成——这三种情况都不会交给模型自由发挥，否则它会把「没找到」说成「附近有三家药店」；
+- **只播报查到的**：最多两个地点，带地址；距离一律说明是直线距离。
+
+启用方式（Key 只走环境变量，不进镜像也不进配置文件）：
+
+```shell
+-e AMAP_ENABLED=true \
+-e AMAP_API_KEY="你的高德 Web 服务 Key" \
+-e AMAP_DEVICE_LOCATION="117.227239,31.820586" \
+```
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `AMAP_ENABLED` | `false` | 开关。没开就等于没有这个功能，老部署行为不变 |
+| `AMAP_API_KEY` | 空 | 高德 **Web 服务** Key（不是 JS API Key）。为空则地点查询不可用 |
+| `AMAP_DEVICE_LOCATION` | 空 | 音箱坐标，高德坐标系（GCJ-02），格式 `经度,纬度`。不配则「附近」类问题会被追问位置 |
+| `AMAP_TIMEOUT_MS` | `8000` | 单次请求超时 |
+| `AMAP_MAX_RESULTS` | `2` | 最多播报几个地点 |
+| `AMAP_RADIUS` | `3000` | 周边搜索半径（米） |
+| `AMAP_NOTICE` | `我查一下地图，请稍等。` | 查地图前播报的提示语，留空则不播 |
+
+配置文件 `app.yaml`（默认 `/etc/migpt/app.yaml`，可用 `CONFIG_FILE` 改路径）里也能写
+`openai.amap.enabled` / `deviceLocation` / `timeoutMs` / `maxResults` / `radius` / `notice`，
+但 **`apiKey` 只认环境变量**——配置文件会被挂成 ConfigMap，谁都能看。
+
+**可用版本**：本功能从含该提交的镜像开始提供——手动构建的 `:edge`、以及对应的 `:sha-xxxxxxxx`。
+基线版本 `v0.1.0` 的镜像里没有这个功能；打下一个 `v` 版本 tag 之后，`:latest` 和该版本号才会有。
+
 ### 3. 保留小爱原生回答（兜底话术混合判断）
 `extractNativeAnswer` 从对话记录中提取小爱已生成的回答（区分 TTS / LLM 两类），经 `metadata.xiaoAIAnswer` 透传给 `onMessage`——该字段**不会发送给大模型**。
 

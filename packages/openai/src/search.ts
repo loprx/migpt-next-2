@@ -279,13 +279,12 @@ export function formatSearchContext(hits: SearchHit[]) {
 }
 
 /**
- * 把搜索结果拼进最后一条用户消息。
+ * 把一段参考资料拼进最后一条用户消息。
  *
  * 不新增 system 消息（部分服务商只允许 system 出现在开头），也不改动原始数组：
  * 返回的是新数组，原消息对象不被修改。
  */
-export function injectSearchContext(messages: any[], hits: SearchHit[]) {
-  const block = formatSearchContext(hits);
+export function injectContextText(messages: any[], block: string) {
   const updated = messages.map((message) => ({ ...message }));
 
   let lastUserIndex = -1;
@@ -308,4 +307,9 @@ export function injectSearchContext(messages: any[], hits: SearchHit[]) {
     content: original ? `${original}\n\n${block}` : block,
   };
   return updated;
+}
+
+/** 把搜索结果拼进最后一条用户消息 */
+export function injectSearchContext(messages: any[], hits: SearchHit[]) {
+  return injectContextText(messages, formatSearchContext(hits));
 }

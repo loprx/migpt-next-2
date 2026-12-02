@@ -1,3 +1,4 @@
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
@@ -6,6 +7,8 @@ import { updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
 
 type MIoTAccount = MiAccount & { device: MIoTDevice };
+
+const log = createLogger('miot');
 
 export class MIoT {
   account: MIoTAccount;
@@ -23,7 +26,7 @@ export class MIoT {
       getHuamiDevices: 0,
     });
     if (Debugger.debug) {
-      console.log('🐛 MIoT 设备列表: ', jsonEncode(devices, { prettier: true }));
+      log.debug('MIoT 设备列表', { devices: jsonEncode(devices) });
     }
     const device = (devices?.list ?? []).find((e: any) =>
       [e.did, e.name, e.mac].includes(account.did),
@@ -73,7 +76,7 @@ export class MIoT {
     }
     if (typeof res.data !== 'string') {
       if (Debugger.debug) {
-        console.error('❌ _callMIoT failed', res);
+        log.debug('_callMIoT 调用失败', { res });
       }
       return undefined;
     }

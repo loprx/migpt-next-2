@@ -1,11 +1,14 @@
 import { sleep } from '@mi-gpt/utils';
 import { isNotEmpty } from '@mi-gpt/utils/is';
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import axios, { type AxiosRequestConfig, type CreateAxiosDefaults } from 'axios';
 import { ProxyAgent } from 'proxy-agent';
 import { getMiService } from '../mi/index.js';
 import type { MiAccount } from '../mi/typing.js';
 import { Debugger } from './debug.js';
+
+const log = createLogger('miot');
 
 const kProxyEnvKeys = [
   'HTTP_PROXY',
@@ -153,7 +156,7 @@ class TokenRefresher {
     let newServiceAccount = undefined;
     for (let i = 0; i < maxRetry; i++) {
       if (Debugger.debug) {
-        console.log(`❌ 登录凭证已过期，正在尝试刷新 Token ${i + 1}`);
+        log.debug('登录凭证已过期，正在尝试刷新 Token', { attempt: i + 1 });
       }
       newServiceAccount = await this.refreshToken(err);
       if (newServiceAccount) {
@@ -166,7 +169,7 @@ class TokenRefresher {
     }
     this.isRefreshing = false;
     if (!newServiceAccount) {
-      console.error('❌ 刷新登录凭证失败，请检查账号密码是否仍然有效。');
+      log.error('刷新登录凭证失败，请检查账号密码是否仍然有效');
     }
     return result;
   }
