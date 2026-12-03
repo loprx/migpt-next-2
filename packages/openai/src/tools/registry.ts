@@ -1,5 +1,6 @@
 import { parse as parseYaml } from 'yaml';
 
+import { marketQuoteTool } from './market-quote.js';
 import { placeSearchTool } from './place-search.js';
 import registryYaml from './registry.yaml';
 import { routeSearchTool } from './route-search.js';
@@ -42,6 +43,7 @@ export const kToolImplementations: AgentTool[] = [
   placeSearchTool,
   routeSearchTool,
   weatherSearchTool,
+  marketQuoteTool,
   webSearchTool,
 ];
 

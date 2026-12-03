@@ -69,6 +69,11 @@ spec:
       type: string
       default: ''
       required: false
+    market_enabled:
+      description: 实时行情（可选，不需要 Key）：填 true 即可回答「现在金价多少」「茅台股价多少」「美元汇率多少」，覆盖 A 股与指数、美股、港股、期货、外盘、贵金属 T+D 与汇率
+      type: string
+      default: 'false'
+      required: false
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -124,6 +129,10 @@ spec:
           value: ${{ inputs.amap_api_key }}
         - name: AMAP_DEVICE_LOCATION
           value: ${{ inputs.amap_device_location }}
+        # 实时行情：接口公开、不需要 Key，所以只由一个开关控制。
+        # 默认 false（行为与升级前一致）；改成 true 就能回答「现在金价多少」这类问题。
+        - name: MARKET_ENABLED
+          value: ${{ inputs.market_enabled }}
         # 查天气前的提示语：默认不播（天气接口约 1 秒返回，与查地图同量级，
         # 早晨连问几天天气会反复听到同一句）。想播就加一项，例如
         # - name: AMAP_WEATHER_NOTICE

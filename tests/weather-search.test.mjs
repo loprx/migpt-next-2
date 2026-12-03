@@ -531,11 +531,10 @@ test('降级三：数据源失败时说明失败，且不含任何气温数值',
 test('注册表：search_weather 登记在 web_search 之前', () => {
   try {
     resetToolRegistry();
-    const names = getAgentTools().map((tool) => tool.name);
-    assert.ok(names.includes('search_weather'), `search_weather 应登记在册，实际是 ${names.join(',')}`);
-    assert.ok(
-      names.indexOf('search_weather') < names.indexOf('web_search'),
-      '天气必须排在通用搜索前面，否则会被 web_search 吃掉',
+    assert.deepEqual(
+      getAgentTools().map((tool) => tool.name),
+      ['search_places', 'search_route', 'search_weather', 'search_quote', 'web_search'],
+      '天气与行情都必须排在通用搜索前面，否则会被 web_search 吃掉',
     );
   } finally {
     resetToolRegistry();

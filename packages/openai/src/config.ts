@@ -167,6 +167,30 @@ export type OpenAIConfig = DeepPartial<{
     weatherNotice: string;
   };
   /**
+   * 实时行情。
+   *
+   * 和 `webSearch`、`amap` 完全独立：自己的开关、**不需要任何 Key**。
+   * 行情有公开结构化接口，让通用搜索去「搜」价格只能搜回陈旧的网页摘要。
+   *
+   * 全部字段都不敏感，所以都能落进配置文件，不像 `amap.apiKey` 那样只能走环境变量。
+   */
+  market: {
+    enabled: boolean;
+    /** 行情接口地址，批量取价时在其后拼 `?list=<code1,code2>` */
+    quoteEndpoint: string;
+    /** 名称检索接口地址，用于把「茅台」这类口语名称解析成交易代码 */
+    suggestEndpoint: string;
+    /**
+     * 请求必须携带的 Referer。
+     *
+     * 接口有防盗链：不带这个头直接返回 403（实测响应体 9 字节），
+     * 不是空串也不报错。做成配置项是为了它改策略时不用等新镜像。
+     */
+    referer: string;
+    /** 单次请求超时（毫秒）。行情实测 0.11-0.39 秒，比地点查询更短 */
+    timeout: number;
+  };
+  /**
    * 扩展配置
    */
   extra: {
@@ -220,6 +244,16 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     radius: 3000,
     notice: '我查一下地图，请稍等。',
     weatherNotice: '',
+  },
+  market: {
+    // 默认关闭：老部署升级后行为完全不变，要行情就显式打开
+    enabled: false,
+    quoteEndpoint: 'https://hq.sinajs.cn/list',
+    suggestEndpoint: 'https://suggest3.sinajs.cn/suggest/',
+    // 接口有防盗链：不带这个头直接 403
+    referer: 'https://finance.sina.com.cn',
+    // 实测 0.11-0.39 秒；查不到比干等 8 秒好
+    timeout: 5000,
   },
   extra: {
     clientOptions: {},

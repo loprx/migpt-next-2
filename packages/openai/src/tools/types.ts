@@ -16,6 +16,13 @@ export interface ToolContext {
    * 关掉地点查询，这也是它独立存在的理由。
    */
   amap?: OpenAIConfig['amap'];
+  /**
+   * `market` 配置段：实时行情。
+   *
+   * 与 `webSearch`、`amap` 都独立：它不需要任何凭据，也不走搜索服务，
+   * 所以关掉联网搜索不该连带关掉行情。
+   */
+  market?: OpenAIConfig['market'];
   /** 用户所在地区，例如「合肥」；空串表示没配 */
   location: string;
   /**

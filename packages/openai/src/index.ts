@@ -293,6 +293,7 @@ class _OpenAI {
     const toolCtx: ToolContext = {
       webSearch,
       amap: this.config.amap,
+      market: this.config.market,
       location: webSearch?.location ?? '',
       onStart: onSearchStart,
     };

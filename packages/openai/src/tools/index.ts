@@ -14,6 +14,28 @@ export {
 } from './registry.js';
 export { formatHitsForLog, webSearchTool } from './web-search.js';
 export {
+  MarketError,
+  aliasCodesOf,
+  buildQuoteUrl,
+  createMarketQuoteTool,
+  decodeGbk,
+  detectQuoteWords,
+  fetchQuotes,
+  formatQuoteContext,
+  hasKnownPrefix,
+  kMaxQuoteCodes,
+  marketQuoteTool,
+  marketReply,
+  parseQuoteFields,
+  parseQuoteResponse,
+  parseSuggestResponse,
+  resolveMarketConfig,
+  resolveQuoteTargets,
+  suggestCodes,
+  unitOf,
+} from './market-quote.js';
+export type { MarketConfig, QuoteItem, QuoteTarget } from './market-quote.js';
+export {
   AmapError,
   buildUrl,
   createPlaceSearchTool,

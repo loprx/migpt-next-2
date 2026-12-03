@@ -62,6 +62,11 @@ const kEnv = {
   amapRadius: 'AMAP_RADIUS',
   amapNotice: 'AMAP_NOTICE',
   amapWeatherNotice: 'AMAP_WEATHER_NOTICE',
+  marketEnabled: 'MARKET_ENABLED',
+  marketQuoteEndpoint: 'MARKET_QUOTE_ENDPOINT',
+  marketSuggestEndpoint: 'MARKET_SUGGEST_ENDPOINT',
+  marketReferer: 'MARKET_REFERER',
+  marketTimeout: 'MARKET_TIMEOUT_MS',
   historyMaxLength: 'HISTORY_MAX_LENGTH',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
@@ -269,6 +274,19 @@ export interface AppSettings {
       /** 查天气前先播的提示语；默认空串（不播） */
       weatherNotice: string;
     };
+    /**
+     * 实时行情：和 `webSearch`、`amap` 完全独立的开关，且**不需要任何 Key**。
+     *
+     * 全部字段都不敏感，所以都能落进配置文件（不像 `amap.apiKey` 只走环境变量）。
+     */
+    market: {
+      enabled: boolean;
+      quoteEndpoint: string;
+      suggestEndpoint: string;
+      /** 防盗链要求的 Referer，不带直接 403 */
+      referer: string;
+      timeout: number;
+    };
   };
   /**
    * 用户所在地区。
@@ -310,6 +328,19 @@ const kDefaultAmapNotice = '我查一下地图，请稍等。';
  * 天气会反复听到同一句提示，比静默等待更烦。想播就配 `AMAP_WEATHER_NOTICE`。
  */
 const kDefaultWeatherNotice = '';
+/**
+ * 行情接口与名称检索地址。
+ *
+ * 写成常量而不是散落在默认值里：`referer` 和这两个地址是一组，改一个通常要知道
+ * 另外两个的存在（接口一旦换域名，Referer 也得跟着换）。
+ */
+const kDefaultMarketQuoteEndpoint = 'https://hq.sinajs.cn/list';
+const kDefaultMarketSuggestEndpoint = 'https://suggest3.sinajs.cn/suggest/';
+/**
+ * 行情接口有防盗链：不带这个 Referer 直接返回 403（实测响应体 9 字节），
+ * 不是空串也不报错，所以它必须是可配的默认值而不是硬编码常量。
+ */
+const kDefaultMarketReferer = 'https://finance.sina.com.cn';
 /**
  * 意图判定声明文件的默认路径。
  *
@@ -448,6 +479,22 @@ export function loadAppSettings(): AppSettings {
           'openai.amap.weatherNotice',
           kDefaultWeatherNotice,
         ),
+      },
+      // 实时行情：默认关闭，不需要任何 Key（接口公开），所以全部字段都能进配置文件
+      market: {
+        enabled: reader.boolean(kEnv.marketEnabled, 'openai.market.enabled', false),
+        quoteEndpoint: reader.string(
+          kEnv.marketQuoteEndpoint,
+          'openai.market.quoteEndpoint',
+          kDefaultMarketQuoteEndpoint,
+        ),
+        suggestEndpoint: reader.string(
+          kEnv.marketSuggestEndpoint,
+          'openai.market.suggestEndpoint',
+          kDefaultMarketSuggestEndpoint,
+        ),
+        referer: reader.string(kEnv.marketReferer, 'openai.market.referer', kDefaultMarketReferer),
+        timeout: reader.number(kEnv.marketTimeout, 'openai.market.timeoutMs', 5000, 1),
       },
     },
     profile: {
@@ -593,6 +640,15 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
         radius: settings.openai.amap.radius,
         notice: settings.openai.amap.notice,
         weatherNotice: settings.openai.amap.weatherNotice,
+      },
+      // 实时行情：不需要 Key，开关独立于联网搜索与高德。
+      // 关掉搜索只留行情时，「现在金价多少」照样能查。
+      market: {
+        enabled: settings.openai.market.enabled,
+        quoteEndpoint: settings.openai.market.quoteEndpoint,
+        suggestEndpoint: settings.openai.market.suggestEndpoint,
+        referer: settings.openai.market.referer,
+        timeout: settings.openai.market.timeout,
       },
       extra: {
         requestOptions: {

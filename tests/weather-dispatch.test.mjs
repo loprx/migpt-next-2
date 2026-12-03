@@ -260,7 +260,8 @@ test('天气工具挂给模型时函数名是 search_weather', async () => {
     await OpenAI.chat({ createParams: { messages: userSays('随便聊聊'), stream: false } });
 
     const offered = (calls.chat[0]?.tools ?? []).map((item) => item.function.name);
-    // 挂给模型的是「本次可用」集合，不是完整注册表，所以这里只列默认开启的工具。
+    // 行情默认关闭（market.enabled=false），所以这里不出现 search_quote——
+    // 挂给模型的是「本次可用」集合，不是完整注册表。
     assert.deepEqual(offered, ['search_places', 'search_route', 'search_weather', 'web_search']);
   } finally {
     restore();
