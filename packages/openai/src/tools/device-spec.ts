@@ -14,10 +14,21 @@ const log = createLogger('openai');
  * 所以「沿用上一次的编号」不是慢一拍的问题，是直接读不出来。
  */
 
-/** 一项属性的位置 */
+/** 一项属性的位置，以及把原始值换算成物理量要乘的系数 */
 export interface MiotProp {
   siid: number;
   piid: number;
+  /**
+   * 原始值 → 物理量的系数。**缺省表示换算方式未确认**：这时只能播报原始读数，
+   * 不许加「瓦」「安」这类单位。
+   *
+   * 这个字段是线上错报换来的。`chuangmi.plug.212a01` 的 `5/6` 规格写着
+   * `unit=watt, format=uint32`、也没有 `value-range`，但固件实际按 0.01 瓦一档
+   * 上报：插座带 10 瓦负载时读到 1087，同一时刻电压 220、电流 5。按 0.01 折回去
+   * 是 10.87 瓦 / 0.05 安，220 × 0.05 ≈ 11 瓦，与米家 App 显示的 10 瓦吻合；
+   * 按 1 折算则是「1087 瓦 / 5 安」，和用户看到的 10 瓦差两个数量级。
+   */
+  scale?: number;
 }
 
 /** 一台设备上我们关心的计量属性 */
@@ -50,30 +61,29 @@ export interface DeviceSpec {
 export const kBuiltinDeviceSpecs: Record<string, DeviceSpec> = {
   'chuangmi.plug.212a01': {
     switch: { siid: 2, piid: 1 },
-    power: { siid: 5, piid: 6 },
-    voltage: { siid: 5, piid: 3 },
-    current: { siid: 5, piid: 2 },
+    // 0.01：这台固件按百分之一瓦/安上报。规格里 `5/6` 写着 `unit=watt, format=uint32`
+    // 且没有 `value-range`，从规格看不出这一步，只能靠实测：带 10 瓦负载时读到 1087、
+    // 电压 220、电流 5；按 0.01 折回是 10.87 瓦 / 0.05 安，220 × 0.05 ≈ 11 瓦，与米家
+    // App 显示的 10 瓦吻合。按 1 折就会播报「1087 瓦」，正是线上错报的那一版。
+    power: { siid: 5, piid: 6, scale: 0.01 },
+    voltage: { siid: 5, piid: 3, scale: 1 },
+    current: { siid: 5, piid: 2, scale: 0.01 },
     energy: { siid: 5, piid: 1 },
-    temperature: { siid: 2, piid: 6 },
+    temperature: { siid: 2, piid: 6, scale: 1 },
     energyUnit: 'unknown',
   },
   'iot.plug.jdls1': {
+    // 这个型号的规格给了 `value-range`，步长就是 1（功率、电压）和 0.01（电流是 float，
+    // 直接给物理量）。所以功率读 2 就是 2 瓦，不需要再折。
     switch: { siid: 2, piid: 1 },
-    power: { siid: 3, piid: 2 },
-    voltage: { siid: 3, piid: 5 },
-    current: { siid: 3, piid: 4 },
-    energy: { siid: 3, piid: 1 },
+    power: { siid: 3, piid: 2, scale: 1 },
+    voltage: { siid: 3, piid: 5, scale: 1 },
+    current: { siid: 3, piid: 4, scale: 1 },
+    energy: { siid: 3, piid: 1, scale: 1 },
     energyUnit: 'kWh',
   },
-  // CP2 系列：功率在独立服务 siid=3，其余计量在 siid=2
-  'cuco.plug.cp2': {
-    switch: { siid: 2, piid: 1 },
-    power: { siid: 3, piid: 2 },
-    voltage: { siid: 2, piid: 3 },
-    current: { siid: 2, piid: 4 },
-    energy: { siid: 2, piid: 2 },
-    energyUnit: 'unknown',
-  },
+  // cuco.plug.cp2 刻意不放进来了：它的换算系数没有实测过，写死一个「大概对」的值
+  // 就是又一次「1087 瓦」。不在表里的型号会去规格库按 `value-range` 推导真实步长。
 };
 
 export interface SpecCatalogOptions {
@@ -137,8 +147,31 @@ interface SpecService {
     unit?: string;
     description?: string;
     access?: string[];
+    format?: string;
+    'value-range'?: number[];
   }>;
   services?: SpecService[];
+}
+
+/**
+ * 从规格属性推出「原始值 → 物理量」的系数。
+ *
+ * MIoT 的约定是 `value-range = [min, max, step]`，**步长就是分辨率**：整数格式
+ * 且 `step=0.01` 时，读到 1087 表示 10.87 瓦。`format=float` 时值本身就是物理量，
+ * 系数为 1。
+ *
+ * 整数格式却又没有 `value-range` 时返回 `undefined`——这类型号的换算方式从规格
+ * 里读不出来，只能如实说「换算未知」，绝不默认成 1。默认 1 正是「1087 瓦」的来源。
+ */
+function scaleOf(property: { format?: string; 'value-range'?: number[] }) {
+  const format = String(property?.format ?? '')
+    .trim()
+    .toLowerCase();
+  if (format === 'float') return 1;
+
+  const range = property?.['value-range'];
+  const step = Array.isArray(range) && range.length >= 3 ? Number(range[2]) : Number.NaN;
+  return Number.isFinite(step) && step > 0 ? step : undefined;
 }
 
 /**
@@ -178,7 +211,9 @@ function collectFromServices(services: SpecService[], out: DeviceSpec) {
         const slot = kUnitToSlot[unit];
         if (!slot) continue;
         if (out[slot]) continue;
-        (out as any)[slot] = { siid, piid };
+        // 换算系数一并带上：拿不到系数时留空，播报端据此**不加单位**。
+        const scale = scaleOf(property);
+        (out as any)[slot] = { siid, piid, ...(scale === undefined ? {} : { scale }) };
         if (slot === 'energy' && unit === 'kwh') out.energyUnit = 'kWh';
       }
     }
