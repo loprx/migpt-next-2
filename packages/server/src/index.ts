@@ -6,7 +6,8 @@ import { MiGPT } from '@mi-gpt/next';
 import { describeWordlists } from '@mi-gpt/openai';
 import { applyLogSettings, createLogger, logConfig } from '@mi-gpt/utils/log';
 
-import { type AppSettings, createConfig, loadAppSettings, missingEnv } from './config.js';
+import { type AppSettings, createConfig, missingEnv } from './config.js';
+import { ConfigStore, ensureSeeded } from './runtime.js';
 
 const log = createLogger('server');
 
@@ -17,6 +18,8 @@ const state = {
   missing: [] as string[],
   /** 配置文件里写错的项（环境变量名或 JSON 路径 + 期望类型） */
   invalid: [] as string[],
+  /** 音箱通道是否已按当前配置启动；决定热加载要不要重建引擎配置 */
+  engineReady: false,
   startedAt: Date.now(),
   messagesHandled: 0,
 };
@@ -104,7 +107,9 @@ function authorized(req: IncomingMessage, settings: AppSettings) {
   return token === settings.apiToken;
 }
 
-async function handler(req: IncomingMessage, res: ServerResponse, settings: AppSettings) {
+async function handler(req: IncomingMessage, res: ServerResponse, store: ConfigStore) {
+  // 每个请求现取一次：热加载之后，新请求立刻按新配置执行
+  const settings = store.current;
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
@@ -113,6 +118,7 @@ async function handler(req: IncomingMessage, res: ServerResponse, settings: AppS
     const configured = state.missing.length === 0;
     // start() 是常驻轮询循环，永远不会 resolve，所以这里直接看通道是否已初始化
     const speakerReady = !!(MiGPT.MiOT && MiGPT.MiNA);
+    const described = store.describe();
     return json(res, 200, {
       ok: configured && speakerReady,
       configured,
@@ -120,6 +126,17 @@ async function handler(req: IncomingMessage, res: ServerResponse, settings: AppS
       missingEnv: state.missing,
       // 配置文件的状态：没挂是正常的，写错了要能看见
       configFile: settings.configFile,
+      // 运行期配置：在哪份文件上、能不能热更新、改过几次
+      runtimeConfig: {
+        path: described.path,
+        source: described.source,
+        hotReload: described.hotReload,
+        mtime: described.mtime,
+        reloads: described.reloads,
+        lastReloadAt: described.lastReloadAt,
+        lastReason: described.lastReason,
+        error: described.error,
+      },
       invalidConfig: state.invalid,
       log: logConfig(),
       // 地区影响提示词和搜索词，配错了不容易发现，直接列出来
@@ -135,6 +152,93 @@ async function handler(req: IncomingMessage, res: ServerResponse, settings: AppS
 
   if (!authorized(req, settings)) {
     return json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+  }
+
+  // 运行期配置：读、写、重置。有了它，改配置不必进容器、也不必重建 Pod。
+  if (path === '/config') {
+    if (req.method === 'GET') {
+      const described = store.describe();
+      return json(res, 200, {
+        ok: !described.error,
+        ...described,
+      });
+    }
+
+    if (req.method === 'POST') {
+      if (!store.hotReload) {
+        return json(res, 409, {
+          ok: false,
+          error: `当前配置来自 ${store.source}，不支持通过接口改写；请设 CONFIG_FILE 指向持久卷上的文件`,
+        });
+      }
+
+      const raw = await readBody(req, 1024 * 256);
+      const contentType = String(req.headers['content-type'] ?? '');
+      let content = raw;
+      let reason = 'api';
+
+      if (contentType.includes('json')) {
+        // 流只能读一次：这里直接用已读到的原文解析，不能再去 readBody
+        let body: Record<string, unknown>;
+        try {
+          body = raw.trim() ? JSON.parse(raw) : {};
+        } catch {
+          return json(res, 400, { ok: false, error: '请求体不是合法 JSON' });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
+        }
+        const value = (body as Record<string, unknown>).content;
+        if (typeof value !== 'string') {
+          return json(res, 400, { ok: false, error: '缺少 content 字段（完整 YAML 文本）' });
+        }
+        content = value;
+        const reasonValue = (body as Record<string, unknown>).reason;
+        if (typeof reasonValue === 'string' && reasonValue.trim()) reason = reasonValue.trim();
+      }
+
+      if (!content.trim()) {
+        return json(res, 400, { ok: false, error: '配置内容为空' });
+      }
+
+      const result = await store.write(content, reason);
+      log.info('通过接口写入配置', {
+        applied: result.applied,
+        changed: result.changed,
+        error: result.error,
+      });
+
+      // 三种结局要分开：
+      // - 内容没变（changed=false）：200，重复提交同一份不是错误；
+      // - 写进去并被采纳（applied=true）：200；
+      // - 写进去了但没被采纳（解析失败）：422，保留的是上一份好的配置。
+      const ok = result.applied || (result.changed === false && !result.error);
+      return json(res, ok ? 200 : 422, {
+        ok,
+        changed: result.changed,
+        applied: result.applied,
+        error: result.error,
+        invalid: result.invalid,
+        runtimeConfig: (() => {
+          const d = store.describe();
+          return {
+            path: d.path,
+            source: d.source,
+            reloads: d.reloads,
+            lastReloadAt: d.lastReloadAt,
+            lastReason: d.lastReason,
+          };
+        })(),
+      });
+    }
+
+    if (req.method === 'DELETE') {
+      const result = await store.reset();
+      log.warn('配置已重置为 ConfigMap 种子', { applied: result.applied });
+      return json(res, 200, { ok: true, changed: result.changed, invalid: result.invalid });
+    }
+
+    return json(res, 405, { ok: false, error: '支持 GET / POST / DELETE' });
   }
 
   if (path === '/say') {
@@ -211,18 +315,32 @@ async function handler(req: IncomingMessage, res: ServerResponse, settings: AppS
  * 是为了凭据没配好时也能通过 /health 看到缺什么，而不是崩溃重启。
  */
 async function main() {
-  const settings = loadAppSettings();
-  applyLogSettings(settings.log);
+  // 首次启动把 ConfigMap 里的种子拷到持久卷：之后持久卷上那份才是真相，
+  // 重新部署不会把用户改过的内容盖回去。
+  const seed = ensureSeeded();
+  const store = new ConfigStore();
+  const settings = store.current;
 
+  applyLogSettings(settings.log);
   state.invalid = settings.invalid;
 
+  if (seed.seeded) {
+    log.info('已把配置种子复制到持久卷，之后改这份即可热更新', {
+      from: seed.from,
+      to: seed.to,
+    });
+  } else if (seed.error) {
+    log.warn('复制配置种子失败，本次直接用 ConfigMap 里的那份', { error: seed.error });
+  }
+
+  const described = store.describe();
   if (settings.configFile.error) {
     log.error('配置文件有问题，本次按默认值启动', {
       path: settings.configFile.path,
       error: settings.configFile.error,
     });
   } else if (settings.configFile.loaded) {
-    log.info('已加载配置文件', { path: settings.configFile.path });
+    log.info('已加载配置文件', { path: settings.configFile.path, source: described.source });
   }
 
   // 硬切换的典型故障：文件名没跟着改。独立于上面的报错分支，因为它和
@@ -236,12 +354,44 @@ async function main() {
   }
 
   if (settings.invalid.length > 0) {
-    // 逐条列出写错的项，用户改 ConfigMap 时不用猜
+    // 逐条列出写错的项，用户改配置时不用猜
     for (const item of settings.invalid) log.warn('配置文件项无效，已使用默认值', { item });
   }
 
+  // 热加载：文件一变就重新读，把日志级别与新配置应用到正在运行的引擎上。
+  // 不重启 Pod、也不重启消息轮询——轮询是死循环，再调 start() 会多出一条线程。
+  store.onReload((next) => {
+    applyLogSettings(next.log);
+    state.invalid = next.invalid;
+
+    if (next.configFile.error) {
+      log.error('配置文件有问题，继续沿用上一份好的配置', {
+        path: next.configFile.path,
+        error: next.configFile.error,
+      });
+      return;
+    }
+
+    log.info('配置已热更新', {
+      path: next.configFile.path,
+      location: next.profile.location || '(未配置)',
+      invalid: next.invalid.length,
+    });
+    for (const item of next.invalid) log.warn('配置文件项无效，已使用默认值', { item });
+
+    if (!state.engineReady) return;
+    try {
+      MiGPT.applyConfig(createConfig(next, log));
+      log.info('音箱通道已按新配置生效（轮询未中断）');
+    } catch (error) {
+      // 组装失败（比如模型名被清空）不能把在跑的引擎弄坏：留着旧配置继续跑
+      log.error('新配置无法应用到音箱通道，继续用旧配置', { err: error });
+    }
+  });
+  store.startWatching();
+
   const server = createServer((req, res) => {
-    handler(req, res, settings).catch((error) => {
+    handler(req, res, store).catch((error) => {
       const message = (error as Error)?.message ?? String(error);
       const status = (error as { status?: number })?.status ?? 500;
       log.error('请求处理失败', { method: req.method, url: req.url, status, err: error });
@@ -254,6 +404,8 @@ async function main() {
     log.info('HTTP API 已启动', {
       address: `0.0.0.0:${settings.port}`,
       auth: settings.apiToken ? 'token' : 'none',
+      configPath: described.path,
+      hotReload: described.hotReload,
     });
   });
 
@@ -279,6 +431,7 @@ async function main() {
   MiGPT.start(config)
     .then(() => {
       state.speaker = { ready: true, error: undefined };
+      state.engineReady = true;
     })
     .catch((error) => {
       const message = (error as Error)?.message ?? String(error);
@@ -290,6 +443,7 @@ async function main() {
 
   const shutdown = (signal: string) => {
     log.info('收到退出信号，正在关闭…', { signal });
+    store.stopWatching();
     server.close(() => process.exit(0));
     MiGPT.stop().finally(() => process.exit(0));
   };

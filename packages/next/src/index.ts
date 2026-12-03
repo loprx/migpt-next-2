@@ -109,6 +109,23 @@ class MiJiaEngine extends MiGPTEngine {
     log.warn('消息轮询已停止', { status: this.status });
   }
 
+  /**
+   * 运行期替换配置，**不重启消息轮询**。
+   *
+   * `start()` 里是一个死循环，再调一次就会多出一条轮询线程——同一条消息被
+   * 处理两次、音箱说两遍。所以热加载只能走这里：换成新的配置对象，重建
+   * 模型客户端与流式参数，轮询线程继续跑。
+   *
+   * 能热更新的都是「装配参数」（提示词、地区、搜索/高德/行情开关、超时、
+   * 单句长度、上下文条数）；账号、密钥、端口仍要重启才生效。
+   */
+  applyConfig(config: MiGPTConfig) {
+    this.config = deepMerge(kDefaultMiGPTConfig, config);
+    // ChatBot.init 会重新应用 prompt/context/stream 与 openai 各段配置；
+    // 已建的 HTTP 客户端不会被重建（凭据只来自环境变量，运行期不会变）
+    ChatBot.init(this.config as any);
+  }
+
   async askAI(msg: IMessage, options?: AskAIOptions): Promise<IReply> {
     // 默认走流式：音箱要的是「第一个短句尽快出声」。等整段生成完再播，
     // 等于把模型的全部生成时间都摊在前面，实测多等 1~2 秒。

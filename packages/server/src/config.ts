@@ -369,10 +369,16 @@ function kLocationPrompt(location: string) {
  *
  * 配置文件不存在不算错误（本地开发就没有这个文件，直接走默认值 + 环境变量）；
  * 显式给了 `CONFIG_FILE` 却读不到、或 YAML 写坏了，才算配置问题。
+ *
+ * `filePath` 用于读运行期配置（持久卷上那份）：传了就按它读，且读不到算错误——
+ * 调用方明确要求读这个文件，静默回落默认值会让「配置没生效」变得无从查起。
+ * 不传时行为与从前完全一致：`CONFIG_FILE` > 默认路径，路径不存在不算错。
  */
-export function loadAppSettings(): AppSettings {
+export function loadAppSettings(filePath?: string): AppSettings {
   const explicitPath = env('CONFIG_FILE');
-  const path = explicitPath ?? kDefaultConfigFile;
+  const path = filePath ?? explicitPath ?? kDefaultConfigFile;
+  // 运行期配置是「点名要读的文件」，读不到必须报错；默认路径读不到是正常情况
+  const mustExist = filePath !== undefined || explicitPath !== undefined;
 
   let file: PlainObject = {};
   const configFile: ConfigFileState = { path, loaded: false };
@@ -390,7 +396,7 @@ export function loadAppSettings(): AppSettings {
     const { code, message } = error as NodeJS.ErrnoException;
     if (code === 'ENOENT') {
       // 没挂配置文件是正常情况（本地开发就是这样），只有当用户显式指定了路径才算错
-      if (explicitPath) configFile.error = `CONFIG_FILE 指向的文件不存在：${path}`;
+      if (mustExist) configFile.error = `CONFIG_FILE 指向的文件不存在：${path}`;
       // 不管是默认路径还是显式指定，都看一眼同目录是否还留着旧的 app.json：
       // 硬切换最常见的故障就是文件名没跟着改，只提示、绝不读取
       configFile.legacyFile = findLegacyJson(path);
