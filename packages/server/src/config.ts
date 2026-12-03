@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { MiGPTConfig } from '@mi-gpt/next';
-import { sleep } from '@mi-gpt/utils';
+import { playStream } from '@mi-gpt/engine/playback';
+import { type MiGPTConfig, MiService } from '@mi-gpt/next';
+import { detectDeviceQuery } from '@mi-gpt/openai';
 import type { LogSettings } from '@mi-gpt/utils/log';
 import { parse as parseYaml } from 'yaml';
 
@@ -67,6 +68,10 @@ const kEnv = {
   marketSuggestEndpoint: 'MARKET_SUGGEST_ENDPOINT',
   marketReferer: 'MARKET_REFERER',
   marketTimeout: 'MARKET_TIMEOUT_MS',
+  homeDeviceEnabled: 'HOME_DEVICE_ENABLED',
+  homeDeviceMaxDevices: 'HOME_DEVICE_MAX_DEVICES',
+  homeDeviceQueryTimeout: 'HOME_DEVICE_QUERY_TIMEOUT_MS',
+  homeDeviceSpecTimeout: 'HOME_DEVICE_SPEC_TIMEOUT_MS',
   historyMaxLength: 'HISTORY_MAX_LENGTH',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
@@ -287,6 +292,21 @@ export interface AppSettings {
       referer: string;
       timeout: number;
     };
+    /**
+     * 米家设备问答：有哪些设备、开着吗、现在耗多少电。
+     *
+     * 和上面几段都独立，但**默认开启**——它不需要任何 Key，只复用已有的米家
+     * 登录态。全部字段都不敏感，所以都能落进配置文件。
+     */
+    homeDevice: {
+      enabled: boolean;
+      /** 清单播报上限：超过就说明还有几台没列出，不静默截断 */
+      maxDevices: number;
+      /** 单次设备读取超时（毫秒）。休眠设备直连会挂到超时，所以要短 */
+      queryTimeout: number;
+      /** 未知型号查规格库的超时（毫秒）。规格库是第三方站点，不能拖住问答 */
+      specTimeout: number;
+    };
   };
   /**
    * 用户所在地区。
@@ -502,6 +522,23 @@ export function loadAppSettings(filePath?: string): AppSettings {
         referer: reader.string(kEnv.marketReferer, 'openai.market.referer', kDefaultMarketReferer),
         timeout: reader.number(kEnv.marketTimeout, 'openai.market.timeoutMs', 5000, 1),
       },
+      // 米家设备问答：默认**开启**，不需要任何 Key（复用已有米家登录态）
+      homeDevice: {
+        enabled: reader.boolean(kEnv.homeDeviceEnabled, 'openai.homeDevice.enabled', true),
+        maxDevices: reader.number(kEnv.homeDeviceMaxDevices, 'openai.homeDevice.maxDevices', 6, 1),
+        queryTimeout: reader.number(
+          kEnv.homeDeviceQueryTimeout,
+          'openai.homeDevice.queryTimeoutMs',
+          4000,
+          1,
+        ),
+        specTimeout: reader.number(
+          kEnv.homeDeviceSpecTimeout,
+          'openai.homeDevice.specTimeoutMs',
+          8000,
+          1,
+        ),
+      },
     },
     profile: {
       location: reader.string(kEnv.location, 'profile.location', ''),
@@ -656,6 +693,15 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
         referer: settings.openai.market.referer,
         timeout: settings.openai.market.timeout,
       },
+      // 米家设备问答：不需要 Key，开关独立于搜索、高德与行情。
+      // 关掉它之后，设备类问法回到原有的问答与搜索策略（不会出现「规则还命中着、
+      // 但能力已经关掉」这种半开状态）。
+      homeDevice: {
+        enabled: settings.openai.homeDevice.enabled,
+        maxDevices: settings.openai.homeDevice.maxDevices,
+        queryTimeout: settings.openai.homeDevice.queryTimeout,
+        specTimeout: settings.openai.homeDevice.specTimeout,
+      },
       extra: {
         requestOptions: {
           timeout: settings.openai.timeoutMs,
@@ -675,10 +721,39 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
     stream: {
       maxReplyLength: settings.stream.maxReplyLength,
     },
+    /**
+     * 惰性取得米家设备会话。
+     *
+     * 每次调用现取 `MiService.MiOT`，而不是在这里存一个实例：`createConfig`
+     * 执行时米家还没登录（登录发生在引擎 `start()` 里），存下来就永远是
+     * `undefined`。只暴露工具真正要用的两个方法，账号与 token 不外泄。
+     */
+    miDevice: () => {
+      if (!settings.openai.homeDevice.enabled) return undefined;
+      const miot = MiService.MiOT;
+      if (!miot) return undefined;
+      return {
+        getDevices: () => miot.getDevices(),
+        readProperties: (did, props, datasource) => miot.readProperties(did, props, datasource),
+      };
+    },
     async onMessage(engine, msg) {
       const xiaoAIAnswer =
         typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
-      if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
+      /**
+       * 设备读数类问法必须**绕过**「保留小爱原生回答」。
+       *
+       * 小爱对「现在功耗多少」这种问法通常会给一句它自己编的兜底话术（有时
+       * 甚至不像失败话术），保留它就等于整条设备工具链路永远轮不到执行，
+       * 用户听到的是随口一个数字。所以先判设备意图：命中就照常往下走 LLM。
+       */
+      const deviceQuery = settings.openai.homeDevice.enabled && !!detectDeviceQuery(msg.text);
+      if (deviceQuery) {
+        log.info('设备相关问法，跳过小爱原生回答', {
+          text: msg.text,
+          nativeAnswer: xiaoAIAnswer || undefined,
+        });
+      } else if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
         log.info('保留小爱原生回答', { answer: xiaoAIAnswer });
         return { handled: true };
       }
@@ -719,19 +794,19 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
       );
 
       if (reply.stream) {
-        // 按分句消费流：`read()` 给下一句，`noMore` 表示生成已结束且队列已空。
-        // 每句单独播是必须的——小爱对单条 TTS 文本长度有限制（见 stream.maxReplyLength）。
-        while (true) {
-          const { next, noMore } = reply.stream.read();
-          if (next) {
-            log.info('音箱播报模型回答', { text: next });
-            await say(next);
-            continue;
-          }
-          if (noMore) break;
-          // 没拿到下一句但生成还没结束：等一小会儿再看，避免空转占满 CPU。
-          await sleep(100);
-        }
+        // 按分句消费流：每句单独播是必须的——小爱对单条 TTS 文本长度有限制
+        // （见 stream.maxReplyLength）。循环本身用 `playStream`（design 决策 4）：
+        // 引擎默认播报与这里共用同一份实现，才不会出现两条路径各自演进。
+        //
+        // 这里暂不传 `shouldStop`：本次是纯重构，对外行为与改动前完全一致；
+        // 打断（用户开口/引擎停止时停播并清空队列）留到 4.4 再加。
+        await playStream({
+          stream: reply.stream,
+          play: async (text) => {
+            log.info('音箱播报模型回答', { text });
+            await say(text);
+          },
+        });
       } else if (reply.text) {
         // 非流式分支（显式 `stream: false` 或供应商不支持流）照旧整段播。
         log.info('音箱播报模型回答', { text: reply.text });

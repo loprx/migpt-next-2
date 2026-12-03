@@ -181,6 +181,9 @@ importers:
       '@mi-gpt/chat':
         specifier: workspace:*
         version: link:../chat
+      '@mi-gpt/engine':
+        specifier: workspace:*
+        version: link:../engine
       '@mi-gpt/next':
         specifier: workspace:*
         version: link:../next

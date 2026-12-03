@@ -1,6 +1,28 @@
 import type { OpenAIConfig } from '../config.js';
 
 /**
+ * 米家设备会话的最小接口。
+ *
+ * 只声明设备问答真正要用的两件事，不暴露账号、签名和 token：工具层不该知道
+ * 米家会话是怎么建立的，`@mi-gpt/openai` 也刻意不依赖 `@mi-gpt/miot`。
+ */
+export interface MiDeviceSession {
+  /** 账号下的设备清单；失败时返回 undefined */
+  getDevices(): Promise<any[] | undefined>;
+  /**
+   * 批量读取一台设备的属性。
+   *
+   * 返回值是网关的原始结果数组（每项带 `code`），不是纯值数组：`code != 0`
+   * 表示该项读不到，必须能和「读到了 0」区分开。
+   */
+  readProperties(
+    did: string,
+    props: Array<{ siid: number; piid: number }>,
+    datasource?: number,
+  ): Promise<any[] | undefined>;
+}
+
+/**
  * 工具执行时的运行时上下文。
  *
  * 工具不该自己去翻全局配置：它只拿到这一份已经按优先级合并好的设置，
@@ -23,6 +45,21 @@ export interface ToolContext {
    * 所以关掉联网搜索不该连带关掉行情。
    */
   market?: OpenAIConfig['market'];
+  /**
+   * `homeDevice` 配置段：米家设备问答。
+   *
+   * 不需要任何凭据——它复用已有的米家登录态。所以默认开启，与需要 Key 的
+   * `amap` 不同。
+   */
+  homeDevice?: OpenAIConfig['homeDevice'];
+  /**
+   * **惰性**取得米家设备会话。
+   *
+   * 必须是函数而不是实例：`ChatBot.init()` 在 `BaseEngine.start()` 里执行，
+   * 而 `MiService.init()` 在它**之后**才跑。初始化时取实例只会永远拿到
+   * `undefined`，所以每次调用都现取。
+   */
+  miDevice?: () => MiDeviceSession | undefined;
   /** 用户所在地区，例如「合肥」；空串表示没配 */
   location: string;
   /**
@@ -61,8 +98,14 @@ export interface ToolContextOutcome {
  */
 export interface ToolReplyOutcome {
   kind: 'reply';
-  /** 为什么直接答复：要用户补信息 / 查无结果 / 服务不可用 */
-  reason: 'clarify' | 'no_matches' | 'unavailable';
+  /**
+   * 为什么直接答复：
+   * - `clarify` 要用户补信息
+   * - `no_matches` 查无结果
+   * - `unavailable` 服务或数据源不可用
+   * - `result` 查到了，且结果必须逐字播报（数值类读数走这条）
+   */
+  reason: 'clarify' | 'no_matches' | 'unavailable' | 'result';
   /** 播报文本 */
   text: string;
   /** 便于日志核对的摘要，不参与播报 */
@@ -100,6 +143,14 @@ export interface AgentTool {
    * 返回 true 时不给模型否决的机会。没实现就等于「只能由模型决定」。
    */
   matchRule?: (messages: any[], ctx: ToolContext) => boolean;
+  /**
+   * 规则命中就由工具**直接执行**，流式下也不交给模型复议。
+   *
+   * 默认的流式路径是「同轮把工具挂给模型，由它决定调不调」——这对判断类的
+   * 工具（要不要搜）是必要的，但对**读数类**是致命的：数值事实一旦让模型
+   * 自己决定要不要查，它就可能直接编一个数。这类工具把它设成 true。
+   */
+  forceOnRule?: boolean;
   /**
    * 规则命中时的参数。
    *

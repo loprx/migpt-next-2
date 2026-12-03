@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@mi-gpt/chat": "workspace:*",
+    "@mi-gpt/engine": "workspace:*",
     "@mi-gpt/next": "workspace:*",
     "@mi-gpt/openai": "workspace:*",
     "@mi-gpt/utils": "workspace:*",

@@ -22,6 +22,9 @@ export class _ChatBot {
   init(config?: ChatConfig) {
     this.config = deepMerge(kDefaultChatConfig, config);
     OpenAI.init(config?.openai);
+    // 设备会话的取法单独注入：它不在 `openai` 配置段里，也不是配置项，
+    // 而是运行时依赖（登录态在 ChatBot.init 之后才建立）。
+    OpenAI.setMiDevice(config?.miDevice);
     StreamResponse.init(config?.stream);
   }
 

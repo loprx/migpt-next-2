@@ -1,5 +1,6 @@
 import { parse as parseYaml } from 'yaml';
 
+import { homeDeviceTool } from './home-device.js';
 import { marketQuoteTool } from './market-quote.js';
 import { placeSearchTool } from './place-search.js';
 import registryYaml from './registry.yaml';
@@ -44,6 +45,7 @@ export const kToolImplementations: AgentTool[] = [
   routeSearchTool,
   weatherSearchTool,
   marketQuoteTool,
+  homeDeviceTool,
   webSearchTool,
 ];
 

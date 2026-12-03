@@ -533,8 +533,15 @@ test('注册表：search_weather 登记在 web_search 之前', () => {
     resetToolRegistry();
     assert.deepEqual(
       getAgentTools().map((tool) => tool.name),
-      ['search_places', 'search_route', 'search_weather', 'search_quote', 'web_search'],
-      '天气与行情都必须排在通用搜索前面，否则会被 web_search 吃掉',
+      [
+        'search_places',
+        'search_route',
+        'search_weather',
+        'search_quote',
+        'home_device',
+        'web_search',
+      ],
+      '天气、行情与设备问答都必须排在通用搜索前面，否则会被 web_search 吃掉',
     );
   } finally {
     resetToolRegistry();

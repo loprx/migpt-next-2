@@ -88,11 +88,14 @@ test('构建产物里的清单按声明顺序解析出全部条目', () => {
   // 排在后面就会搜回一份高德使用说明。天气同理：通用搜索只会搜回互相矛盾的摘要。
   // 行情同理，而且更硬：web_search 的规则几乎恒真（fresh.keywords 里就有「股价」
   // 「汇率」「金价」「油价」），排在它后面永远轮不到。
+  // 设备问答同理：「现在功耗多少」问的是家里设备的读数，米家接口一次请求就拿到
+  // 确切数值，交给通用搜索只会搜回插座参数页。
   const expected = [
     'search_places',
     'search_route',
     'search_weather',
     'search_quote',
+    'home_device',
     'web_search',
   ];
   assert.deepEqual(getAgentTools().map((tool) => tool.name), expected);
@@ -122,6 +125,7 @@ test('在没有源码目录的环境里也能从构建产物加载清单', () =>
       'search_route',
       'search_weather',
       'search_quote',
+      'home_device',
       'web_search',
     ];
     assert.deepEqual(result.names, expected, '空目录下照样能用清单里的工具');

@@ -191,6 +191,24 @@ export type OpenAIConfig = DeepPartial<{
     timeout: number;
   };
   /**
+   * 米家设备问答：有哪些设备、开着吗、现在耗多少电。
+   *
+   * 和 `webSearch` / `amap` / `market` 都独立，但**默认开启**——它不需要任何
+   * 外部凭据，只复用已有的米家登录态，所以没有「配了 Key 才可用」这一层。
+   *
+   * 为什么值得单列一个配置段：读数是数值事实，必须能整体关掉。关掉后设备类问法
+   * 回到原有问答与搜索策略，不会出现「规则还命中着但能力已关」的半开状态。
+   */
+  homeDevice: {
+    enabled: boolean;
+    /** 清单播报上限：超过就说明还有几台没列出，不静默截断 */
+    maxDevices: number;
+    /** 单次设备读取超时（毫秒）。休眠设备直连会挂到超时，所以要短 */
+    queryTimeout: number;
+    /** 未知型号查规格库的超时（毫秒）。规格库是第三方站点，不能拖住问答 */
+    specTimeout: number;
+  };
+  /**
    * 扩展配置
    */
   extra: {
@@ -254,6 +272,14 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     referer: 'https://finance.sina.com.cn',
     // 实测 0.11-0.39 秒；查不到比干等 8 秒好
     timeout: 5000,
+  },
+  homeDevice: {
+    // 默认开启：不需要任何 Key，复用已有米家登录态
+    enabled: true,
+    maxDevices: 6,
+    // 实测单属性往返 70~290ms；休眠设备直连会挂住，4 秒兜底
+    queryTimeout: 4000,
+    specTimeout: 8000,
   },
   extra: {
     clientOptions: {},

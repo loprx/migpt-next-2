@@ -9,6 +9,7 @@ import { type OpenAIConfig, kDefaultOpenAIConfig } from './config.js';
 import { injectContextText } from './search.js';
 import {
   type AgentTool,
+  type MiDeviceSession,
   type ToolContext,
   describeRegistry,
   describeTools,
@@ -65,7 +66,13 @@ export {
   stripHtml,
 } from './search.js';
 export type { ExaSearchConfig, LocalSearchConfig, SearchHit } from './search.js';
-export type { AgentTool, ToolContext, ToolOutcome } from './tools/index.js';
+export { detectDeviceQuery, homeDeviceTool } from './tools/index.js';
+export type {
+  AgentTool,
+  MiDeviceSession,
+  ToolContext,
+  ToolOutcome,
+} from './tools/index.js';
 export {
   applyToolRegistry,
   describeRegistry,
@@ -132,8 +139,25 @@ function formatMessagesForLog(messages: any[]): string {
 class _OpenAI {
   private _client?: OpenAIClient;
   private _abortCallbacks: Record<string, VoidFunction> = {};
+  /**
+   * 设备会话的取法，由上层注入。
+   *
+   * 存函数而不是实例：米家登录在 `OpenAI.init` 之后才完成，这里若存实例，
+   * 生命周期一开始就固定成 undefined 了。
+   */
+  private _miDevice?: () => MiDeviceSession | undefined;
 
   config: OpenAIConfig = {};
+
+  /**
+   * 注入（或清除）设备会话的取法。
+   *
+   * 单独一个方法而不是塞进 `init(config)`：它不属于 `OpenAIConfig`——那是
+   * 可序列化、能落进配置文件的配置；这是一个运行时依赖。
+   */
+  setMiDevice(getter?: () => MiDeviceSession | undefined) {
+    this._miDevice = getter;
+  }
 
   init(config?: OpenAIConfig) {
     this.config = deepMerge(kDefaultOpenAIConfig, config);
@@ -294,6 +318,8 @@ class _OpenAI {
       webSearch,
       amap: this.config.amap,
       market: this.config.market,
+      homeDevice: this.config.homeDevice,
+      miDevice: this._miDevice,
       location: webSearch?.location ?? '',
       onStart: onSearchStart,
     };
@@ -484,6 +510,8 @@ class _OpenAI {
       !params.stream &&
       webSearchAvailable &&
       provider === 'responses' &&
+      // 读数为数值事实的工具不受供应商搜索接管：它自己就能给出确切答案
+      !ruleTool?.forceOnRule &&
       (ruleHit || strategy === 'tools');
 
     if (useResponses) {
@@ -526,7 +554,11 @@ class _OpenAI {
         log.error('联网搜索异常，将使用普通模型回答', { error: message });
         fallbackNotice = webSearch?.fallbackNotice ?? '';
       }
-    } else if (provider !== 'responses' && ruleTool && (!params.stream || strategy === 'rule')) {
+    } else if (
+      provider !== 'responses' &&
+      ruleTool &&
+      (!params.stream || strategy === 'rule' || ruleTool.forceOnRule)
+    ) {
       /**
        * 规则强制：先拿到资料，注入提示词再回答，任何 chat-only 模型都能联网。
        *
@@ -534,6 +566,11 @@ class _OpenAI {
        * 被劫持成天气搜索的原因——关键词只看到「天气」，看不到这是个翻译任务。
        * 语音链路交给下面的同轮流式判定，由模型结合整句语义决定；规则退到非流式
        * 路径和显式 `strategy: rule` 上做兜底。
+       *
+       * 例外是声明了 `forceOnRule` 的工具（设备读数）：它的答案是一个**数值**，
+       * 交给模型决定「这次查不查」等于允许它凭常识编一个功率出来。这类工具在
+       * 流式下也要直接执行，代价是绕过了上面那条语义兜底——但它本就只接管
+       * 「问家里设备读数」这一种明确问法。
        */
       try {
         const args = ruleTool.ruleArgs?.(params.messages as any[], toolCtx) ?? {};

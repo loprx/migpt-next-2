@@ -12,6 +12,15 @@ const log = createLogger('next');
 
 export { extractNativeAnswer } from './native-answer.js';
 export type { NativeAnswer } from './native-answer.js';
+/**
+ * 米家服务单例（MiNA / MiOT）。
+ *
+ * 导出它是为了让上层能在**不重启轮询**的前提下取到已登录的 MiOT 会话：
+ * 登录发生在 `start()` 里、晚于 `ChatBot.init()`，所以设备类工具只能按需
+ * 现取，不能把实例存进配置。
+ */
+export { MiService } from './service.js';
+export type { MiServiceConfig } from './service.js';
 
 export type MiGPTConfig = Prettify<
   EngineConfig<MiJiaEngine> &

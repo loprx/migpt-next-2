@@ -1,10 +1,22 @@
 import type { OpenAIConfig } from '@mi-gpt/openai/config';
+import type { MiDeviceSession } from '@mi-gpt/openai/tools/types';
 import type { StreamResponseConfig } from '@mi-gpt/stream/config';
 import type { DeepPartial } from '@mi-gpt/utils/typing';
 
 export type ChatConfig = DeepPartial<{
   stream: StreamResponseConfig;
   openai: OpenAIConfig;
+  /**
+   * 惰性取得米家设备会话，供设备问答工具使用。
+   *
+   * 必须是函数而不是实例：`ChatBot.init()` 在 `BaseEngine.start()` 里执行，
+   * 而米家登录（`MiService.init`）在它**之后**才跑。初始化时取实例只会永远
+   * 拿到 undefined，所以每次调用都现取。
+   *
+   * 放在 `ChatConfig` 顶层而不是 `openai` 段里：它不是一个配置项，是注入的
+   * 运行时依赖；`@mi-gpt/chat` 也因此不需要依赖 `@mi-gpt/miot`。
+   */
+  miDevice: () => MiDeviceSession | undefined;
   /**
    * 提示词
    *

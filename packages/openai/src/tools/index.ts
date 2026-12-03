@@ -84,9 +84,26 @@ export {
   weatherSearchTool,
 } from './weather-search.js';
 export type { WeatherCast, WeatherLive, WeatherQuery } from './weather-search.js';
+export {
+  clearDeviceSpecCache,
+  deviceSpecCacheSize,
+  kBuiltinDeviceSpecs,
+  kSpecInstanceEndpoint,
+  kSpecInstancesEndpoint,
+  resolveDeviceSpec,
+  resolveDeviceSpecFromCatalog,
+} from './device-spec.js';
+export type { DeviceSpec, MiotProp, SpecCatalogOptions } from './device-spec.js';
+export {
+  createHomeDeviceTool,
+  detectDeviceQuery,
+  homeDeviceTool,
+  resolveHomeDeviceConfig,
+} from './home-device.js';
 export { isToolReply } from './types.js';
 export type {
   AgentTool,
+  MiDeviceSession,
   ToolContext,
   ToolContextOutcome,
   ToolOutcome,

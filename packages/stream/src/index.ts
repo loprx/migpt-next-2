@@ -130,9 +130,9 @@ export class StreamResponse {
   }
 
   private _submitCount = 0;
-  private _batchSubmitImmediately() {
+  private _batchSubmitImmediately(options?: { allowShort?: boolean }) {
     if (this._tempText) {
-      this._write(this._tempText);
+      this._write(this._tempText, options);
       this._tempText = '';
       this._submitCount++;
     }
@@ -145,7 +145,10 @@ export class StreamResponse {
       setTimeout(() => {
         // 达到首次消息收集时长后，批量提交消息
         if (this._submitCount === 0) {
-          this._batchSubmitImmediately();
+          // 首句不看最短长度：到点就把已有的播出去。
+          // 否则「好的。」这种短开场白要等到下一句凑够长度才出声，
+          // 首句延迟反而变长，与本次改动目的相反。
+          this._batchSubmitImmediately({ allowShort: true });
         }
       }, this.config.firstReplyTimeout);
     } else if (this._submitCount === 0) {
@@ -156,12 +159,12 @@ export class StreamResponse {
     }
   }
 
-  private _write(text: string, options?: { force: boolean }) {
+  private _write(text: string, options?: { force?: boolean; allowShort?: boolean }) {
     this._remainingText += text;
     while (this._remainingText.length > 0) {
       const lastCutIndex: number = options?.force
         ? this.config.maxReplyLength!
-        : this._findLastCutIndex(this._remainingText);
+        : this._findLastCutIndex(this._remainingText, options?.allowShort);
       if (lastCutIndex > 0) {
         const currentChunk = this._remainingText.substring(0, lastCutIndex);
         this._chunks.push(currentChunk);
@@ -172,13 +175,40 @@ export class StreamResponse {
     }
   }
 
-  private _findLastCutIndex(text: string): number {
+  /**
+   * 找一个可以切分的位置，返回切点下标（不含）；返回 -1 表示「再等等」。
+   *
+   * 切点本身沿用原有规则：**上限内最后一个句读符号**，不改成「第一个够长的」——
+   * 那会把一整段话切成许多短句、TTS 调用次数成倍增加，属于本次任务之外的行为变更。
+   *
+   * 本次只新增一条：切出来的那一段**不足 `minReplyLength` 就先不切**，
+   * 等下一批文字接上再一起播，避免「好的。」这种碎句被单独念出来。
+   *
+   * - 够长（≥ 最短长度）→ 就在最后一个句读处切；
+   * - 不够长但已到上限（超长无标点）→ 按上限硬切，不能无限等；
+   * - 不够长也没到上限 → 返回 -1，等下一批。
+   *
+   * `allowShort` 只给首句用：首句到点就把已有的播出去，不参与「不够长就不切」。
+   */
+  private _findLastCutIndex(text: string, allowShort?: boolean): number {
+    const maxReplyLength = this.config.maxReplyLength!;
+    const minReplyLength = Math.max(1, this.config.minReplyLength ?? 1);
+    const limit = Math.min(text.length, maxReplyLength);
+
     let lastCutIndex = -1;
-    for (let i = 0; i < Math.min(text.length, this.config.maxReplyLength!); i++) {
+    for (let i = 0; i < limit; i++) {
       if (this.config.sentenceEndings!.includes(text[i]!)) {
         lastCutIndex = i + 1;
       }
     }
-    return lastCutIndex;
+
+    if (lastCutIndex > 0 && (allowShort || lastCutIndex >= minReplyLength)) {
+      return lastCutIndex;
+    }
+
+    // 到上限还没攒够最短长度（超长无标点，或句读过短）：按上限硬切，避免一直等
+    if (text.length >= maxReplyLength) return maxReplyLength;
+
+    return -1;
   }
 }
