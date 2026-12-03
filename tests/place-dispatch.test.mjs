@@ -176,8 +176,12 @@ test('只开高德 + responses 供应商：模型仍要能选到地点工具', a
 
     assert.equal(calls.responses.length, 0, '不该走供应商搜索');
     const offered = (calls.chat[0]?.tools ?? []).map((item) => item.function.name);
-    // 只开高德时，地点和路线两个工具都挂在同一个 amap 开关下，一起交给模型
-    assert.deepEqual(offered, ['search_places', 'search_route'], '模型看到的是高德的两个工具');
+    // 只开高德时，地点、路线、天气三个工具都挂在同一个 amap 开关下，一起交给模型
+    assert.deepEqual(
+      offered,
+      ['search_places', 'search_route', 'search_weather'],
+      '模型看到的是高德的三个工具',
+    );
   } finally {
     restore();
   }

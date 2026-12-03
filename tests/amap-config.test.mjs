@@ -115,16 +115,18 @@ test('可用集合：两个开关的四种组合各得其所', () => {
     // 只开联网搜索：原有行为，不出现地点工具
     assert.deepEqual(availableNames({ webSearch: true, amap: false }), ['web_search']);
 
-    // 只开高德：联网搜索关掉也能查地点和路线，这是本变更的核心
+    // 只开高德：联网搜索关掉也能查地点、路线和天气，这是本变更的核心
     assert.deepEqual(availableNames({ webSearch: false, amap: true }), [
       'search_places',
       'search_route',
+      'search_weather',
     ]);
 
-    // 都开：地点和路线排在搜索前面，越具体的规则越先命中
+    // 都开：地点、路线、天气排在搜索前面，越具体的规则越先命中
     assert.deepEqual(availableNames({ webSearch: true, amap: true }), [
       'search_places',
       'search_route',
+      'search_weather',
       'web_search',
     ]);
   } finally {

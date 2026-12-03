@@ -264,11 +264,16 @@ test('判定：城市查询 —— 用户指定了城市，不需要坐标', () 
 });
 
 test('判定：地区词修饰别的意图，一律交回原策略', () => {
-  // 天气、新闻、营业时间、路线耗时：都带地点词，但用户要的不是地点
+  // 天气、新闻、路线耗时：都带地点词，但用户要的不是地点
   assert.equal(detectPlaceQuery('附近天气怎么样'), undefined);
   assert.equal(detectPlaceQuery('附近发生了什么新闻'), undefined);
-  assert.equal(detectPlaceQuery('附近药店几点关门'), undefined);
   assert.equal(detectPlaceQuery('去合肥南站要多久'), undefined);
+});
+
+test('判定：营业时间类问法改走地点查询（数据源本来就带着营业时间）', () => {
+  const query = detectPlaceQuery('附近药店几点关门');
+  assert.equal(query?.keyword, '药店');
+  assert.equal(query?.around, true);
 });
 
 test('判定：证据不足不算地点查询', () => {

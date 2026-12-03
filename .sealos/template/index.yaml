@@ -60,7 +60,7 @@ spec:
       default: ''
       required: false
     amap_api_key:
-      description: 高德 Web 服务 Key（可选，填了才能查地点，例如「附近最近的药店在哪」）
+      description: 高德 Web 服务 Key（可选，填了才能查地点与天气，例如「附近最近的药店在哪」「明天天气怎么样」）
       type: string
       default: ''
       required: false
@@ -124,6 +124,10 @@ spec:
           value: ${{ inputs.amap_api_key }}
         - name: AMAP_DEVICE_LOCATION
           value: ${{ inputs.amap_device_location }}
+        # 查天气前的提示语：默认不播（天气接口约 1 秒返回，与查地图同量级，
+        # 早晨连问几天天气会反复听到同一句）。想播就加一项，例如
+        # - name: AMAP_WEATHER_NOTICE
+        #   value: 我查一下天气
         - name: PORT
           value: '3000'
         resources:

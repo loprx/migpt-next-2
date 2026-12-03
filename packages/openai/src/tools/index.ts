@@ -46,6 +46,22 @@ export {
   routeSearchTool,
 } from './route-search.js';
 export type { RouteQuery, RouteSummary } from './route-search.js';
+export {
+  adcodeCacheSize,
+  clearAdcodeCache,
+  createWeatherSearchTool,
+  dayOffsetOf,
+  detectWeatherQuery,
+  findWeatherCity,
+  formatWeatherForecastContext,
+  formatWeatherLiveContext,
+  parseWeatherForecast,
+  parseWeatherLive,
+  resolveAdcode,
+  weatherReply,
+  weatherSearchTool,
+} from './weather-search.js';
+export type { WeatherCast, WeatherLive, WeatherQuery } from './weather-search.js';
 export { isToolReply } from './types.js';
 export type {
   AgentTool,

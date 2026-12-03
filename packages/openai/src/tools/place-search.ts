@@ -46,10 +46,14 @@ export interface AmapConfig {
    * 或 adcode 都返回 INVALID_PARAMS）。音箱坐标本身没有城市编码，靠它补上。
    */
   regeoEndpoint: string;
+  /** 天气查询接口地址（v3 `weather/weatherInfo`）；只认 adcode */
+  weatherEndpoint: string;
   timeout: number;
   maxResults: number;
   radius: number;
   notice: string;
+  /** 查天气前先播的提示语，默认空串（不播） */
+  weatherNotice: string;
 }
 
 export function resolveConfig(ctx: ToolContext): AmapConfig {
@@ -76,10 +80,16 @@ export function resolveConfig(ctx: ToolContext): AmapConfig {
     regeoEndpoint: String(
       own.regeoEndpoint ?? defaults?.regeoEndpoint ?? 'https://restapi.amap.com/v3/geocode/regeo',
     ),
+    weatherEndpoint: String(
+      own.weatherEndpoint ??
+        defaults?.weatherEndpoint ??
+        'https://restapi.amap.com/v3/weather/weatherInfo',
+    ),
     timeout: own.timeout ?? defaults?.timeout ?? 8000,
     maxResults: own.maxResults ?? defaults?.maxResults ?? 2,
     radius: own.radius ?? defaults?.radius ?? 3000,
     notice: String(own.notice ?? defaults?.notice ?? ''),
+    weatherNotice: String(own.weatherNotice ?? defaults?.weatherNotice ?? ''),
   };
 }
 
@@ -99,6 +109,31 @@ export interface PlaceHit {
    */
   city?: string;
   citycode?: string;
+  /**
+   * 行政区划编码（`340100` 这种），只有地理编码/逆地理编码才有。
+   *
+   * 天气接口**只认 adcode**：实测传「合肥」「0551」都返回 INVALID_PARAMS。
+   * 和 `citycode` 是两个不同的编码，不能互相顶替——路线规划只认后者。
+   */
+  adcode?: string;
+  /**
+   * 营业信息，来自高德的 `business` 字段（只有地点搜索会返回）。
+   *
+   * 数据本来就在响应里——`show_fields=business` 早就请求了，只是以前解析时
+   * 整块丢掉，于是「那家药店现在关门了吗」答不了。三个字段都可选：
+   * 高德不返回时行为与以前完全一致。
+   */
+  business?: PlaceBusiness;
+}
+
+/** 高德 `business` 字段里我们真正会用到的部分 */
+export interface PlaceBusiness {
+  /** 今日营业时间，例如 `08:00-20:00`；全天营业等情形可能为空 */
+  openToday?: string;
+  /** 一周营业时间，例如 `周一至周日 08:00-20:00` */
+  openWeek?: string;
+  /** 所在商圈 */
+  area?: string;
 }
 
 /** 地图查询失败：统一转换成「这次查不了」，不让调用方区分是哪一层 */
@@ -187,10 +222,38 @@ export function parseAmapPois(
         if (point) distance = straightLineDistance(options.center, point);
       }
 
-      return { name, address, location, distance };
+      /**
+       * 营业信息整块可能不存在（没请求 `show_fields=business`、或高德那边没有），
+       * 空字符串也当没有：拼进播报里会变成「营业时间：」，比不说更糟。
+       */
+      const business = parseBusiness(item?.business);
+
+      return { name, address, location, distance, ...(business ? { business } : {}) };
     })
     .filter((hit: PlaceHit | undefined): hit is PlaceHit => !!hit)
     .slice(0, limit);
+}
+
+/**
+ * 从高德的 `business` 字段里取出营业时间与商圈。
+ *
+ * 三个字段各自可选：只要有一个有值就返回对象，全空返回 `undefined`
+ * ——这样调用方只需要判断一次「有没有营业信息」，不用逐个字段判空。
+ */
+function parseBusiness(raw: any): PlaceBusiness | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+
+  const text = (value: any) => (typeof value === 'string' ? value.trim() : '');
+  const openToday = text(raw?.opentime_today);
+  const openWeek = text(raw?.opentime_week);
+  const area = text(raw?.business_area);
+  if (!openToday && !openWeek && !area) return undefined;
+
+  return {
+    ...(openToday ? { openToday } : {}),
+    ...(openWeek ? { openWeek } : {}),
+    ...(area ? { area } : {}),
+  };
 }
 
 /** 解析高德地理编码的响应，取第一条的坐标 */
@@ -209,12 +272,14 @@ export function parseAmapGeocode(payload: any): PlaceHit[] {
       if (!location) return undefined;
       const city = String(item?.city ?? '').trim();
       const citycode = String(item?.citycode ?? '').trim();
+      const adcode = String(item?.adcode ?? '').trim();
       return {
         name: name || city,
         address: name,
         location,
         ...(city ? { city } : {}),
         ...(citycode ? { citycode } : {}),
+        ...(adcode ? { adcode } : {}),
       };
     })
     .filter((hit: PlaceHit | undefined): hit is PlaceHit => !!hit);
@@ -321,6 +386,8 @@ export interface GeoCity {
   city?: string;
   /** 城市编码，比如「0551」——公交换乘接口只认这个 */
   citycode?: string;
+  /** 行政区划编码，比如「340100」——天气接口只认这个 */
+  adcode?: string;
 }
 
 /** 解析逆地理编码的响应，只取城市名与城市编码 */
@@ -337,8 +404,13 @@ export function parseAmapRegeo(payload: any): GeoCity | undefined {
   // 直辖市（北京/上海…）的 city 字段是空数组，改成用 province 兜底
   const city = String(component?.city ?? component?.province ?? '').trim();
   const citycode = String(component?.citycode ?? '').trim();
-  if (!city && !citycode) return undefined;
-  return { ...(city ? { city } : {}), ...(citycode ? { citycode } : {}) };
+  const adcode = String(component?.adcode ?? '').trim();
+  if (!city && !citycode && !adcode) return undefined;
+  return {
+    ...(city ? { city } : {}),
+    ...(citycode ? { citycode } : {}),
+    ...(adcode ? { adcode } : {}),
+  };
 }
 
 /**
@@ -421,10 +493,14 @@ export const kDefaultFacilityWords = [
  * 明确不属于地点查询的问法。
  *
  * 「附近天气怎么样」「附近药店几点关门」「去合肥南站要多久」都带着地点词，
- * 但用户要的是天气、营业时间或路线耗时——这些交回原策略，不该走地图。
+ * 但用户要的是天气或路线耗时——这些交回原策略，不该走地图。
+ *
+ * **营业时间类问法不在这里**：`show_fields=business` 早就把营业时间查回来了，
+ * 把「几点关门」推给通用搜索只会得到一堆网页摘要。只有天气和路线仍然必须排除，
+ * 否则「附近天气怎么样」会被地点查询吃掉。
  */
 const kNonPlaceIntent =
-  /(天气|气温|温度|下雨|下雪|降雨|降雪|空气质量|雾霾|穿衣|冷不冷|热不热|紫外线|新闻|资讯|热搜|热点|比分|赛程|战绩|股价|汇率|油价|金价|票价|路况|限行|政策|法规|几点关门|几点开门|营业时间|开放时间|开着吗|关门|怎么走|怎么去|多远|多久|多长时间|要多久)/;
+  /(天气|气温|温度|下雨|下雪|降雨|降雪|空气质量|雾霾|穿衣|冷不冷|热不热|紫外线|新闻|资讯|热搜|热点|比分|赛程|战绩|股价|汇率|油价|金价|票价|路况|限行|政策|法规|怎么走|怎么去|多远|多久|多长时间|要多久)/;
 
 /** 周边类问法：命中就以「附近」为中心查，而不是整城搜 */
 const kAroundIntent = /(附近|周边|周围|最近的?|旁边)/;
@@ -567,6 +643,19 @@ export function detectPlaceQuery(text: string): PlaceQuery | undefined {
   };
 }
 
+/** 一条结果的营业信息；没有就返回空串（不产出「营业时间：」这种半句） */
+function formatBusiness(business?: PlaceBusiness) {
+  if (!business) return '';
+  const parts: string[] = [];
+  const today = business.openToday ?? '';
+  const week = business.openWeek ?? '';
+  // 今日与一周两份数据通常重复，只在明显不同时都留下，免得播报里念两遍
+  if (today && week && !week.includes(today)) parts.push(`营业时间 ${today}（${week}）`);
+  else if (today || week) parts.push(`营业时间 ${today || week}`);
+  if (business.area) parts.push(`商圈 ${business.area}`);
+  return parts.join(' · ');
+}
+
 /** 把地点结果拼成可注入的参考资料；距离只说「直线距离」 */
 export function formatPlaceContext(hits: PlaceHit[], query: PlaceQuery) {
   const scope = query.landmark
@@ -575,20 +664,37 @@ export function formatPlaceContext(hits: PlaceHit[], query: PlaceQuery) {
       ? '音箱所在位置附近'
       : `${query.city || '当地'}`;
 
+  // 有没有营业信息决定了要不要叮嘱「别推测开关门」：一条都没有时说了也是噪音
+  let hasBusiness = false;
   const lines = hits.map((hit, index) => {
     const parts = [`[${index + 1}] ${hit.name}`];
     if (hit.address) parts.push(hit.address);
     if (typeof hit.distance === 'number') parts.push(`直线距离约 ${hit.distance} 米`);
+    const business = formatBusiness(hit.business);
+    if (business) {
+      hasBusiness = true;
+      parts.push(business);
+    }
     return parts.join(' · ');
   });
+
+  const instruction = [
+    '请用简洁口语化的中文播报，最多说两个地点，带上地址；提到距离时说明是直线距离。',
+  ];
+  if (hasBusiness) {
+    // 营业信息只是「查到的营业时段」，不是实时开关门状态，话不能说满
+    instruction.push(
+      '营业时间照上面的原文说；上面没给营业时间的地点，就说查不到，不要猜它开着还是关门了。',
+    );
+  }
+  instruction.push('不要说查询结果之外的地点，也不要补充这些结果里没有的信息。');
 
   return [
     `以下是刚从高德地图查到的${scope}「${query.keyword}」（本次查询结果，可能不全）：`,
     '',
     lines.join('\n'),
     '',
-    '请用简洁口语化的中文播报，最多说两个地点，带上地址；提到距离时说明是直线距离。',
-    '不要说查询结果之外的地点，也不要补充这些结果里没有的信息。',
+    ...instruction,
   ].join('\n');
 }
 
@@ -644,7 +750,9 @@ export function createPlaceSearchTool(location?: string) {
     'Look up real places on a map: nearby facilities (pharmacy, hospital, supermarket, bank,',
     'charging station, restaurant ...), or facilities in a named city, and answer where they are.',
     'Use it for "where is the nearest X", "what X are near <landmark>", "which X are in <city>".',
-    'Do NOT call it for weather, news, opening hours, routes or travel time.',
+    'Results may carry opening hours: when they do, answer opening-hours questions from them,',
+    'and when they do not, say the hours are unknown instead of guessing.',
+    'Do NOT call it for weather, news, routes or travel time.',
   ];
   if (place) {
     description.push(

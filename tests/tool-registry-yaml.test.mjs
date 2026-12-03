@@ -85,8 +85,8 @@ function assertRegistryError(raw, implementations, expected) {
 test('构建产物里的清单按声明顺序解析出全部条目', () => {
   // 地点查询排在联网搜索前面：地理问法更具体，不该被通用搜索吃掉。
   // 路线查询也要排在 web_search 前面：「路况」「堵车」同属搜索关键词，
-  // 排在后面就会搜回一份高德使用说明。
-  const expected = ['search_places', 'search_route', 'web_search'];
+  // 排在后面就会搜回一份高德使用说明。天气同理：通用搜索只会搜回互相矛盾的摘要。
+  const expected = ['search_places', 'search_route', 'search_weather', 'web_search'];
   assert.deepEqual(getAgentTools().map((tool) => tool.name), expected);
   assert.deepEqual(kAgentTools.map((tool) => tool.name), expected, 'kAgentTools 就是解析出来的有序集合');
 });
@@ -109,7 +109,7 @@ test('在没有源码目录的环境里也能从构建产物加载清单', () =>
     });
     const result = JSON.parse(output.trim().split('\n').at(-1));
 
-    const expected = ['search_places', 'search_route', 'web_search'];
+    const expected = ['search_places', 'search_route', 'search_weather', 'web_search'];
     assert.deepEqual(result.names, expected, '空目录下照样能用清单里的工具');
     assert.deepEqual(result.described, expected, '模型看到的函数名与登记名一致');
   } finally {

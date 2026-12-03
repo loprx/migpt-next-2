@@ -61,6 +61,7 @@ const kEnv = {
   amapMaxResults: 'AMAP_MAX_RESULTS',
   amapRadius: 'AMAP_RADIUS',
   amapNotice: 'AMAP_NOTICE',
+  amapWeatherNotice: 'AMAP_WEATHER_NOTICE',
   historyMaxLength: 'HISTORY_MAX_LENGTH',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
@@ -265,6 +266,8 @@ export interface AppSettings {
       maxResults: number;
       radius: number;
       notice: string;
+      /** 查天气前先播的提示语；默认空串（不播） */
+      weatherNotice: string;
     };
   };
   /**
@@ -285,11 +288,28 @@ export interface AppSettings {
   invalid: string[];
 }
 
+/**
+ * 默认系统提示词。
+ *
+ * 带 `{time}` 的原因：模型训练数据里没有「今天」，不给时间就只能猜——
+ * 「今天星期几」「明天几号」这类问题的答案会随对话日期漂移。`{time}`
+ * 由 `@mi-gpt/chat` 在装配消息时替换成东八区的当前时间（含星期）。
+ *
+ * 只写在**默认值**里、不做强制追加：配置文件与环境变量的优先级更高，
+ * 部署者自定义的提示词会被原样发送，不额外拼东西。
+ */
 const kDefaultPromptSystem =
-  '你是一个智能助手，请用简洁的语言回答用户的问题，每次回答控制在150字以内。';
+  '你是一个智能助手，请用简洁的语言回答用户的问题，每次回答控制在150字以内。当前的日期、星期与时间是：{time}。';
 const kDefaultSearchNotice = '我去搜索一下，请稍等。';
 /** 查地图前的提示语；和搜索分开，因为两件事的等待时长和预期不同 */
 const kDefaultAmapNotice = '我查一下地图，请稍等。';
+/**
+ * 查天气前的提示语。
+ *
+ * 默认**空串，不播**：天气接口实测约 1 秒，与地点查询同量级，而早晨连着问几天
+ * 天气会反复听到同一句提示，比静默等待更烦。想播就配 `AMAP_WEATHER_NOTICE`。
+ */
+const kDefaultWeatherNotice = '';
 /**
  * 意图判定声明文件的默认路径。
  *
@@ -423,6 +443,11 @@ export function loadAppSettings(): AppSettings {
         maxResults: reader.number(kEnv.amapMaxResults, 'openai.amap.maxResults', 2, 1),
         radius: reader.number(kEnv.amapRadius, 'openai.amap.radius', 3000, 1),
         notice: reader.stringAllowEmpty(kEnv.amapNotice, 'openai.amap.notice', kDefaultAmapNotice),
+        weatherNotice: reader.stringAllowEmpty(
+          kEnv.amapWeatherNotice,
+          'openai.amap.weatherNotice',
+          kDefaultWeatherNotice,
+        ),
       },
     },
     profile: {
@@ -567,6 +592,7 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
         maxResults: settings.openai.amap.maxResults,
         radius: settings.openai.amap.radius,
         notice: settings.openai.amap.notice,
+        weatherNotice: settings.openai.amap.weatherNotice,
       },
       extra: {
         requestOptions: {

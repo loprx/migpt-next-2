@@ -143,6 +143,13 @@ export type OpenAIConfig = DeepPartial<{
      * 本身没有城市编码——「去机场怎么坐车」这种没说起点的问法就靠它补上。
      */
     regeoEndpoint: string;
+    /**
+     * 天气查询接口地址（v3 `weather/weatherInfo`）。
+     *
+     * 和地点搜索共用同一套 Key 与开关：同属高德，没必要再开一个开关。
+     * 天气接口**只认 adcode**（`340100` 这种），城市名和 citycode 都返回 INVALID_PARAMS。
+     */
+    weatherEndpoint: string;
     /** 单次请求超时（毫秒） */
     timeout: number;
     /** 最多播报几条结果 */
@@ -151,6 +158,13 @@ export type OpenAIConfig = DeepPartial<{
     radius: number;
     /** 真正查地图前先播的一句提示语，留空则不播 */
     notice: string;
+    /**
+     * 真正查天气前先播的一句提示语。
+     *
+     * **默认空串，不播**：实测天气接口约 1 秒，与地点查询同量级，而早晨连着问几天
+     * 天气会反复听到同一句提示，比静默等待更烦。想播就配一行，比如「我查一下天气」。
+     */
+    weatherNotice: string;
   };
   /**
    * 扩展配置
@@ -200,10 +214,12 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     directionEndpoint: 'https://restapi.amap.com/v5/direction/driving',
     transitEndpoint: 'https://restapi.amap.com/v5/direction/transit/integrated',
     regeoEndpoint: 'https://restapi.amap.com/v3/geocode/regeo',
+    weatherEndpoint: 'https://restapi.amap.com/v3/weather/weatherInfo',
     timeout: 8000,
     maxResults: 2,
     radius: 3000,
     notice: '我查一下地图，请稍等。',
+    weatherNotice: '',
   },
   extra: {
     clientOptions: {},

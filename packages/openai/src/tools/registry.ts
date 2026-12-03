@@ -4,6 +4,7 @@ import { placeSearchTool } from './place-search.js';
 import registryYaml from './registry.yaml';
 import { routeSearchTool } from './route-search.js';
 import type { AgentTool, ToolContext } from './types.js';
+import { weatherSearchTool } from './weather-search.js';
 import { webSearchTool } from './web-search.js';
 
 /**
@@ -37,7 +38,12 @@ const kRegistryFile = 'packages/openai/src/tools/registry.yaml';
  * 这里只放**实现**，不放成员也不放顺序——成员和顺序全在 YAML 里。
  * 加一个工具：来这里登记实现，再在 YAML 里写它的名字。
  */
-export const kToolImplementations: AgentTool[] = [placeSearchTool, routeSearchTool, webSearchTool];
+export const kToolImplementations: AgentTool[] = [
+  placeSearchTool,
+  routeSearchTool,
+  weatherSearchTool,
+  webSearchTool,
+];
 
 /** 实现索引：公开名称 → 实现。只用于解析 YAML 引用，不参与选成员或排序。 */
 function buildIndex(implementations: AgentTool[]) {
