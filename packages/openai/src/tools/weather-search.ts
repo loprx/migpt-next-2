@@ -461,6 +461,10 @@ export function createWeatherSearchTool(location?: string) {
 export const weatherSearchTool: AgentTool = {
   name: 'search_weather',
 
+  // 天气按 600 秒缓存：早晨连问「今天」「明天」时，同一城市同一天气不会重复请求。
+  // 取 10 分钟而不是 30 分钟，是因为气温会随时间走，隔太久复用会说过期的数。
+  cacheSeconds: 600,
+
   enabled: (ctx) => {
     const config = resolveConfig(ctx);
     return !!config.enabled && !!config.apiKey;

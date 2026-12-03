@@ -104,6 +104,7 @@ export { isToolReply } from './types.js';
 export type {
   AgentTool,
   MiDeviceSession,
+  ToolCache,
   ToolContext,
   ToolContextOutcome,
   ToolOutcome,

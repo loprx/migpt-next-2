@@ -7,6 +7,9 @@ import { detectDeviceQuery } from '@mi-gpt/openai';
 import type { LogSettings } from '@mi-gpt/utils/log';
 import { parse as parseYaml } from 'yaml';
 
+import { createMemoryPort } from './memory/port.js';
+import { createToolResultCache } from './memory/toolcache.js';
+
 /**
  * 判断小爱这次的回答是不是「答不上来」的兜底话术。
  *
@@ -73,6 +76,15 @@ const kEnv = {
   homeDeviceQueryTimeout: 'HOME_DEVICE_QUERY_TIMEOUT_MS',
   homeDeviceSpecTimeout: 'HOME_DEVICE_SPEC_TIMEOUT_MS',
   historyMaxLength: 'HISTORY_MAX_LENGTH',
+  memoryEnabled: 'MEMORY_ENABLED',
+  memoryDir: 'MEMORY_DIR',
+  memoryTtl: 'MEMORY_TTL_SECONDS',
+  memoryMaxTurns: 'MEMORY_MAX_TURNS',
+  memoryEpisodeEnabled: 'MEMORY_EPISODE_ENABLED',
+  memoryEpisodeDays: 'MEMORY_EPISODE_DAYS',
+  memoryEpisodeMax: 'MEMORY_EPISODE_MAX',
+  memoryEpisodeBudget: 'MEMORY_EPISODE_BUDGET',
+  memoryCacheEnabled: 'TOOL_CACHE_ENABLED',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
 } as const;
@@ -317,6 +329,43 @@ export interface AppSettings {
   profile: { location: string };
   prompt: { system: string };
   context: { historyMaxLength: number };
+  /**
+   * 工作记忆：把最近若干轮对话落盘，跨重启恢复。
+   *
+   * 默认**开启**且不改变任何对外行为——它只是让「进程重启后接不住上一句」
+   * 这件事不再发生。要回到旧行为，`MEMORY_ENABLED=0` 一行即可。
+   */
+  memory: {
+    enabled: boolean;
+    /** 落盘根目录；默认在持久卷上 */
+    dir: string;
+    /** 静默时长（秒）：超过它的历史在恢复时丢弃，与既有 session 语义一致 */
+    ttlSeconds: number;
+    /** 恢复的历史条数上限；为 0 表示跟随 `context.historyMaxLength` */
+    maxTurns: number;
+    /**
+     * 情节检索：隔天问「上次说的那家店」时把更早的对话召回进提示词。
+     *
+     * 与工作记忆是**两套保留期**，这点必须分清：工作记忆只看最近 600 秒，
+     * 启动时还会把更早的行裁掉；情节则按天保留，是「隔天还能想起来」的唯一来源。
+     */
+    episode: {
+      enabled: boolean;
+      /** 保留天数：超过的条目不再参与召回 */
+      days: number;
+      /** 总条数上限，超出淘汰最旧的 */
+      maxEntries: number;
+      /** 注入字符预算：与事实/摘要共享总预算时，这只是情节自己那一段的上限 */
+      budgetChars: number;
+    };
+  };
+  /**
+   * 工具结果缓存。
+   *
+   * 短期复用同一请求（天气、行情、地点），避免重复消耗外部接口与等待时间。
+   * 默认开启且是纯收益：只缓存成功结果，未命中时行为与没有缓存完全一致。
+   */
+  toolCache: { enabled: boolean };
   stream: { maxReplyLength: number };
   speaker: { heartbeat: number };
   callAIKeywords: string[];
@@ -549,6 +598,26 @@ export function loadAppSettings(filePath?: string): AppSettings {
     context: {
       historyMaxLength: reader.number(kEnv.historyMaxLength, 'context.historyMaxLength', 10, 0),
     },
+    memory: {
+      enabled: reader.boolean(kEnv.memoryEnabled, 'memory.enabled', true),
+      // 落在持久卷上：容器内除 `/data` 之外都不可写（镜像层是只读的）
+      dir: reader.string(kEnv.memoryDir, 'memory.dir', '/data/memory'),
+      ttlSeconds: reader.number(kEnv.memoryTtl, 'memory.ttlSeconds', 600, 1),
+      // 0 表示「跟随 context.historyMaxLength」：两个上限本来就该一致，
+      // 让用户只需调一个地方，但显式配了就以它为准。
+      maxTurns: reader.number(kEnv.memoryMaxTurns, 'memory.maxTurns', 0, 0),
+      episode: {
+        enabled: reader.boolean(kEnv.memoryEpisodeEnabled, 'memory.episode.enabled', true),
+        // 7 天：足够覆盖「上次」「前几天」这类指代，又不至于把半年前的对话捞回来
+        days: reader.number(kEnv.memoryEpisodeDays, 'memory.episode.days', 7, 1),
+        maxEntries: reader.number(kEnv.memoryEpisodeMax, 'memory.episode.maxEntries', 2000, 1),
+        // 400 字符：与 design D8 给情节层的配额一致
+        budgetChars: reader.number(kEnv.memoryEpisodeBudget, 'memory.episode.budgetChars', 400, 1),
+      },
+    },
+    toolCache: {
+      enabled: reader.boolean(kEnv.memoryCacheEnabled, 'toolCache.enabled', true),
+    },
     stream: {
       maxReplyLength: reader.number(kEnv.maxReplyLength, 'stream.maxReplyLength', 100, 1),
     },
@@ -718,6 +787,46 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
     context: {
       historyMaxLength: settings.context.historyMaxLength,
     },
+    /**
+     * 惰性取得工作记忆端口。
+     *
+     * 也是函数而不是实例，理由与 `miDevice` 相同但更实际：`createConfig` 会被
+     * 热加载反复调用，而记忆的目录与开关可能跟着配置变了；存实例会固化成
+     * 第一次的取值。返回 `undefined` 表示本次不启用记忆（关闭、目录不可写），
+     * `ChatBot` 按「没有记忆」继续跑。
+     *
+     * 作用域用 `MI_DID`：记忆是「某个音箱的对话」，换音箱不该接着上一台的上下文。
+     */
+    memory: () =>
+      createMemoryPort({
+        enabled: settings.memory.enabled,
+        dir: settings.memory.dir,
+        scope: did,
+        ttlSeconds: settings.memory.ttlSeconds,
+        // 0 表示跟随模型可见历史的上限：两个口径必须一致，否则多出来的部分喂进去
+        // 会让 `_addMessage` 的追加逻辑静默失效。
+        maxTurns: settings.memory.maxTurns || settings.context.historyMaxLength,
+        // 情节检索与工作记忆是两套保留期：前者按天，后者只看最近几分钟。
+        // 分开配，改一个不会动另一个。
+        episode: {
+          enabled: settings.memory.episode.enabled,
+          days: settings.memory.episode.days,
+          maxEntries: settings.memory.episode.maxEntries,
+          budgetChars: settings.memory.episode.budgetChars,
+        },
+        log,
+      }),
+    /**
+     * 工具结果缓存。
+     *
+     * 与 `memory` 不同，这里给的是**实例**而不是函数：缓存的目录只有
+     * `memory.dir` 一处决定，不像记忆端口那样要跟着作用域（`MI_DID`）走；
+     * 而 `ChatBot.init()` 本来就只在启动时取一次，不存在「热加载后要重取」
+     * 的问题。同样的目录由模块内的实例复用保证不重复打开。
+     */
+    toolCache: settings.toolCache.enabled
+      ? createToolResultCache({ dir: settings.memory.dir, log })
+      : undefined,
     stream: {
       maxReplyLength: settings.stream.maxReplyLength,
     },

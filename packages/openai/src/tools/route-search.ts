@@ -781,6 +781,9 @@ export function createRouteSearchTool(location?: string) {
 export const routeSearchTool: AgentTool = {
   name: 'search_route',
 
+  // 路线与距离同样变化慢：同一对起终点半小时内复用。
+  cacheSeconds: 1800,
+
   enabled: (ctx) => {
     const config = resolveConfig(ctx);
     return !!config.enabled && !!config.apiKey;

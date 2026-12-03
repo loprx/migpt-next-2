@@ -796,6 +796,10 @@ export function createPlaceSearchTool(location?: string) {
 export const placeSearchTool: AgentTool = {
   name: 'search_places',
 
+  // 地点很少变：同一个「附近的药店」半小时内重复问，直接复用上次结果。
+  // 只缓存成功的资料（见 `runTool`），查无结果与追问位置都不写缓存。
+  cacheSeconds: 1800,
+
   enabled: (ctx) => {
     const config = resolveConfig(ctx);
     return !!config.enabled && !!config.apiKey;

@@ -10,6 +10,7 @@ import { injectContextText } from './search.js';
 import {
   type AgentTool,
   type MiDeviceSession,
+  type ToolCache,
   type ToolContext,
   describeRegistry,
   describeTools,
@@ -122,6 +123,38 @@ export function describeWordlists() {
   };
 }
 
+/**
+ * 工具结果缓存条目的编码。
+ *
+ * 缓存的接口约定是「只存字符串」，所以结局类型得自己打包进去。`k` 用单字母
+ * 是为了让落盘的 JSON 小一点——一条条积累下来差一个数量级。
+ */
+function encodeCacheEntry(kind: 'context' | 'reply', text: string) {
+  return JSON.stringify({ k: kind, t: text });
+}
+
+/**
+ * 解回结局类型。
+ *
+ * 解析不出来就按「参考资料」处理并原样返回：这个位置最不该做的事是抛错——
+ * 缓存是增强项，一条读不懂的旧条目只该退化成「这次没有缓存」，让工具重新请求。
+ */
+function decodeCacheEntry(raw: string): { kind: 'context' | 'reply'; text: string } {
+  try {
+    const parsed = JSON.parse(raw) as { k?: unknown; t?: unknown };
+    if (
+      parsed &&
+      typeof parsed.t === 'string' &&
+      (parsed.k === 'reply' || parsed.k === 'context')
+    ) {
+      return { kind: parsed.k, text: parsed.t };
+    }
+  } catch {
+    // 非 JSON：旧格式或人工写坏的值，走下面的兜底
+  }
+  return { kind: 'context', text: raw };
+}
+
 /** 把发给模型的 messages 原样展开，用于核对注入的搜索资料到底是什么 */
 function formatMessagesForLog(messages: any[]): string {
   return messages
@@ -146,6 +179,13 @@ class _OpenAI {
    * 生命周期一开始就固定成 undefined 了。
    */
   private _miDevice?: () => MiDeviceSession | undefined;
+  /**
+   * 工具结果的短期缓存，由上层注入。
+   *
+   * 与 `_miDevice` 同一条路：存储细节（内存、文件、远端）留在实现里，
+   * `@mi-gpt/openai` 不依赖任何存储，未注入就等于「不缓存」。
+   */
+  private _toolCache?: ToolCache;
 
   config: OpenAIConfig = {};
 
@@ -157,6 +197,11 @@ class _OpenAI {
    */
   setMiDevice(getter?: () => MiDeviceSession | undefined) {
     this._miDevice = getter;
+  }
+
+  /** 注入（或清除）工具结果缓存 */
+  setToolCache(cache?: ToolCache) {
+    this._toolCache = cache;
   }
 
   init(config?: OpenAIConfig) {
@@ -389,11 +434,78 @@ class _OpenAI {
       | { status: 'empty' }
       | { status: 'reply'; text: string };
 
+    /**
+     * 缓存读写的防御包装。
+     *
+     * `ToolCache` 的契约写着「实现不得抛错」，但那是别人写的实现（文件、远端）：
+     * 磁盘满、序列化失败、网络抖一下都可能把异常漏到这里。缓存是**增强项**，
+     * 它坏了最多是这次多请求一遍接口，绝不能让一轮正常问答变成 502。
+     */
+    const readCache = (key: string) => {
+      try {
+        return this._toolCache?.get(key);
+      } catch (error) {
+        log.warn('工具缓存读取失败，本次按未命中处理', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
+      }
+    };
+    const writeCache = (key: string, value: string, ttlSeconds: number) => {
+      try {
+        this._toolCache?.set(key, value, ttlSeconds);
+      } catch (error) {
+        log.warn('工具缓存写入失败，本轮不缓存', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+
     const runTool = async (
       tool: AgentTool,
       args: Record<string, unknown>,
       reason: string,
     ): Promise<ToolRunResult> => {
+      /**
+       * 缓存键 = 工具名 + 归一化后的参数。
+       *
+       * 参数按键名排序再序列化：`{a:1,b:2}` 与 `{b:2,a:1}` 是同一次调用，
+       * 不排序会各存一份、把命中率砍一半。
+       */
+      const cacheKey = (() => {
+        if (!tool.cacheSeconds || !this._toolCache) return '';
+        const normalized = Object.keys(args)
+          .sort()
+          .map((key) => [key, args[key]]);
+        return `${tool.name}:${JSON.stringify(normalized)}`;
+      })();
+
+      if (cacheKey) {
+        const hit = readCache(cacheKey);
+        if (hit) {
+          log.info('工具结果命中缓存，跳过外部请求', { tool: tool.name, reason });
+          /**
+           * 命中后要还原**结局类型**，不能一律当成参考资料。
+           *
+           * 「直接答复」那类是必须逐字播报的读数（行情、设备功率）：把它当资料
+           * 注入提示词，模型就会用自己的话复述一遍数字——缓存反而制造了这条
+           * 本该被禁止的路径。所以写缓存时带上 `k`，读回来按原结局返回。
+           *
+           * 早于本次改动写下的条目没有这个包装（纯文本），按参考资料处理：
+           * 那是旧行为，不会让已有缓存变成错误答案。
+           */
+          const decoded = decodeCacheEntry(hit);
+          if (decoded.kind === 'reply') {
+            return { status: 'reply', text: decoded.text };
+          }
+          requestParams = {
+            ...params,
+            messages: injectContextText(params.messages as any[], decoded.text) as any,
+          };
+          return { status: 'injected' };
+        }
+      }
+
       const outcome = await tool.run(args, toolCtx);
 
       // 直接答复：缺位置、查无结果、服务不可用。这类话不能交给模型，
@@ -405,6 +517,12 @@ class _OpenAI {
           replyReason: outcome.reason,
           ...outcome.summary,
         });
+        // 只缓存「查到了」的直接答复。`unavailable`（数据源挂了）与 `no_matches`
+        // （这次没匹配上）都不写：一次抖动会让错误答案留满整个 TTL，
+        // 而 `clarify` 是追问用户，缓存它只会让追问重复出现。
+        if (cacheKey && outcome.reason === 'result') {
+          writeCache(cacheKey, encodeCacheEntry('reply', outcome.text), tool.cacheSeconds!);
+        }
         return { status: 'reply', text: outcome.text };
       }
 
@@ -413,6 +531,9 @@ class _OpenAI {
         return { status: 'empty' };
       }
 
+      if (cacheKey) {
+        writeCache(cacheKey, encodeCacheEntry('context', outcome.context), tool.cacheSeconds!);
+      }
       log.info('已注入工具结果', { tool: tool.name, reason, ...outcome.summary });
       requestParams = {
         ...params,

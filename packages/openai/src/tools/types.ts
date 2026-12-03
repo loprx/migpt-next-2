@@ -28,6 +28,23 @@ export interface MiDeviceSession {
  * 工具不该自己去翻全局配置：它只拿到这一份已经按优先级合并好的设置，
  * 这样加一个工具不需要知道配置是怎么加载的。
  */
+/**
+ * 工具结果的短期缓存。
+ *
+ * 为什么放在上下文而不是每个工具自己实现：缓存是横切关注点，四个工具各写一遍
+ * 必然在「键怎么拼、失败要不要写、过期怎么算」上分叉。挂在唯一的执行入口
+ * （`runTool`）上，加新工具只需声明一个秒数。
+ *
+ * 刻意只存字符串、不存对象：实现可以是内存、文件或远端，全部细节留在实现里，
+ * `@mi-gpt/openai` 因此不需要任何存储依赖。
+ */
+export interface ToolCache {
+  /** 取缓存；未命中或已过期返回 undefined */
+  get(key: string): string | undefined;
+  /** 写缓存；实现自己决定淘汰策略，**不得抛错** */
+  set(key: string, value: string, ttlSeconds: number): void;
+}
+
 export interface ToolContext {
   /** `webSearch` 配置段（可能与默认值合并过，字段仍可能为空） */
   webSearch?: OpenAIConfig['webSearch'];
@@ -60,6 +77,12 @@ export interface ToolContext {
    * `undefined`，所以每次调用都现取。
    */
   miDevice?: () => MiDeviceSession | undefined;
+  /**
+   * 工具结果的短期缓存。
+   *
+   * 未注入表示不缓存——行为与引入缓存之前完全一致，工具照常每次真实请求。
+   */
+  cache?: ToolCache;
   /** 用户所在地区，例如「合肥」；空串表示没配 */
   location: string;
   /**
@@ -163,4 +186,14 @@ export interface AgentTool {
   parseArgs?: (raw: string) => Record<string, unknown> | undefined;
   /** 执行并返回可注入的参考资料 */
   run: (args: Record<string, unknown>, ctx: ToolContext) => Promise<ToolOutcome | undefined>;
+  /**
+   * 结果可缓存多久（秒）。不声明表示不缓存。
+   *
+   * 只对**成功拿到可用资料**的结果生效：工具直接答复（追问位置、查无结果、
+   * 数据源不可用）一律不写缓存，否则一次数据源抖动会让错误答案留半小时。
+   *
+   * 取值按内容的变化速度定，不是按接口成本定——行情 60 秒、天气 600 秒、
+   * 地点与路线 1800 秒。
+   */
+  cacheSeconds?: number;
 }

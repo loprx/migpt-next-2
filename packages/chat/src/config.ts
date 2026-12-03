@@ -1,11 +1,33 @@
 import type { OpenAIConfig } from '@mi-gpt/openai/config';
-import type { MiDeviceSession } from '@mi-gpt/openai/tools/types';
+import type { MiDeviceSession, ToolCache } from '@mi-gpt/openai/tools/types';
 import type { StreamResponseConfig } from '@mi-gpt/stream/config';
 import type { DeepPartial } from '@mi-gpt/utils/typing';
+
+import type { IMemoryPort } from './memory.js';
 
 export type ChatConfig = DeepPartial<{
   stream: StreamResponseConfig;
   openai: OpenAIConfig;
+  /**
+   * 惰性取得工作记忆的读写端口。
+   *
+   * 也是**函数**而不是实例，理由与 `miDevice` 相同的多一层：记忆的落盘位置
+   * 取决于运行期配置（`/data` 上的目录、开关），而 `ChatBot.init()` 在配置
+   * 热加载时会被再调一次——存实例会在第一次初始化后就固化成旧配置。
+   *
+   * 放在 `ChatConfig` 顶层而不是 `context` 段里：它不是一个配置项，
+   * 是注入的运行时依赖；因此 `@mi-gpt/chat` 不需要依赖 `node:fs`，
+   * 也仍然可以被浏览器/边缘运行时引用。
+   */
+  memory: () => IMemoryPort | undefined;
+  /**
+   * 惰性取得工具结果的短期缓存。
+   *
+   * 与 `memory` 同一条路：存储细节留在实现里（内存 / 文件 / 远端），
+   * `@mi-gpt/chat` 与 `@mi-gpt/openai` 都不依赖任何存储。
+   * 不注入就等于「不缓存」，工具照常每次真实请求。
+   */
+  toolCache: ToolCache | undefined;
   /**
    * 惰性取得米家设备会话，供设备问答工具使用。
    *

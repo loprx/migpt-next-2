@@ -782,6 +782,10 @@ export async function fetchQuotes(codes: string[], config: MarketConfig) {
 export const marketQuoteTool: AgentTool = {
   name: 'search_quote',
 
+  // 行情只有 60 秒：价格时效最短，缓存久了就是在报旧价。
+  // 60 秒足够挡住「再问一遍茅台多少钱」这种连问，又不会让两分钟后的报价失真。
+  cacheSeconds: 60,
+
   enabled: (ctx) => !!resolveMarketConfig(ctx).enabled,
 
   matchRule: (messages) => kMarketIntent.test(latestUserText(messages)),
