@@ -90,6 +90,16 @@ export class _ChatBot {
       },
     }).then((answer) => {
       if (answer) {
+        // 工具直接答复（追问位置、查无结果、数据源不可用）**不经过 onStream**：
+        // `OpenAI.chat` 拿到工具结论后直接 return 整段文本，一句都没写进流。
+        // 这时必须先补写一次，否则 `result()` 恒为空串——`/ask` 会误报 502，
+        // 音箱链路 `read()` 也念不出这句追问，用户听到的是沉默。
+        //
+        // 判据用 `status === 'idle'`：只有一次 `write()` 都没发生时它才停在 idle，
+        // 正常流式回答此时已是 responding。据此区分，才不会把同一句话念两遍。
+        if (stream.status === 'idle') {
+          stream.write(answer);
+        }
         stream.flush();
         this._addMessage({
           id: randomUUID(),
