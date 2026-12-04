@@ -35,14 +35,14 @@ import {
   createRequestTrace,
 } from './requests.js';
 import { ConfigStore, ensureSeeded } from './runtime.js';
+import { handleSessions } from './sessions-route.js';
+import { type Sessions, createSessions } from './sessions.js';
 import { handleSettings } from './settings-route.js';
 import { getSecretResolver } from './settings/secrets.js';
 import { getToolEnvStore } from './settings/tool-env.js';
 import { createToolsEditor, envRefsByTool, listEntries } from './settings/tools.js';
-import { handleSessions } from './sessions-route.js';
-import { type Sessions, createSessions } from './sessions.js';
-import { ToolsStore } from './tools-store.js';
 import { handleToolActions } from './tools-route.js';
+import { ToolsStore } from './tools-store.js';
 import { currentTraceId, runWithTrace } from './trace.js';
 
 const log = createLogger('server');
@@ -660,9 +660,7 @@ async function handler(
             case 'add':
               outcome = editor.add(
                 declaration,
-                body.position === undefined
-                  ? {}
-                  : { position: Number(body.position) },
+                body.position === undefined ? {} : { position: Number(body.position) },
               );
               break;
             case 'update':
@@ -843,11 +841,12 @@ async function handler(
          * 工具执行上下文每次现取：热加载之后试调用立刻按新配置执行，
          * 否则「页面里刚改完、试一下却还是旧行为」。
          */
-        context: () => toolStateContext(settings) as Parameters<
-          typeof handleToolActions
-        >[4]['try']['context'] extends () => infer T
-          ? T
-          : never,
+        context: () =>
+          toolStateContext(settings) as Parameters<
+            typeof handleToolActions
+          >[4]['try']['context'] extends () => infer T
+            ? T
+            : never,
       },
       calls: {
         enabled: settings.tools.records.enabled,

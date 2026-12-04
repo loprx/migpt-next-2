@@ -11,6 +11,7 @@
  */
 
 export { renderDevices } from '../pages/devices.js';
+export { renderDebug } from '../pages/debug.js';
 export { renderMemory } from '../pages/memory.js';
 export { renderRequests } from '../pages/requests.js';
 export { renderSessions } from '../pages/sessions.js';

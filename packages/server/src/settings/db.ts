@@ -26,7 +26,7 @@
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { loadSqlite, type SqliteDb } from '../memory/db.js';
+import { type SqliteDb, loadSqlite } from '../memory/db.js';
 
 export interface SettingsLogger {
   info: (msg: string, detail?: Record<string, unknown>) => void;

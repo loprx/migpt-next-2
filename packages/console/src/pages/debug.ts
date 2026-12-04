@@ -71,14 +71,27 @@ function describeFailure(error: unknown): { tone: 'bad' | 'warn'; title: string;
   }
 
   if (error instanceof ApiError) {
-    // 503 = 服务端 assertConfigured 拒绝执行，message 里带着缺失的变量名。
-    // 这条不能降级成「请求失败」：缺哪些配置是唯一的下一步线索。
+    /**
+     * 503 有**两处**来源，下一步完全不同，不能合成一句话说：
+     *
+     * 1. `assertConfigured()`——缺环境变量，message 里带着缺哪几个。这一步的下一步
+     *    是去应用设置里补齐；
+     * 2. `speak()`——音箱通道没就绪（MiNA / MiOT 都没初始化，通常是小米账号没登录
+     *    成功）。配置其实是齐的，让用户去补环境变量等于指错方向。
+     *
+     * 区分依据是 message 里有没有「配置不完整」这个 `assertConfigured` 的前缀。
+     * 不靠状态码是因为两处都是 503；也不靠「有没有列变量名」，那句提示的措辞一变
+     * 判断就失效——所以这里跟着服务端那句固定的前缀走。
+     */
     if (error.status === 503) {
-      return {
-        tone: 'warn',
-        title: '服务拒绝执行：配置不完整。',
-        detail: error.message,
-      };
+      const isConfig = /配置不完整/.test(error.message);
+      return isConfig
+        ? { tone: 'warn', title: '服务拒绝执行：配置不完整。', detail: error.message }
+        : {
+            tone: 'warn',
+            title: '音箱通道还没就绪。',
+            detail: `${error.message}。多半是小米账号没登录成功，先看概览页的「音箱通道」状态；只想要文字回答可以把「请音箱朗读」关掉。`,
+          };
     }
     return { tone: 'bad', title: `服务返回 ${error.status}。`, detail: error.message };
   }
