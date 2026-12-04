@@ -1,0 +1,21 @@
+{
+  "name": "@mi-gpt/console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MiGPT 控制台：概览与调试面板（零框架，产物由 @mi-gpt/server 在 /console 同源托管）",
+  "type": "module",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsup && node scripts/copy-html.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@mi-gpt/config": "workspace:*",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "license": "MIT"
+}

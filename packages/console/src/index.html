@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- 控制台自己不该被搜索引擎收录：它只是一个运维面 -->
+    <meta name="robots" content="noindex, nofollow" />
+    <title>MiGPT 控制台</title>
+    <!--
+      资源写绝对路径，不用相对路径：页面在 `/console` 上时相对路径会解析成
+      `/assets/...`（少一层 `/console`），浏览器拿到 401 而不是样式。
+      挂载点固定为 /console（spec 要求同源同路径），所以这里可以写死。
+    -->
+    <link rel="stylesheet" href="/console/assets/console.css" />
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/console/assets/console.js"></script>
+  </body>
+</html>
