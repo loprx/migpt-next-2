@@ -111,6 +111,9 @@ const kEnv = {
   requestsRecordsEnabled: 'REQUESTS_RECORDS_ENABLED',
   requestsRecordsMaxRows: 'REQUESTS_MAX_ROWS',
   maxReplyLength: 'MAX_REPLY_LENGTH',
+  minReplyLength: 'MIN_REPLY_LENGTH',
+  streamPlayback: 'STREAM_PLAYBACK',
+  playbackTimeout: 'STREAM_PLAYBACK_TIMEOUT_MS',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
 } as const;
 
@@ -119,10 +122,20 @@ function env(name: string): string | undefined {
   return v?.trim() ? v.trim() : undefined;
 }
 
-function envBool(name: string, fallback: boolean) {
+/** 环境变量里的布尔值认这些写法；其余取值算写错，回落到调用方给的默认值 */
+const kEnvTrue = ['1', 'true', 'yes', 'on'];
+const kEnvFalse = ['0', 'false', 'no', 'off'];
+
+function envBool(name: string, fallback: boolean, invalid?: (message: string) => void) {
   const v = env(name);
   if (v === undefined) return fallback;
-  return ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
+  const lower = v.toLowerCase();
+  if (kEnvTrue.includes(lower)) return true;
+  if (kEnvFalse.includes(lower)) return false;
+  // 以前这里把任何非真值都当成 false：`STREAM_PLAYBACK=maybe` 会静默变成
+  // 「关掉」，用户以为没生效却找不到原因。写错就该回落默认并留痕。
+  invalid?.(`${name} 应为 true/false（或 1/0、yes/no、on/off），实际是 ${JSON.stringify(v)}`);
+  return fallback;
 }
 
 /**
@@ -269,7 +282,9 @@ function createReader(file: PlainObject) {
     },
 
     boolean(envName: string, path: string, fallback: boolean): boolean {
-      if (envName && env(envName) !== undefined) return envBool(envName, fallback);
+      if (envName && env(envName) !== undefined) {
+        return envBool(envName, fallback, (message) => invalid.push(message));
+      }
       const value = at(path);
       if (value === undefined) return fallback;
       if (typeof value !== 'boolean') {
@@ -506,7 +521,24 @@ export interface AppSettings {
     /** 同一设备两次读数的最短间隔：间隔内复用上一次结果并标明数据时间 */
     minIntervalSeconds: number;
   };
-  stream: { maxReplyLength: number };
+  /**
+   * 分句与播报。
+   *
+   * `playback` 决定「边生成边播」还是「整段播」：默认开启（本次改动的目的），
+   * 关掉后完全回到旧行为，不必回滚镜像。
+   *
+   * `playbackTimeoutMs` 是每段串行等待的上限：设备侧播放状态可能不可观测，
+   * 超时就播下一段，绝不永久停在某一句上。
+   */
+  stream: {
+    maxReplyLength: number;
+    /** 单个分片的最短长度；不足的并入下一段，避免碎句一句一播 */
+    minReplyLength: number;
+    /** 边生成边播；`false` 时整段播 */
+    playback: boolean;
+    /** 每段等它播完的上限 */
+    playbackTimeoutMs: number;
+  };
   speaker: { heartbeat: number };
   callAIKeywords: string[];
   /** 配置文件的状态：挂没挂、读到没有、哪一项写错了 */
@@ -873,6 +905,17 @@ export function loadAppSettings(filePath?: string): AppSettings {
     },
     stream: {
       maxReplyLength: reader.number(kEnv.maxReplyLength, 'stream.maxReplyLength', 100, 1),
+      // 8 与 `@mi-gpt/stream` 的默认值一致：改这里要同时改那边，否则页面显示与
+      // 实际分句对不上（这边的值经 `createConfig` 送进 `ChatBot.init`，是生效的那份）
+      minReplyLength: reader.number(kEnv.minReplyLength, 'stream.minReplyLength', 8, 1),
+      playback: reader.boolean(kEnv.streamPlayback, 'stream.playback', true),
+      // 30 秒与 `@mi-gpt/miot` 的默认上限一致：长句本来就要等更久
+      playbackTimeoutMs: reader.number(
+        kEnv.playbackTimeout,
+        'stream.playbackTimeoutMs',
+        30_000,
+        1000,
+      ),
     },
     speaker: {
       heartbeat: reader.number(kEnv.heartbeat, 'speaker.heartbeat', 500, 500),
@@ -1238,6 +1281,9 @@ export function createConfig(
     recordToolCall,
     stream: {
       maxReplyLength: settings.stream.maxReplyLength,
+      // 不传这一项的话 `StreamResponse` 会用自己的默认值 8——两边保持一致时看不出差别，
+      // 但部署者只改了一边（比如设 MIN_REPLY_LENGTH=2）就会以为配置没生效
+      minReplyLength: settings.stream.minReplyLength,
     },
     /**
      * 惰性取得米家设备会话。
@@ -1294,45 +1340,140 @@ export function createConfig(
 
         // 优先走 MiNA TTS：不同型号的 MIoT 指令集不同，
         // xiaomi.wifispeaker.lx06 上 doAction(5, 3) 会返回 -704220025（指令不存在）。
-        const say = async (text: string) => {
-          if (await engine.speaker.play({ text })) return true;
+        //
+        // `blocking: true` 让 `speaker.play` 等到**设备真的念完**才返回（见
+        // `packages/next/src/speaker.ts`）：逐句播报必须串行，直接连发会互相打断。
+        // `stream.playbackTimeoutMs` 是每段等待的上限，设备状态不可观测时靠它兜底。
+        const say = async (text: string, options?: { blocking?: boolean }) => {
+          const played = options?.blocking
+            ? await engine.speaker.play({
+                text,
+                blocking: true,
+                timeout: settings.stream.playbackTimeoutMs,
+              })
+            : await engine.speaker.play({ text });
+          if (played) return true;
           try {
             return await engine.MiOT.doAction(5, 3, text);
           } catch {
             return false;
           }
         };
+        /** 串行播报用：每段都等它念完；失败不外抛，交给调用方按「这轮没播出去」处理 */
+        const sayBlocking = async (text: string) => {
+          await say(text, { blocking: true });
+        };
 
         await say('正在思考中');
 
+        /**
+         * 打断判据（design 决策 7）：用户说了新问题，或引擎已经停了。
+         *
+         * 每播一段之前都问一次；命中就取消流、丢弃剩余分片，并停掉设备侧当前播放。
+         * 只清队列不停设备，会出现「已经取消但设备还在念上一句」。
+         */
+        let stoppedByUser = false;
+        const shouldStop = () => {
+          if (stoppedByUser) return true;
+          const latest = (engine as { lastMsg?: { timestamp?: number } }).lastMsg;
+          if ((latest?.timestamp ?? 0) > msg.timestamp) {
+            stoppedByUser = true;
+            return true;
+          }
+          if ((engine as { status?: string }).status === 'stopped') {
+            stoppedByUser = true;
+            return true;
+          }
+          return false;
+        };
+        const stopDevice = async () => {
+          log.info('播报被打断，停止剩余分句');
+          await engine.speaker.abortXiaoAI().catch(() => false);
+        };
+
+        /**
+         * 回退：流式请求失败时改用非流式补全并整段播报（design 决策 6）。
+         *
+         * 这条覆盖「服务商不支持 stream + tools」：报错时用户的预期是「照常听到
+         * 回答」，而不是一句沉默。补问答不上才报告失败，绝不出现空回复。
+         */
+        const fallback = async (reason: string) => {
+          log.warn('流式播报回退为整段播报', { reason });
+          try {
+            const text = await engine.askAI(msg, { stream: false });
+            if (text.text) {
+              log.info('音箱播报模型回答（回退）', { text: text.text });
+              await say(text.text);
+            }
+          } catch (error) {
+            log.warn('回退整段播报也失败', {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        };
+
         // 走流式：模型出一个短句就播一句，用户不必等整段生成完。
         // 真正要联网搜索时先播一句提示，避免长时间静默。
+        //
+        // `stream.playback=false` 时显式要非流式：完全回到旧行为（等整段生成完再
+        // 一次播），不靠「流式但只播一段」去模拟——那是两条路径，迟早不一致。
         const reply = await engine.askAI(
           msg,
-          webSearch.notice
-            ? {
-                onSearchStart: async () => {
-                  log.info('播报搜索提示', { notice: webSearch.notice });
-                  await say(webSearch.notice);
-                },
-              }
-            : undefined,
+          settings.stream.playback
+            ? webSearch.notice
+              ? {
+                  onSearchStart: async () => {
+                    log.info('播报搜索提示', { notice: webSearch.notice });
+                    await say(webSearch.notice);
+                  },
+                }
+              : undefined
+            : {
+                stream: false,
+                ...(webSearch.notice
+                  ? {
+                      onSearchStart: async () => {
+                        log.info('播报搜索提示', { notice: webSearch.notice });
+                        await say(webSearch.notice);
+                      },
+                    }
+                  : {}),
+              },
         );
 
         if (reply.stream) {
           // 按分句消费流：每句单独播是必须的——小爱对单条 TTS 文本长度有限制
           // （见 stream.maxReplyLength）。循环本身用 `playStream`（design 决策 4）：
           // 引擎默认播报与这里共用同一份实现，才不会出现两条路径各自演进。
-          //
-          // 这里暂不传 `shouldStop`：本次是纯重构，对外行为与改动前完全一致；
-          // 打断（用户开口/引擎停止时停播并清空队列）留到 4.4 再加。
-          await playStream({
+          const result = await playStream({
             stream: reply.stream,
-            play: async (text) => {
-              log.info('音箱播报模型回答', { text });
-              await say(text);
+            play: sayBlocking,
+            shouldStop,
+            onCancel: stopDevice,
+            onChunk: (text, index) => {
+              log.info('音箱播报模型回答', { text, index: index + 1 });
             },
           });
+
+          // 结局只有三种，必须分开处理：
+          // - `canceled`：用户打断或引擎停止——不再补播，否则会把刚被打断的话再念一遍；
+          // - `empty`：一个分片都没收到——回退成整段播报，总比沉默好；
+          // - `played`：把流念完了。若生成以报错收尾，已经念出去的部分保持原样。
+          if (result.status === 'empty') {
+            const outcome = await reply.stream.done;
+            if (!outcome.ok) {
+              await fallback(outcome.error.message);
+            } else {
+              await fallback('流式没有返回任何分片');
+            }
+          } else if (result.status === 'played') {
+            const outcome = await reply.stream.done;
+            if (!outcome.ok) {
+              // 已经播出去一部分再报错：补问会产生两段语义不连贯的回答，
+              // 只记日志。用户至少听到了一些内容，比再念一遍更好。
+              log.warn('流式生成中途报错，保留已播出内容', { error: outcome.error.message });
+            }
+          }
         } else if (reply.text) {
           // 非流式分支（显式 `stream: false` 或供应商不支持流）照旧整段播。
           log.info('音箱播报模型回答', { text: reply.text });

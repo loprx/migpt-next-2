@@ -1,5 +1,4 @@
-import type { IMessage } from '@mi-gpt/chat';
-import type { StreamResponse } from '@mi-gpt/stream';
+import type { ChatStream, IMessage } from '@mi-gpt/chat';
 
 export interface IReply {
   /**
@@ -12,8 +11,11 @@ export interface IReply {
   url?: string;
   /**
    * 流式响应
+   *
+   * 带 `done`：生成结束时 resolve 成成功/失败（不 reject），调用方据此决定
+   * 要不要回退成整段播报（design 决策 6）。
    */
-  stream?: StreamResponse;
+  stream?: ChatStream;
   /**
    * 已经处理过用户的消息了，不再走默认的处理逻辑
    */

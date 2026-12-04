@@ -118,3 +118,13 @@ test('maxReplyLength 调小：同样的回答被切成更多段', async () => {
   assert.equal(narrow.join(''), text, '细分之后拼起来仍必须是原文');
   assert.equal(wide.join(''), text);
 });
+
+test('直接答复不参与分句：含多个句号的追问整段作为一个播放单元', async () => {
+  const stream = fresh();
+  const direct = '需要你告诉我一个位置，我才能帮你找附近的药店。比如小区名或商场。';
+  stream.writeWhole(direct);
+  stream.flush();
+
+  assert.deepEqual(drain(stream), [direct], '整段答复不能被句号切开');
+  assert.equal(await stream.result(), direct);
+});

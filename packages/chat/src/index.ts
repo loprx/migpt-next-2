@@ -15,6 +15,23 @@ export interface IMessage {
   metadata?: Record<string, unknown>;
 }
 
+/**
+ * 一次流式回答的结局。
+ *
+ * 用「结果对象」而不是 reject：调用方多数只想判断「这次答没答上」，让它
+ * 自己 `try/catch` 反而容易漏——漏掉就是一个未处理的 rejection（进程里
+ * 只会打印一行警告，没有任何一处能据此回退）。
+ */
+export type StreamOutcome = { ok: true } | { ok: false; error: Error };
+
+/**
+ * 流式回答的句柄：既是可读的流，又是可 await 的完成信号。
+ *
+ * `done` 在生成结束（或失败）时 resolve，**永不 reject**。音箱链路拿它判断
+ * 「这一轮要不要回退成整段播报」，`/ask` 拿它判断失败原因。
+ */
+export type ChatStream = StreamResponse & { done: Promise<StreamOutcome> };
+
 export class _ChatBot {
   history: IMessage[] = [];
 
@@ -122,6 +139,11 @@ export class _ChatBot {
 
   /**
    * 处理用户消息，返回流式响应
+   *
+   * 返回的句柄既是流（`read()` / `write()` / `result()`），又带一个 `done`：
+   * 生成结束时 resolve 成 `{ ok: true }`，失败时 `{ ok: false, error }`。
+   * **它永不 reject**——这条路径以前在 `.then` 里处理错误，调用方 `await` 到
+   * 的只是流对象本身，失败信号根本传不出去（design Risks 里点名的那个问题）。
    */
   async chatWithStream(
     msg: IMessage,
@@ -130,8 +152,8 @@ export class _ChatBot {
       /** 真正发起联网搜索前的回调，用于先播报一句提示语 */
       onSearchStart?: (query: string) => void | Promise<void>;
     },
-  ) {
-    const stream = new StreamResponse();
+  ): Promise<ChatStream> {
+    const stream = new StreamResponse() as ChatStream;
     /**
      * 供应商是否报了错。
      *
@@ -140,25 +162,36 @@ export class _ChatBot {
      */
     let streamError: unknown;
 
-    OpenAI.chat({
-      requestId: msg.id,
-      onSearchStart: options?.onSearchStart,
-      createParams: {
-        messages: this._getMessages(msg),
-        stream: true,
-      },
-      onStream: (text) => {
-        if (stream.status === 'canceled') {
-          return OpenAI.cancel(msg.id);
-        }
-        stream.write(text);
-      },
-      onError: async (error) => {
-        streamError = error;
+    stream.done = (async (): Promise<StreamOutcome> => {
+      let answer = '';
+      try {
+        answer = await OpenAI.chat({
+          requestId: msg.id,
+          onSearchStart: options?.onSearchStart,
+          createParams: {
+            messages: this._getMessages(msg),
+            stream: true,
+          },
+          onStream: (text) => {
+            if (stream.status === 'canceled') {
+              return OpenAI.cancel(msg.id);
+            }
+            stream.write(text);
+          },
+          onError: async (error) => {
+            streamError = error;
+            stream.cancel();
+            await onError?.(error);
+          },
+        });
+      } catch (error) {
+        // `OpenAI.chat` 自己会把供应商错误转成空串（并走 `onError`），但其它
+        // 意外（解析、工具里的同步异常）仍可能抛出来。统一收在这里，绝不让它
+        // 变成一个没人 await 的 rejection。
+        streamError = streamError ?? error;
         stream.cancel();
-        await onError?.(error);
-      },
-    }).then((answer) => {
+      }
+
       if (answer) {
         // 工具直接答复（追问位置、查无结果、数据源不可用）**不经过 onStream**：
         // `OpenAI.chat` 拿到工具结论后直接 return 整段文本，一句都没写进流。
@@ -167,8 +200,12 @@ export class _ChatBot {
         //
         // 判据用 `status === 'idle'`：只有一次 `write()` 都没发生时它才停在 idle，
         // 正常流式回答此时已是 responding。据此区分，才不会把同一句话念两遍。
+        //
+        // 用 `writeWhole` 而不是 `write`：能走到这里的是工具直接答复（追问位置、
+        // 查无结果、数据源不可用）。那是**一句话**，按句切反而会把它切成
+        // 「需要你告诉我」「一个位置」这种断句（design 决策 5）。
         if (stream.status === 'idle') {
-          stream.write(answer);
+          stream.writeWhole(answer);
         }
         stream.flush();
         // 被打断时仍然记这条回答（模型确实答出了这段话），但要标 `truncated`：
@@ -183,17 +220,31 @@ export class _ChatBot {
           },
           stream.status === 'canceled' ? { truncated: true } : undefined,
         );
-      } else {
-        // 语音链路（永远走流式）是最需要留痕的一条：`onError` 时引擎会播一句兜底
-        // 话术，而那句话既不是模型答的、也确实播给了用户。不记标记，磁盘上就只剩
-        // 「用户问了一句」——看起来像模型选择了沉默。
-        //
-        // 三种「没有回答」分开标：报错与空答复算 failed，用户打断算 truncated。
-        const interrupted = !streamError && stream.status === 'canceled';
-        stream.cancel();
-        this._markFailed(msg, interrupted ? { truncated: true } : { failed: true });
+        return { ok: true };
       }
-    });
+
+      // 语音链路（永远走流式）是最需要留痕的一条：`onError` 时引擎会播一句兜底
+      // 话术，而那句话既不是模型答的、也确实播给了用户。不记标记，磁盘上就只剩
+      // 「用户问了一句」——看起来像模型选择了沉默。
+      //
+      // 三种「没有回答」分开标：报错与空答复算 failed，用户打断算 truncated。
+      const interrupted = !streamError && stream.status === 'canceled';
+      stream.cancel();
+      this._markFailed(msg, interrupted ? { truncated: true } : { failed: true });
+      // 打断不是失败（用户主动开口），所以 `ok: true`：调用方据此不会再回退
+      // 补问答一遍。只有真报错才带 error。
+      if (streamError) {
+        return {
+          ok: false,
+          error: streamError instanceof Error ? streamError : new Error(String(streamError)),
+        };
+      }
+      return { ok: true };
+    })();
+
+    // `done` 自己兜住所有异常（上面全部在 try 内），这里再挂一个空 catch 只是
+    // 为了让「调用方从不 await `done`」也不会触发 unhandledRejection。
+    stream.done.catch(() => {});
 
     return stream;
   }

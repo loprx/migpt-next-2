@@ -54,6 +54,24 @@ export class StreamResponse {
   }
 
   /**
+   * 写入一段**不参与分句**的文本（整段作为一个播放单元）。
+   *
+   * 给「工具直接答复」用（design 决策 5）：缺位置追问、查无结果、地图故障都是
+   * 一句话，分句没有收益，反而会把「需要你告诉我」「一个位置」这种断句念出来。
+   * 走 `write()` 的话，`。` 与 `；` 仍会被切开，所以单独开一条入口。
+   */
+  writeWhole(text: string) {
+    if (this.status === 'idle') {
+      this.status = 'responding';
+    }
+    if (this.status !== 'responding' || !text) {
+      return;
+    }
+    this._result += text;
+    this._chunks.push(text);
+  }
+
+  /**
    * 读取下一个句子分片
    */
   read(): { next?: string; noMore: boolean } {

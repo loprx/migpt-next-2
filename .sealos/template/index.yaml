@@ -139,6 +139,21 @@ spec:
         # 手动加一行即可，无需回滚镜像：
         # - name: MEMORY_ENABLED
         #   value: '0'
+        # 边生成边播报（流式回答）默认开启，参数落在外挂的 app.yaml 的 stream 段：
+        # playback=true、minReplyLength=8、playbackTimeoutMs=30000、maxReplyLength=100。
+        # 同样刻意不注入 STREAM_* / MIN_REPLY_LENGTH：环境变量优先级高于配置文件，
+        # 注入会把 app.yaml 盖掉。要临时关掉（排查「听起来像抢话」时用），
+        # 手动加一行即可，无需回滚镜像：
+        # - name: STREAM_PLAYBACK
+        #   value: '0'
+        # 米家设备问答（「我有哪些设备」「插座现在功耗多少」）默认开启，复用已有米家
+        # 登录态，不需要额外 Key。参数落在外挂的 app.yaml 的 openai.homeDevice 段：
+        # enabled=true、maxDevices=6、queryTimeoutMs=4000、specTimeoutMs=8000。
+        # 同样刻意不注入 HOME_DEVICE_*：环境变量优先级高于配置文件，注入会把 app.yaml
+        # 盖掉。要临时关掉（设备类问法回到原问答与搜索策略，并保留小爱原生回答），
+        # 手动加一行即可，无需回滚镜像：
+        # - name: HOME_DEVICE_ENABLED
+        #   value: 'false'
         - name: PORT
           value: '3000'
         resources:

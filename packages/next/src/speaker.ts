@@ -15,7 +15,12 @@ class SpeakerManager implements ISpeaker {
    *
    * 只有文字走这个等待：`url` 播放有自己的一整套状态，本次不改它的行为。
    */
-  async play({ text, url, blocking }: { text?: string; url?: string; blocking?: boolean } = {}) {
+  async play({
+    text,
+    url,
+    blocking,
+    timeout,
+  }: { text?: string; url?: string; blocking?: boolean; timeout?: number } = {}) {
     if (!MiService.MiNA) {
       return false;
     }
@@ -25,7 +30,7 @@ class SpeakerManager implements ISpeaker {
     if (text) {
       const ok = await MiService.MiNA.play({ text });
       if (ok && blocking) {
-        await this.waitForEnd(text);
+        await this.waitForEnd(text, timeout);
       }
       return ok;
     }
@@ -38,14 +43,20 @@ class SpeakerManager implements ISpeaker {
    * 设备状态查不到、或 TTS 不反映在 `mediaplayer` 状态里时，会自动退回
    * 「按字数估算时长」，所以这里不会中断播报；日志记下走的是哪条路，
    * 真机校准估算系数时以它为准。
+   *
+   * `maxWaitMs` 来自 `stream.playbackTimeoutMs`：部署者可以把「一句最多等多久」
+   * 调小，代价是长句可能没念完就开始下一句（听起来会抢话），默认值 30 秒。
    */
-  async waitForEnd(text: string) {
+  async waitForEnd(text: string, maxWaitMs?: number) {
     const mina = MiService.MiNA;
     if (!mina) {
       return;
     }
     const result = await waitForPlaybackEnd({
       text,
+      // 上限小于按字数估出的时长时，`waitForPlaybackEnd` 会以估算为准——
+      // 那是刻意的：砍到估算以下等于硬切长句。
+      ...(maxWaitMs ? { maxWaitMs } : {}),
       getStatus: async () => (await mina.getStatus()) ?? undefined,
     });
     log.debug('串行播报等待结束', {

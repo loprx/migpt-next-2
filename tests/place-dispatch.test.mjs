@@ -333,6 +333,121 @@ test('流式问答：工具挂给模型，模型不点名就不调高德', async
   }
 });
 
+test('流式 + 规则命中（strategy: rule）：地点查询照常执行，次数与非流式一致', async () => {
+  // 显式 `strategy: rule` 是「规则说了算」的模式：流式不能因为要边播就跳过取数，
+  // 否则同一句话在两种播报模式下会得到两份不同的答案。
+  const off = useFakeClient({ webSearch: { strategy: 'rule' } });
+  let nonStreamCount = 0;
+  try {
+    await OpenAI.chat({
+      createParams: { messages: userSays('合肥有哪些科技馆'), stream: false },
+    });
+    nonStreamCount = off.calls.amap.length;
+    assert.equal(nonStreamCount, 1, '非流式下规则命中执行一次高德');
+  } finally {
+    off.restore();
+  }
+
+  // 规则命中后仍要发起一次流式生成（资料已注入提示词），所以这里给的是流
+  async function* answerChunks() {
+    yield { choices: [{ delta: { content: '模型' } }] };
+    yield { choices: [{ delta: { content: '回答' } }] };
+  }
+  const on = useFakeClient({
+    webSearch: { strategy: 'rule' },
+    replies: [answerChunks()],
+  });
+  try {
+    const answer = await OpenAI.chat({
+      createParams: { messages: userSays('合肥有哪些科技馆'), stream: true },
+    });
+
+    assert.equal(on.calls.amap.length, nonStreamCount, '流式下高德请求次数与非流式一致');
+    assert.match(lastPrompt(on.calls), /科技馆/, '地点资料进了提示词');
+    assert.equal(answer, '模型回答');
+  } finally {
+    on.restore();
+  }
+});
+
+test('流式：模型同轮吐过渡话并点名 search_places，过渡话不播、工具只跑一次', async () => {
+  // 过渡话与 tool_calls 同一个 delta 到达：先看到工具调用，正文就不可信了
+  async function* transitionalChunks() {
+    yield {
+      choices: [
+        {
+          delta: {
+            content: '我查一下。',
+            tool_calls: [
+              { index: 0, id: 'call-p', type: 'function', function: { name: 'search_places' } },
+            ],
+          },
+        },
+      ],
+    };
+    yield {
+      choices: [
+        {
+          delta: {
+            tool_calls: [
+              { index: 0, function: { arguments: JSON.stringify({ keyword: '科技馆' }) } },
+            ],
+          },
+        },
+      ],
+    };
+  }
+
+  async function* finalAnswer() {
+    yield { choices: [{ delta: { content: '合肥有' } }] };
+    yield { choices: [{ delta: { content: '安徽创新馆。' } }] };
+  }
+
+  const { calls, restore } = useFakeClient({ replies: [transitionalChunks(), finalAnswer()] });
+  try {
+    let streamed = '';
+    const answer = await OpenAI.chat({
+      createParams: { messages: userSays('合肥有哪些科技馆'), stream: true },
+      onStream: (text) => {
+        streamed += text;
+      },
+    });
+
+    assert.equal(calls.amap.length, 1, '工具只执行一次');
+    assert.equal(calls.chat.length, 2, '第一轮判定 + 第二轮带资料生成');
+    assert.equal(answer, '合肥有安徽创新馆。', '最终回答来自第二次流式生成');
+    assert.equal(streamed, '合肥有安徽创新馆。', '过渡话「我查一下。」不能播出去');
+    assert.doesNotMatch(streamed, /查一下/);
+  } finally {
+    restore();
+  }
+});
+
+test('流式：模型不调工具时只有一次生成调用，正文完整', async () => {
+  async function* answerChunks() {
+    yield { choices: [{ delta: { content: '合肥' } }] };
+    yield { choices: [{ delta: { content: '明天多云。' } }] };
+  }
+
+  const { calls, restore } = useFakeClient({ replies: [answerChunks()] });
+  try {
+    let streamed = '';
+    const answer = await OpenAI.chat({
+      createParams: { messages: userSays('明天天气怎么样'), stream: true },
+      onStream: (text) => {
+        streamed += text;
+      },
+    });
+
+    assert.equal(calls.chat.length, 1, '没调工具就不该多跑一轮');
+    assert.equal(calls.amap.length, 0);
+    assert.equal(answer, '合肥明天多云。');
+    assert.equal(streamed, answer, '正文逐字放行且完整');
+  } finally {
+    restore();
+  }
+});
+
 // ── 4.1 提示语按工具区分 ─────────────────────────────────────────────────
 
 test('提示语带着工具名，播报方能区分「搜索」和「查地图」', async () => {
