@@ -15,6 +15,7 @@ import './components.css';
 
 import { UnauthorizedError } from './api.js';
 import { h, render } from './dom.js';
+import { navIcon } from './icons.js';
 import { renderLogin } from './login.js';
 import { navPlan } from './nav.js';
 import { type RouterHandle, defineRoute, navigate, routes, startRouter } from './router.js';
@@ -53,27 +54,42 @@ function handleUnauthorized() {
 function showConsole() {
   const content = h('div', { class: 'main' });
   const navItems = h('div', { class: 'nav__items' });
+  /**
+   * 「设置」单独固定在底栏上方，不跟其余七项一起滚。
+   *
+   * 它不是一页业务数据，而是会**改变其它所有页**的入口（前缀、凭据、模型地址）。
+   * 跟着列表滚到末尾会带来两个具体后果：窄屏上一屏放不下八项时，它会被折叠到视口外，
+   * 用户找不到「改配置」的入口；而它自己常被打开，滚下去再滚回来是最烦的一种日常操作。
+   * 放到「退出登录」正上方，这一栏就成为稳定的「元操作区」：上面是八页内容，下面是
+   * 设置与退登。
+   */
+  const settingsItem = h('div', { class: 'nav__fixed' });
 
   // 导航项按注册顺序渲染；未就绪的入口弱化显示，但**照样可点**——
   // 点进去能看到缺哪个接口，比藏起来有用（design D6）
   const paintNav = (activeId: string) => {
-    render(
-      navItems,
-      ...routes().map((route) =>
-        h(
-          'button',
-          {
-            class: route.ready ? 'nav__item' : 'nav__item nav__item--pending',
-            type: 'button',
-            'aria-current': route.id === activeId ? 'page' : null,
-            onclick: () => navigate(route.id),
-          },
-          route.label,
-          route.ready ? null : h('span', { class: 'spacer' }),
-          route.ready ? null : h('span', { class: 'small muted' }, '未接入'),
-        ),
-      ),
-    );
+    const all = routes();
+    const pinned = all.find((route) => route.id === 'settings');
+    const scrollable = all.filter((route) => route.id !== 'settings');
+
+    const item = (route: (typeof all)[number]) =>
+      h(
+        'button',
+        {
+          class: route.ready ? 'nav__item' : 'nav__item nav__item--pending',
+          type: 'button',
+          'aria-current': route.id === activeId ? 'page' : null,
+          onclick: () => navigate(route.id),
+        },
+        // 图标是纯装饰：`aria-hidden` 在 icons.ts 里统一加，标签文字才是读屏听到的内容
+        navIcon(route.id) ?? null,
+        h('span', { class: 'nav__label' }, route.label),
+        route.ready ? null : h('span', { class: 'spacer' }),
+        route.ready ? null : h('span', { class: 'small muted' }, '未接入'),
+      );
+
+    render(navItems, ...scrollable.map(item));
+    render(settingsItem, pinned ? item(pinned) : null);
   };
 
   const shell = h(
@@ -92,6 +108,7 @@ function showConsole() {
       h(
         'div',
         { class: 'nav__footer' },
+        settingsItem,
         // 凭据只以掩码呈现，且没有「显示原文」入口（spec 要求）
         h(
           'div',

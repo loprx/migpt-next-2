@@ -53,6 +53,29 @@ function button(root, label) {
   return findElement(root, (el) => el.className.includes('btn') && el.textContent.includes(label));
 }
 
+/**
+ * 切到某个分组页签。
+ *
+ * 设置页改成页签之后一次只渲染当前组，而下面每条用例都只关心「某一项在不在、写得对不对」。
+ * 让它们各自先切到目标组，比让用例记住「默认落在第一组」更稳：默认组哪天变了，这些
+ * 断言不会集体失效。
+ */
+async function openGroup(root, title) {
+  const tab = findElement(
+    root,
+    (el) => el.getAttribute('role') === 'tab' && textOf(el).includes(title),
+  );
+  assert.ok(tab, `要有「${title}」页签`);
+  tab.fire('click');
+  await flush(4);
+}
+
+/** 当前选中的页签标题；用来断言「切页签只换内容、不换选中态之外的东西」 */
+function selectedTab(root) {
+  const tab = findElement(root, (el) => el.getAttribute('aria-selected') === 'true');
+  return tab ? textOf(tab) : undefined;
+}
+
 /** 按标签定位一个字段行：`.field` 是本页唯一的行容器 */
 function rowOf(root, label) {
   return findElement(
@@ -198,20 +221,20 @@ test('分组按服务端下发的顺序渲染，没有字段的组给占位而�
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
-  const text = textOf(container);
-  const order = kGroups.map((group) => text.indexOf(group.title));
-  assert.ok(
-    order.every((index) => index >= 0),
-    `六个分组标题都要出现：${text}`,
+  // 页签顺序即分组顺序：六个组必须都在，且按服务端下发的次序排
+  const tabs = findAll(container, (el) => el.getAttribute('role') === 'tab');
+  assert.deepEqual(
+    tabs.map((tab) => textOf(tab).replace(/未保存|失败/g, '').trim()),
+    kGroups.map((group) => group.title),
+    '页签顺序必须照服务端下发',
   );
-  for (let i = 1; i < order.length; i += 1) {
-    assert.ok(
-      order[i - 1] < order[i],
-      `分组顺序必须照服务端下发（${kGroups[i - 1].title} 应在 ${kGroups[i].title} 之前）`,
-    );
-  }
+
+  // 一次只渲染当前组：默认落在第一组，其余组的字段不在 DOM 里
+  assert.equal(selectedTab(container), kGroups[0].title, '默认选中第一组');
+  assert.ok(rowOf(container, '系统提示词') === undefined, '非当前组的字段不该被渲染');
 
   // 外观组没有服务端字段，但**不能**是空白卡片：它的内容由前端自己填（6.4 的档位切换）
+  await openGroup(container, '外观');
   const appearance = findElement(container, (el) => el.className === 'card' && textOf(el).includes('外观'));
   assert.ok(appearance, '外观组要渲染出来');
   assert.match(textOf(appearance), /跟随系统/, '外观组里要有三档切换入口');
@@ -220,6 +243,30 @@ test('分组按服务端下发的顺序渲染，没有字段的组给占位而�
     /这一组暂时没有可改的项/,
     '外观组已经有内容了，不该再显示「暂时没有」的占位',
   );
+});
+
+test('切页签只换内容，不丢草稿', async () => {
+  stubSettings();
+
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+
+  // 用明文项验证：密钥类控件按 spec 恒为空（不回显取值），读不出草稿是设计使然
+  await openGroup(container, '提示词与地区');
+  const row = rowOf(container, '系统提示词');
+  assert.ok(row, '提示词组要有这一项');
+  const input = inputOf(row);
+  input.value = '切页签也不该丢掉的提示词';
+  input.fire('input');
+
+  // 切到别的组再切回来：值必须还在
+  await openGroup(container, '记忆');
+  assert.equal(rowOf(container, '系统提示词'), undefined, '切走后上一组的字段不该还在');
+  await openGroup(container, '提示词与地区');
+
+  const again = inputOf(rowOf(container, '系统提示词'));
+  assert.equal(again.value, '切页签也不该丢掉的提示词', '切页签不能把草稿丢掉');
+  assert.match(textOf(button(container, '保存') ?? container), /保存 1 项改动/);
 });
 
 /* ---------- 6.4 外观档位切换 ---------- */
@@ -245,6 +292,8 @@ test('外观档位：三档可切、立即生效、只写主题键不碰凭据�
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  // 外观是一个分组页签，先切过去
+  await openGroup(container, '外观');
   const card = findElement(container, (el) => el.className === 'card' && textOf(el).includes('外观'));
   assert.ok(card, '外观卡片要渲染');
 
@@ -296,6 +345,9 @@ test('三档标记落在正确的项上，且「会中断」的那档写出后�
   assert.doesNotMatch(textOf(instantRow), /需重启/);
   assert.doesNotMatch(textOf(instantRow), /会中断/);
 
+  // 另外两档在「联网与外部服务」组里
+  await openGroup(container, '联网与外部服务');
+
   // 立即但中断：标题之外必须带出服务端给的后果，否则等于把代价藏起来
   const interruptRow = rowOf(container, '控制台挂载前缀');
   assert.match(textOf(interruptRow), /立即生效，但会中断/);
@@ -330,6 +382,7 @@ test('memory.dir 旁写明「改它会让记忆与请求记录指向两个库」
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  await openGroup(container, '记忆');
   const row = rowOf(container, '记忆库目录');
   assert.match(textOf(row), /指向两个不同的库/, '这条是用户唯一能看懂「为什么不能改」的解释');
   assert.match(textOf(row), /需重启/);
@@ -355,6 +408,7 @@ test('保存成功：只提交改动项，带上 mtime，并按响应回显新�
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  await openGroup(container, '提示词与地区');
   const row = rowOf(container, '系统提示词');
   const textarea = inputOf(row);
   textarea.value = '新的提示词';
@@ -398,10 +452,13 @@ test('单项失败：标在那一项下，改动保留，其余项不回滚', as
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  await openGroup(container, '提示词与地区');
   const prompt = inputOf(rowOf(container, '系统提示词'));
   prompt.value = '第一次改';
   prompt.fire('input');
 
+  // 两项跨组：页签一次只渲染一组，各自改完再切
+  await openGroup(container, '记录与缓存');
   const maxRows = inputOf(rowOf(container, '请求记录保留条数'));
   maxRows.value = '99999';
   maxRows.fire('input');
@@ -439,6 +496,7 @@ test('409 冲突：提示文件被别人改过并给刷新入口，不自动重�
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  await openGroup(container, '提示词与地区');
   const prompt = inputOf(rowOf(container, '系统提示词'));
   prompt.value = '冲突时写的东西';
   prompt.fire('input');
@@ -496,6 +554,7 @@ test('鉴权门拒绝时的提交：把服务端原因显示在对应项上', as
   const container = makeContainer();
   await renderSettings(container, { onUnauthorized: () => {} });
 
+  await openGroup(container, '提示词与地区');
   const prompt = inputOf(rowOf(container, '系统提示词'));
   prompt.value = '试试';
   prompt.fire('input');
@@ -555,6 +614,7 @@ test('直编入口：进入前说明两边会互相覆盖，保存后设置页�
 
   // 4.7 的关键断言：直编保存后，设置页重新读取并显示刚写入的内容
   assert.ok(settingsHits >= 2, '直编保存后要重新读一次设置，页面不能停在旧快照上');
+  await openGroup(container, '提示词与地区');
   assert.match(
     inputOf(rowOf(container, '系统提示词')).value,
     /直编写入的提示词/,

@@ -142,6 +142,12 @@ export function installDom() {
   const root = new FakeElement('html');
   globalThis.document = {
     createElement: (tag) => new FakeElement(tag),
+    /**
+     * SVG 必须走 `createElementNS`：用 `createElement('svg')` 造出来的是 HTML 元素，
+     * 浏览器不会把它当矢量图渲染（页面上会是一片空白）。测试桩里两者返回同一种对象，
+     * 所以这里只需存在，但它存在本身就在提醒调用方「别用 createElement 造 svg」。
+     */
+    createElementNS: (_ns, tag) => new FakeElement(tag),
     createTextNode: (text) => new FakeText(String(text)),
     querySelector: () => null,
     getElementById: () => null,

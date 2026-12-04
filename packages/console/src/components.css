@@ -111,6 +111,37 @@ button {
   text-align: left;
   cursor: pointer;
   width: 100%;
+  /* 图标与文字共用一条基线感的垂直居中；图标绝对尺寸由下面 `.nav__icon` 定 */
+  line-height: 1;
+}
+
+/*
+ * 图标尺寸只在这里出现一次。
+ *
+ * 描边宽度、端点、圆角在 `icons.ts` 的 SVG 属性上统一；这里只管「画多大」。
+ * 16px 与 14px 字号配套，比 20px 更贴合 34px 行高，也不会让 200px 宽的侧栏显得挤。
+ */
+.nav__icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  /* 未选中时图标降一档，选中时随文字一起加强——两处都靠 currentColor */
+  opacity: 0.72;
+}
+
+.nav__item:hover .nav__icon {
+  opacity: 0.9;
+}
+
+.nav__item[aria-current="page"] .nav__icon {
+  opacity: 1;
+}
+
+/* 标签本身不换行：图标占了 16px + 8px 间隔，长标签折成两行会把行高撑破 */
+.nav__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nav__item:hover {
@@ -133,6 +164,22 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/*
+ * 固定在底栏上方的「设置」。
+ *
+ * 与下面两行（凭据掩码、退出登录）之间留一道细分隔：上七项是一组可滚的页面入口，
+ * 这里是「会改变其它所有页」的元操作区。分隔线让它们的分组关系看得出来，而不是
+ * 变成第七项之后紧贴着的又一项。
+ */
+.nav__fixed {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--sidebar-border);
 }
 
 .main {
@@ -560,6 +607,84 @@ button {
   background: var(--card);
   color: var(--foreground);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+/* ---------- 设置页页签 ---------- */
+
+/*
+ * 与 `.tabs`（外观档位那种短切换）分开一套，因为职责不同：
+ * - `.tabs` 是一段控件内部的模式切换，宽度按内容收，嵌在卡片里；
+ * - `.settings-tabs` 是整页分区切换，占满内容宽、要能横向滚动（窄屏下一行放不下
+ *   六个组），下方还有一条分隔线与当前内容相连。
+ *
+ * 合用一个类会让两处的改动互相牵制：比如这里需要 `overflow-x: auto`，而卡片里的
+ * 三档切换一旦可滚，选中项在两端的阴影就会被裁掉。
+ */
+.settings-tabs {
+  display: flex;
+  gap: 2px;
+  overflow-x: auto;
+  /* 横向滚动时高度留一档给滚动条，避免它压住页签文字 */
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+  /* 滚动到两端时不要出现「内容被切一半」的错觉 */
+  scrollbar-width: thin;
+}
+
+.settings-tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  /* 选中项只用「底部那条线」表达，和常见的下划线页签一致；不做圆角背景，
+   * 否则一整排圆角块看起来像一排按钮而不是分区 */
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  /* 页签贴住分隔线：选中态的下边框要正好压在 `.settings-tabs` 的下边框上 */
+  margin-bottom: -1px;
+}
+
+.settings-tab:hover {
+  color: var(--foreground);
+}
+
+.settings-tab[aria-selected="true"] {
+  color: var(--foreground);
+  border-bottom-color: var(--foreground);
+}
+
+.settings-tab__label {
+  /* 六个组名里有四个字以上的（「联网与外部服务」），窄屏下让它们不换行而是被裁 */
+  white-space: nowrap;
+}
+
+/*
+ * 未保存 / 失败两种标记。
+ *
+ * 用文字而不是圆点：颜色单独表达状态对色盲不友好，规则文档也要求「状态始终带文字」。
+ * 字号再降一档、加底色，才能在 34px 高的页签里读得清。
+ */
+.settings-tab__dot {
+  padding: 1px 5px;
+  border-radius: 9px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+/* 失败用警示色：它与「未保存」是两件事（一个是没提交、一个是被拒），不能同色 */
+.settings-tab__dot--bad {
+  background: color-mix(in srgb, var(--destructive) 16%, var(--card));
+  color: var(--destructive);
 }
 
 /* ---------- 空态 / 提示 ---------- */

@@ -770,12 +770,26 @@ function directEditCard(options: {
  *
  * 状态只有三块：`data`（服务端快照）、`draft`（未提交改动）、`errors`（上次保存的
  * 逐项失败原因）。`draft` 与 `errors` 分开存，是为了「保存部分失败」时只清掉成功的项。
+ *
+ * # 为什么是页签而不是一条长滚动
+ *
+ * 六个分组、七十多项字段铺成一列时，找「记忆的过期时长」要滚过整个大模型与外部服务
+ * 两屏；而且滚动位置会丢，改完一项再去另一组，回来找不到刚才改的地方。页签把这页
+ * 收成「一次只看一组」，组内的纵向长度仍然可观，但切换成本从「滚」变成「点一下」。
+ *
+ * 页签**只影响渲染**，不影响草稿：草稿按 `path` 存在这一层，切页签不丢改动，底栏的
+ * 「保存 N 项改动」也不跟着变——这是页签与「每组一个独立表单」的关键差别。若哪天
+ * 要让草稿也跟着分组隔离，那是产品决定的变更，不是这里的实现细节。
+ *
+ * 有失败项的组在页签上带一个标记：否则保存失败后用户切到别组，就再也看不到那边还有
+ * 一个红着的原因留在原地。
  */
 export async function renderSettings(
   container: HTMLElement,
   options: { onUnauthorized: () => void },
 ) {
   const fieldsSlot = h('div');
+  const tabsSlot = h('div');
   const footerSlot = h('div');
   const noticeSlot = h('div');
   const configSlot = h('div');
@@ -788,6 +802,13 @@ export async function renderSettings(
   let conflict = false;
   let saving = false;
   let summary: { tone: 'ok' | 'warn' | 'bad'; text: string } | undefined;
+  /**
+   * 当前页签是哪个组。
+   *
+   * 存组 id 而不是下标：组顺序由服务端下发，将来插一个组就会让下标整体后移，而
+   * 存 id 只需在「选中项已不在清单里」时回落第一个。
+   */
+  let activeGroup: string | undefined;
 
   const pendingCount = () => Object.keys(draft).length;
   const dirty = () => pendingCount() > 0;
@@ -885,6 +906,11 @@ export async function renderSettings(
     render(noticeSlot, globalNotices(data), submitNotice());
     render(configSlot, configCard(data));
 
+    // 选中项可能已经不在清单里（服务端换了分组、或首次进入）：回落到第一个
+    if (!activeGroup || !data.groups.some((group) => group.id === activeGroup)) {
+      activeGroup = data.groups[0]?.id;
+    }
+
     const context: RowContext = {
       draft,
       errors,
@@ -901,18 +927,71 @@ export async function renderSettings(
       },
     };
 
+    paintTabs(context);
+  };
+
+  /**
+   * 页签。
+   *
+   * 三个状态必须在页签上同时看得见，否则用户会以为「改动丢了」或「失败原因消失了」：
+   * 1. 选中态（`aria-selected`）；
+   * 2. 这一组里有没有未保存的改动；
+   * 3. 这一组里有没有上一次保存失败的原因。
+   *
+   * 用 `role="tab"` + `aria-selected` 而不是靠 class 表达选中：`aria-current="page"`
+   * 是导航用的语义，一串并列的页签里用它会让读屏把它们念成「多个当前页」。
+   */
+  const paintTabs = (context: RowContext) => {
+    if (!data) return;
+
+    render(
+      tabsSlot,
+      h(
+        'div',
+        { class: 'settings-tabs', role: 'tablist', 'aria-label': '设置分组' },
+        ...data.groups.map((group) => {
+          const groupFields = data ? data.fields.filter((field) => field.group === group.id) : [];
+          const pendingInGroup = groupFields.some((field) => draft[field.path]);
+          const failedInGroup = groupFields.some((field) => errors[field.path]);
+          const selected = group.id === activeGroup;
+
+          return h(
+            'button',
+            {
+              class: 'settings-tab',
+              type: 'button',
+              role: 'tab',
+              'aria-selected': selected ? 'true' : 'false',
+              'data-group': group.id,
+              onclick: () => {
+                activeGroup = group.id;
+                paint();
+              },
+            },
+            h('span', { class: 'settings-tab__label' }, group.title),
+            // 未保存与失败分开两种标记：一个是「你还没保存」，一个是「保存了但被拒」
+            pendingInGroup ? h('span', { class: 'settings-tab__dot' }, '未保存') : null,
+            failedInGroup
+              ? h('span', { class: 'settings-tab__dot settings-tab__dot--bad' }, '失败')
+              : null,
+          );
+        }),
+      ),
+    );
+
+    const active = data.groups.find((group) => group.id === activeGroup);
     render(
       fieldsSlot,
       h(
         'div',
         { class: 'stack' },
-        ...data.groups.map((group) =>
-          groupCard(
-            group,
-            data ? data.fields.filter((field) => field.group === group.id) : [],
-            context,
-          ),
-        ),
+        active
+          ? groupCard(
+              active,
+              data.fields.filter((field) => field.group === active.id),
+              context,
+            )
+          : null,
       ),
     );
   };
@@ -1026,6 +1105,9 @@ export async function renderSettings(
       ),
       noticeSlot,
       configSlot,
+      // 页签紧跟在配置文件状态之后：它下面那块就是「当前选中组」的内容，
+      // 放在别处会让「点了页签、内容在很远的地方变」这件事看不出因果
+      tabsSlot,
       fieldsSlot,
       footerSlot,
       directSlot,
