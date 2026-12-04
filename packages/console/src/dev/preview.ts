@@ -6,7 +6,8 @@
  * 组件类变了这里就该跟着变，两者对不上时一眼能看出来。
  *
  * 它被打进 `dist/assets/preview.html` + `preview.js`，服务跑起来后访问
- * `/console/assets/preview.html` 即可查看。**不含任何数据、也不请求任何接口**，
+ * `<前缀>/assets/preview.html`（挂在根上就是 `/assets/preview.html`）即可查看。
+ * **不含任何数据、也不请求任何接口**，
  * 因此留在产物里没有风险；页面带 noindex。
  */
 

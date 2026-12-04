@@ -74,7 +74,9 @@ docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运�
 
 本仓库已配置 GitHub Actions：推送版本 tag 后自动构建 **多架构镜像（amd64 + arm64）** 并发布到 GitHub 容器仓库。**你不需要装 Node.js，也不需要 `pnpm build`**，装好 Docker 拉下来就能跑。
 
-发布的是 **HTTP API 服务版**镜像：配置全部通过环境变量注入，对外提供 `/health`、`/say`、`/ask` 三个接口，适合给其他程序（Home Assistant、自建脚本、智能体）调用。
+发布的是 **HTTP API 服务版**镜像：配置全部通过环境变量注入。接口统一挂在 `/api` 下（`/api/health`、`/api/say`、`/api/ask`），页面挂在 `/`——适合给其他程序（Home Assistant、自建脚本、智能体）调用，也能直接在浏览器里打开控制台。
+
+要用子路径（例如反向代理把服务挂在 `https://example.com/migpt`），设环境变量 `BASE_PATH=/migpt` 即可：页面变成 `/migpt/`，接口变成 `/migpt/api/…`，**不需要重新构建镜像**。不设默认就是 `/`。
 
 **第 1 步：拉取镜像**
 
@@ -102,13 +104,13 @@ docker run -d --restart=always \
 
 各参数的含义：
 - `-v migpt-data:/data`：保存小米登录凭证缓存，重启后不用重新登录（**建议保留**）；
-- `API_TOKEN`：调用 `/say`、`/ask` 时需要带 `Authorization: Bearer <口令>`；不设则不鉴权，公网部署务必设一个；
+- `API_TOKEN`：调用 `/api/say`、`/api/ask` 时需要带 `Authorization: Bearer <口令>`；不设则不鉴权，公网部署务必设一个；
 - 想用 `passToken` 登录（密码登录触发安全验证时）：去掉 `MI_USER_ID` / `MI_PASSWORD`，改传 `-e MI_PASS_TOKEN="..."`。
 
 **第 3 步：确认它在正常工作**
 
 ```shell
-curl http://localhost:3000/health
+curl http://localhost:3000/api/health
 ```
 
 返回 `{"ok":true,...}` 表示音箱通道已连上。如果凭据没给全，服务**不会崩溃**，而是照常启动并在 `missingEnv` 里列出缺哪些变量——照着补 `-e` 重启即可。
@@ -117,13 +119,13 @@ curl http://localhost:3000/health
 
 ```shell
 # 让音箱直接说一段话
-curl -X POST http://localhost:3000/say \
+curl -X POST http://localhost:3000/api/say \
   -H "Authorization: Bearer 你的API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"text":"该睡觉啦"}'
 
 # 问一句，模型回答后由音箱播出来（speak:false 则只返回文字不播报）
-curl -X POST http://localhost:3000/ask \
+curl -X POST http://localhost:3000/api/ask \
   -H "Authorization: Bearer 你的API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"text":"今天有什么新闻"}'

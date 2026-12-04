@@ -242,7 +242,7 @@ function askPanel(options: { onUnauthorized: () => void; afterChange: () => void
   return card(
     {
       title: '提问',
-      desc: '调用 POST /ask：和音箱听到一句话时走同一条链路（工具与联网搜索都生效）',
+      desc: '调用 POST /api/ask：和音箱听到一句话时走同一条链路（工具与联网搜索都生效）',
     },
     form,
   );
@@ -346,7 +346,7 @@ function sayPanel(options: { onUnauthorized: () => void; afterChange: () => void
   return card(
     {
       title: '播报',
-      desc: '调用 POST /say：只让音箱念一段文字，不经过模型',
+      desc: '调用 POST /api/say：只让音箱念一段文字，不经过模型',
     },
     form,
   );

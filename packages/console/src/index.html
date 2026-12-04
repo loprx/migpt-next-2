@@ -7,14 +7,34 @@
     <meta name="robots" content="noindex, nofollow" />
     <title>MiGPT 控制台</title>
     <!--
-      资源写绝对路径，不用相对路径：页面在 `/console` 上时相对路径会解析成
-      `/assets/...`（少一层 `/console`），浏览器拿到 401 而不是样式。
-      挂载点固定为 /console（spec 要求同源同路径），所以这里可以写死。
+      页面挂在哪由服务端的 BASE_PATH 决定，不由前端猜。服务端发出这份 HTML 时会把
+      下面两个 %BASE_PREFIX% 替换成实际前缀（挂在根上时替换成空串），前端再读 meta
+      拼出接口地址——所以换前缀不需要重新构建产物。
+      资源用绝对路径而不是相对路径：页面在 `/debug` 这类子路径刷新时，相对路径会
+      解析成 `/assets/...`，少一层前缀，浏览器拿到 404 而不是样式。
     -->
-    <link rel="stylesheet" href="/console/assets/console.css" />
+    <meta name="migpt-base" content="%BASE_PREFIX%" />
+    <!--
+      标签页图标：与侧栏品牌块同源的「Mi」方块。
+      两份都发，由浏览器挑能用的那份：SVG 任意缩放都清晰（Chrome / Firefox / Edge），
+      PNG 给至今不认 SVG favicon 的 Safari 兜底。缺了 PNG，Safari 的标签页是一个空白方块。
+      生成方式见 scripts/make-favicon.mjs——几何只写一遍，两份格式都由它产出。
+    -->
+    <link rel="icon" type="image/svg+xml" href="%BASE_PREFIX%/assets/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="%BASE_PREFIX%/assets/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="%BASE_PREFIX%/assets/apple-touch-icon.png" />
+    <!--
+      深色主题必须在样式表**之前**落地：等 CSS 加载完再切 class，浏览器已经画过一帧
+      浅色，深色用户每次刷新都会看到一下白闪。这段脚本由 scripts/copy-html.mjs 从
+      src/theme.ts 的 kThemeScript 填进来——键名只在那边定义一处，避免两处漂开。
+    -->
+    <script>
+      %THEME_SCRIPT%
+    </script>
+    <link rel="stylesheet" href="%BASE_PREFIX%/assets/console.css" />
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/console/assets/console.js"></script>
+    <script type="module" src="%BASE_PREFIX%/assets/console.js"></script>
   </body>
 </html>

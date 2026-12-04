@@ -113,6 +113,7 @@ export function healthCard(health: Health): HTMLElement {
 
 export function runtimeConfigCard(health: Health): HTMLElement {
   const runtime = health.runtimeConfig ?? {};
+  const basePath = health.basePath ?? '/';
   const children: Child[] = [
     kv([
       ['生效文件', runtime.path ? code(runtime.path) : '—'],
@@ -122,6 +123,15 @@ export function runtimeConfigCard(health: Health): HTMLElement {
       ['最近热加载', formatTime(runtime.lastReloadAt)],
       ['触发来源', runtime.lastReason ?? '—'],
       ['文件修改时间', formatTime(runtime.mtime)],
+    ]),
+    /**
+     * 挂载前缀单独一组：它不属于「配置文件改了什么」，而是「服务认为自己在哪」。
+     * 反向代理与 `BASE_PATH` 没配对时，现象是页面打开 404 或静态资源 404，
+     * 把这两个值直接显示出来，比让人去猜前缀快得多。
+     */
+    kv([
+      ['页面前缀', basePath === '/' ? `${code('/')}（站点根）` : code(basePath)],
+      ['接口前缀', health.apiPrefix ? code(health.apiPrefix) : '—'],
     ]),
   ];
 

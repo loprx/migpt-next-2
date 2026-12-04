@@ -3,9 +3,11 @@ export {
   describeRegistry,
   describeToolStates,
   describeTools,
+  findRegisteredTool,
   findTool,
   getAgentTools,
   getAvailableTools,
+  isToolDisabled,
   kAgentTools,
   kRegistryYaml,
   kToolImplementations,
@@ -13,6 +15,7 @@ export {
   parseToolRegistry,
   parseToolRegistryFull,
   resetToolRegistry,
+  setToolEnvView,
   ToolRegistryError,
 } from './registry.js';
 export type { ParsedToolRegistry, ToolState } from './registry.js';
@@ -111,16 +114,26 @@ export {
   kBuiltinDeviceSpecs,
   kSpecInstanceEndpoint,
   kSpecInstancesEndpoint,
+  peekDeviceSpec,
   resolveDeviceSpec,
   resolveDeviceSpecFromCatalog,
 } from './device-spec.js';
-export type { DeviceSpec, MiotProp, SpecCatalogOptions } from './device-spec.js';
+export type {
+  DeviceSpec,
+  DeviceSpecPeek,
+  MiotProp,
+  SpecCatalogOptions,
+} from './device-spec.js';
 export {
+  collectSpecProps,
   createHomeDeviceTool,
   detectDeviceQuery,
   homeDeviceTool,
+  pickValues,
+  readDevice,
   resolveHomeDeviceConfig,
 } from './home-device.js';
+export type { DeviceEntry, Reading } from './home-device.js';
 export { isToolReply } from './types.js';
 export type {
   AgentTool,

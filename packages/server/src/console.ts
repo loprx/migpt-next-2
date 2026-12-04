@@ -1,13 +1,17 @@
 /**
  * 控制台静态托管。
  *
- * 目的只有一个：让控制台与既有 HTTP 接口**同域同端口**（design D3）。一旦同源，
+ * 目的只有一个：让控制台与接口**同域同端口**（design D3）。一旦同源，
  * 鉴权、CORS、Cookie 三个问题一起消失，也不需要第二份部署脚本或第二个域名。
  *
+ * 页面挂在哪由配置决定（`basePath`，默认 `/`），不再写死 `/console`：同一份镜像
+ * 可能放在站点根上，也可能被反向代理塞到 `/migpt` 这类子路径下。所以下面每个路径
+ * 都从 `joinBase(basePath, …)` 派生，没有一个字面常量。
+ *
  * 三个分支，没有第四种：
- * - `/console` 或 `/console/`       → `index.html`
- * - `/console/assets/<file>`        → 按扩展名映射 Content-Type 后返回文件
- * - 其余 `/console/...`             → `index.html`（SPA 兜底：刷新子路径不返回 404）
+ * - `<base>` 或 `<base>/`            → `index.html`（并把基路径写进页面）
+ * - `<base>/assets/<file>`           → 按扩展名映射 Content-Type 后返回文件
+ * - 其余 `<base>/...`                → `index.html`（SPA 兜底：刷新子路径不返回 404）
  *
  * 必须由 `index.ts` 在**鉴权判断之前**调用：控制台自己要先能返回登录页，若先走
  * `authorized()`，浏览器首次打开拿到的就是 401 JSON，用户永远没有输入凭据的机会。
@@ -20,6 +24,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 
 import { createLogger } from '@mi-gpt/utils/log';
+
+import { joinBase } from './base-path.js';
 
 const log = createLogger('console');
 
@@ -42,8 +48,28 @@ const kTypes: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-/** 容器内的默认位置（Dockerfile.local 拷到这里），本地开发回落到仓库内产物 */
+/** 容器内的默认位置（Dockerfile 拷到这里），本地开发回落到仓库内产物 */
 const kContainerDist = '/app/console-dist';
+
+/**
+ * 页面 HTML 里的基路径占位符。
+ *
+ * 为什么不在 HTML 里写相对路径：页面要同时能回应 `<base>` 与 `<base>/debug`
+ * 两种地址，相对路径在后者会各自解析成不同的目录；带尾斜杠时还会再错一层。
+ * 由服务端在**发出页面时**替换成实际前缀，浏览器拿到的就是确定的绝对路径。
+ */
+export const kBasePrefixToken = '%BASE_PREFIX%';
+
+/**
+ * 把页面里的基路径占位符替换成实际前缀。
+ *
+ * 前缀为根时替换成空串而不是 `/`：`%BASE_PREFIX%/assets/x.js` 要得到
+ * `/assets/x.js`，写成 `//assets/x.js` 会被当成协议相对地址，直接指向外部主机。
+ */
+export function renderPage(html: string, basePath: string): string {
+  const prefix = basePath === '/' ? '' : basePath;
+  return html.split(kBasePrefixToken).join(prefix);
+}
 
 /**
  * 产物目录。
@@ -100,7 +126,13 @@ function escapeHtml(text: string): string {
 }
 
 /** 产物缺失时给一段能照着做的说明，而不是 500 或空白页 */
-function sendNotBuilt(res: ServerResponse, dist: string, method: string | undefined) {
+function sendNotBuilt(
+  res: ServerResponse,
+  dist: string,
+  method: string | undefined,
+  basePath: string,
+) {
+  const page = joinBase(basePath, '');
   const html = `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>控制台尚未构建</title>
@@ -109,14 +141,15 @@ code{background:#f4f4f5;border:1px solid #e4e4e7;border-radius:5px;padding:1px 5
 h1{font-size:18px;margin:0 0 12px}p{margin:8px 0;color:#3f3f46}li{margin:4px 0}</style></head>
 <body>
 <h1>控制台尚未构建</h1>
-<p>服务端已在 <code>/console</code> 上接管请求，但没有找到产物目录：</p>
+<p>服务端已在 <code>${escapeHtml(page)}</code> 上接管请求，但没有找到产物目录：</p>
 <p><code>${escapeHtml(dist)}</code></p>
 <p>构建一次即可，接口服务不受影响：</p>
 <ul>
   <li><code>pnpm --filter @mi-gpt/console build</code></li>
   <li>或整体 <code>pnpm build</code></li>
 </ul>
-<p>产物在别处时，用环境变量 <code>CONSOLE_DIST</code> 指过去（默认容器内为 <code>/app/console-dist</code>）。</p>
+<p>产物在别处时，用环境变量 <code>CONSOLE_DIST</code> 指过去（默认容器内为 <code>/app/console-dist</code>）。
+页面挂载前缀由 <code>BASE_PATH</code> 决定（当前为 <code>${escapeHtml(basePath)}</code>）。</p>
 </body></html>`;
 
   if (method === 'HEAD') {
@@ -160,6 +193,7 @@ async function serveFile(
   file: string,
   type: string,
   method: string | undefined,
+  basePath: string,
 ) {
   if (method === 'HEAD') {
     res.writeHead(200, {
@@ -171,27 +205,60 @@ async function serveFile(
     return;
   }
 
+  // HTML 一律做前缀替换：`assets/preview.html` 是组件预览页，同样带占位符。
+  // 只对 HTML 做（其它类型不含占位符，也不必解码成字符串再编码回去）。
+  if (type.startsWith('text/html')) {
+    send(res, 200, type, renderPage(await readFile(file, 'utf8'), basePath));
+    return;
+  }
+
   const body = await readFile(file);
   send(res, 200, type, body);
 }
 
-async function serveIndex(res: ServerResponse, dist: string, method: string | undefined) {
+async function serveIndex(
+  res: ServerResponse,
+  dist: string,
+  method: string | undefined,
+  basePath: string,
+) {
   const indexFile = resolve(dist, 'index.html');
   if (!existsSync(indexFile)) {
-    sendNotBuilt(res, dist, method);
+    sendNotBuilt(res, dist, method, basePath);
     return;
   }
-  await serveFile(res, indexFile, kTypes['.html'] as string, method);
+
+  if (method === 'HEAD') {
+    res.writeHead(200, {
+      'Content-Type': kTypes['.html'] as string,
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end();
+    return;
+  }
+
+  // 只有页面本体需要替换基路径：它是唯一带占位符的文件，静态资源与预览页都不带
+  const html = renderPage(await readFile(indexFile, 'utf8'), basePath);
+  send(res, 200, kTypes['.html'] as string, html);
 }
 
 /**
- * 处理 `/console` 前缀的请求。
+ * 处理页面前缀下的请求（静态资源与页面本体）。
  *
- * @param path 已归一化的路径（`index.ts` 会去掉尾部斜杠），例如 `/console`、`/console/assets/console.js`
+ * @param path 已归一化的路径（`index.ts` 会去掉尾部斜杠），例如 `/`、`/assets/console.js`
+ * @param basePath 页面挂载前缀，默认 `/`
  * @returns 命中返回 `true`，未命中返回 `false` 让既有路由继续走
  */
-export function handleConsole(req: IncomingMessage, res: ServerResponse, path: string): boolean {
-  if (path !== '/console' && !path.startsWith('/console/')) return false;
+export function handleConsole(
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+  basePath = '/',
+): boolean {
+  const pageBase = joinBase(basePath, '');
+  const inside = pageBase === '/' || path === pageBase || path.startsWith(`${pageBase}/`);
+  if (!inside) return false;
 
   const method = req.method;
 
@@ -202,14 +269,15 @@ export function handleConsole(req: IncomingMessage, res: ServerResponse, path: s
   }
 
   const dist = consoleDistDir();
+  // 前缀为根时整条路径就是子路径；否则去掉前缀，只留页面内部的那一段
+  const rest = pageBase === '/' ? path : path.slice(pageBase.length) || '/';
 
   // 根路径与 SPA 兜底：任何非 assets 的子路径都返回页面本体，
   // 这样在控制台内部导航后刷新不会 404
-  const rest = path.slice('/console'.length);
   if (!rest.startsWith('/assets/')) {
-    void serveIndex(res, dist, method).catch((error) => {
+    void serveIndex(res, dist, method, basePath).catch((error) => {
       log.error('返回控制台页面失败', { err: error, dist });
-      if (!res.headersSent) sendNotBuilt(res, dist, method);
+      if (!res.headersSent) sendNotBuilt(res, dist, method, basePath);
     });
     return true;
   }
@@ -231,11 +299,11 @@ export function handleConsole(req: IncomingMessage, res: ServerResponse, path: s
 
   if (!existsSync(file) || !statSync(file).isFile()) {
     // 产物没构建（前端还没 `pnpm build`）时最常走到这里：给说明而不是干巴巴的 404
-    sendNotBuilt(res, dist, method);
+    sendNotBuilt(res, dist, method, basePath);
     return true;
   }
 
-  void serveFile(res, file, type, method).catch((error) => {
+  void serveFile(res, file, type, method, basePath).catch((error) => {
     log.error('读取控制台资源失败', { err: error, file });
     if (!res.headersSent) send(res, 500, 'text/plain; charset=utf-8', '读取资源失败');
   });

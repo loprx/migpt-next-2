@@ -146,6 +146,9 @@ importers:
       '@mi-gpt/miot':
         specifier: workspace:*
         version: link:../miot
+      '@mi-gpt/openai':
+        specifier: workspace:*
+        version: link:../openai
       '@mi-gpt/utils':
         specifier: workspace:*
         version: link:../utils

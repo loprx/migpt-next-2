@@ -12,8 +12,8 @@ import { defineConfig } from 'tsup';
  * 2. `preview` → `dist/assets/preview.{js,css}`，组件预览页（tasks 1.3 要求能
  *    在浏览器里逐项量取尺寸）。不含数据、不请求接口，随产物发布无风险。
  * 3. `api` → `dist/test/api.js`，只为 `node --test` 覆盖 200/401/非 JSON 三种情况。
- *    它不在 `/console/assets/` 之外的位置、扩展名 `.js` 虽在白名单里，但服务端
- *    只从 `assets` 目录取文件，`dist/test/` 不在其中，**永远不会**被 HTTP 发出。
+ * 4. `pages` → `dist/test/pages.js`，把页面渲染函数导出给 `node --test`。
+ *    这两份都不在 `assets` 目录里，服务端只从 `assets` 取文件，**永远不会**被 HTTP 发出。
  *
  * 目录一次清、三份分别写：`clean` 只在第一份开启，否则后一份会把前一份删掉。
  */
@@ -49,6 +49,18 @@ export default defineConfig([
   },
   {
     entry: { api: 'src/api.ts' },
+    outDir: 'dist/test',
+    target: 'es2022',
+    platform: 'neutral',
+    format: ['esm'],
+    splitting: false,
+    minify: false,
+    sourcemap: false,
+    clean: false,
+    dts: false,
+  },
+  {
+    entry: { pages: 'src/dev/pages.ts' },
     outDir: 'dist/test',
     target: 'es2022',
     platform: 'neutral',

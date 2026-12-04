@@ -348,8 +348,15 @@ button {
   width: 16px;
   height: 16px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  /*
+   * 滑块取 `--primary-foreground`：它与 `--primary` 天生互为对比色，所以「已选中」
+   * 那一档（轨道是 `--primary`）在浅色深色下都清楚。未选中时轨道是 `--input`，
+   * 与滑块接近，靠一圈 0.5px 的 `--ring` 描边把边界画出来。
+   */
+  background: var(--primary-foreground);
+  box-shadow:
+    0 0 0 0.5px var(--ring),
+    0 1px 2px rgba(0, 0, 0, 0.2);
   transition: transform 0.15s ease;
   pointer-events: none;
 }
@@ -440,11 +447,11 @@ button {
 }
 
 .dot--ok::before {
-  background: #16a34a;
+  background: var(--success);
 }
 
 .dot--warn::before {
-  background: #d97706;
+  background: var(--warning);
 }
 
 .dot--bad::before {
@@ -471,18 +478,20 @@ button {
 }
 
 .badge--ok {
-  background: #dcfce7;
-  color: #15803d;
+  /* 底色 = 语义色与卡片底混合，文字 = 语义色与正文色混合：
+     两块都跟着主题走，不必为深色再写一套色值 */
+  background: color-mix(in srgb, var(--success) 16%, var(--card));
+  color: color-mix(in srgb, var(--success) 72%, var(--foreground));
 }
 
 .badge--warn {
-  background: #fef3c7;
-  color: #a16207;
+  background: color-mix(in srgb, var(--warning) 18%, var(--card));
+  color: color-mix(in srgb, var(--warning) 72%, var(--foreground));
 }
 
 .badge--bad {
-  background: #fee2e2;
-  color: #b91c1c;
+  background: color-mix(in srgb, var(--destructive) 14%, var(--card));
+  color: color-mix(in srgb, var(--destructive) 78%, var(--foreground));
 }
 
 /* ---------- 表格 ---------- */
@@ -592,21 +601,21 @@ button {
 }
 
 .notice--bad {
-  border-color: #fecaca;
-  background: #fef2f2;
-  color: #991b1b;
+  border-color: color-mix(in srgb, var(--destructive) 38%, transparent);
+  background: color-mix(in srgb, var(--destructive) 8%, var(--card));
+  color: color-mix(in srgb, var(--destructive) 78%, var(--foreground));
 }
 
 .notice--warn {
-  border-color: #fde68a;
-  background: #fffbeb;
-  color: #92400e;
+  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, var(--card));
+  color: color-mix(in srgb, var(--warning) 80%, var(--foreground));
 }
 
 .notice--ok {
-  border-color: #bbf7d0;
-  background: #f0fdf4;
-  color: #166534;
+  border-color: color-mix(in srgb, var(--success) 38%, transparent);
+  background: color-mix(in srgb, var(--success) 8%, var(--card));
+  color: color-mix(in srgb, var(--success) 74%, var(--foreground));
 }
 
 .code {
@@ -718,7 +727,7 @@ button {
 .drawer-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.24);
+  background: var(--overlay);
 }
 
 .drawer {

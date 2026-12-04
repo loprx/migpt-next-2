@@ -11,7 +11,10 @@
  */
 import type { IMemoryPort, MemoryFlags, MemoryRecord } from '@mi-gpt/chat/memory';
 
+import { type MemoryBudget, composeMemoryFragment } from './compose.js';
 import { type MemoryLogger, normalizeScope } from './db.js';
+import { type Distiller, createDistiller } from './distill.js';
+import { type FactStore, createFactStore, detectNegations } from './facts.js';
 import { type EpisodeIndex, createEpisodeIndex } from './retrieval.js';
 import { type MemoryStore, createMemoryStore } from './turns.js';
 
@@ -32,6 +35,35 @@ export interface MemoryPortOptions {
     maxEntries: number;
     budgetChars: number;
   };
+  /** 长期事实与注入预算（P1） */
+  facts: {
+    enabled: boolean;
+    maxEntries: number;
+    /** 低于该置信度的事实不注入 */
+    minConfidence: number;
+    /**
+     * 注入预算：事实层配额 + 两层合计的硬上限。
+     *
+     * 情节层的配额**不在这里**，就是上面 `episode.budgetChars`——同一个数配两处，
+     * 迟早一处改了另一处没改，症状是「召回没用满额度」或「提示词比预算长」。
+     * 置信度门槛同理走上面的 `minConfidence`。拼装时在这里合起来。
+     */
+    budget: Omit<MemoryBudget, 'episodeChars'>;
+  };
+  /**
+   * 蒸馏（P1）。
+   *
+   * 不给就完全不启用蒸馏：没有模型调用、没有定时器，行为与引入 P1 之前一致。
+   */
+  distill?: {
+    enabled: boolean;
+    silenceSeconds: number;
+    dailyBudget: number;
+    maxTurns: number;
+    minConfidence: number;
+    /** 模型调用入口，由 `config.ts` 从既有 OpenAI 配置里接出来 */
+    complete: (prompt: string) => Promise<string>;
+  };
   log?: MemoryLogger;
 }
 
@@ -40,6 +72,30 @@ export interface ComposedMemoryPort extends IMemoryPort {
   readonly restored: number;
   /** 已索引的情节条数，供启动日志 */
   readonly episodes: number;
+  /** 当前作用域的事实条数，供 `/memory/stats` */
+  readonly facts: number;
+  /** 长期事实存储（`/memory/*` 接口与蒸馏共用） */
+  readonly factStore: FactStore;
+  /** 蒸馏器；未启用时为 undefined */
+  readonly distiller?: Distiller;
+  /** 摘要与事实的全量视图，供控制台记忆页 */
+  stats(): {
+    turns: number;
+    episodes: number;
+    facts: number;
+    negatives: number;
+    distill: { enabled: boolean; usedToday: number; dailyBudget: number };
+    /**
+     * 各层是否启用。
+     *
+     * 条数为 0 有两种完全不同的原因：这一类没开，或者开着但还没有内容。前者要去
+     * 改配置，后者只需要多用几次——合成一个「0 条」会让人去翻库文件找一个并不
+     * 存在的 bug（spec: 类别被配置关闭时不得显示为 0 条）。
+     */
+    layers: { episode: boolean; facts: boolean; turns: boolean };
+  };
+  /** 按作用域清除摘要与事实（spec: 记忆可清除） */
+  clear(options?: { keepTurns?: boolean }): void;
   /** 停止写入（连接由 `db.ts` 持有，这里不关它） */
   release(): void;
 }
@@ -69,7 +125,7 @@ function portKey(dir: string, scope: string) {
 export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort | undefined {
   if (!options.enabled) return undefined;
 
-  const { dir, ttlSeconds, log, episode } = options;
+  const { dir, ttlSeconds, log, episode, facts, distill } = options;
   const scope = normalizeScope(options.scope);
   const maxTurns = Math.max(2, options.maxTurns);
   const key = portKey(dir, scope);
@@ -80,6 +136,15 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     episode.days,
     episode.maxEntries,
     episode.budgetChars,
+    facts.enabled ? 1 : 0,
+    facts.maxEntries,
+    facts.minConfidence,
+    facts.budget.factsChars,
+    episode.budgetChars,
+    facts.budget.totalChars,
+    distill?.enabled ? 1 : 0,
+    distill?.silenceSeconds ?? 0,
+    distill?.dailyBudget ?? 0,
   ].join('/');
 
   const cached = kPorts.get(key);
@@ -106,6 +171,40 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
       })
     : undefined;
 
+  /**
+   * 长期事实。
+   *
+   * 与情节索引不同，它不依赖 `node:sqlite`（落 JSON），所以库被隔离重建时已经
+   * 记下的事实还在——「记得你是谁」比「记得上周说过什么」更值得保住。
+   */
+  const factStore: FactStore = createFactStore({
+    dir,
+    scope,
+    maxFacts: facts.maxEntries,
+    log,
+  });
+
+  /**
+   * 蒸馏器。
+   *
+   * 每段对话结束（静默阈值）后跑一次，产出摘要与事实。它有自己的每日预算与
+   * 定时器，失败只告警——与请求链路完全解耦。
+   */
+  const distiller: Distiller | undefined =
+    distill?.enabled && distill.complete
+      ? createDistiller({
+          dir,
+          scope,
+          facts: factStore,
+          silenceMs: distill.silenceSeconds * 1000,
+          dailyBudget: distill.dailyBudget,
+          maxTurns: distill.maxTurns,
+          minConfidence: distill.minConfidence,
+          complete: distill.complete,
+          log,
+        })
+      : undefined;
+
   const port: ComposedMemoryPort = {
     get restored() {
       return store.restored;
@@ -115,6 +214,14 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
       return index?.size() ?? 0;
     },
 
+    get facts() {
+      return facts.enabled ? factStore.size() : 0;
+    },
+
+    factStore,
+
+    distiller,
+
     load() {
       return store.load();
     },
@@ -123,6 +230,32 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
       store.append(msg, flags);
       // 情节只收「说过的内容」：失败标记（文本为空）索引了也没有意义
       if (index && msg.text) index.remember(msg.text, msg.timestamp);
+      // 记一次活动：蒸馏靠它判断「这段对话结束了没有」
+      if (msg.text) distiller?.noteTurn(msg.text, msg.timestamp);
+      /**
+       * 用户否定就当场兑现（tasks 2.4）。
+       *
+       * 放在写入路径而不是等蒸馏：用户说「不对，我不叫张三」之后，下一轮问答就
+       * 不该再被注入「张三」——等 60 秒静默后再改，中间这段时间它会一直错下去。
+       *
+       * 只认**用户自己**说的话：助手复述「您叫张三吗」里也带着那个值，照它删就是
+       * 把一次确认当成纠正。
+       */
+      if (facts.enabled && msg.sender === 'user' && msg.text) {
+        try {
+          for (const fact of detectNegations(msg.text, factStore.list())) {
+            if (!factStore.remove(fact.key, fact.value)) continue;
+            // 删掉不够：不写负样本，下一次蒸馏会把同一个值再抽回来（「删了又出现」）
+            factStore.addNegative(fact.key, fact.value);
+            log?.info('用户否定了已记下的信息，已删除并阻止再次写入', {
+              key: fact.key,
+            });
+          }
+        } catch (error) {
+          // 否定处理失败只是「这次没纠正」，对话不受影响
+          log?.warn('处理用户否定失败，本次不删除', { error: (error as Error).message });
+        }
+      }
     },
 
     appendPending(msg: MemoryRecord, flags: MemoryFlags) {
@@ -130,16 +263,74 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     },
 
     /**
-     * 取相关往事（P3）。
+     * 取要注入提示词的记忆片段（P1 + P3）。
      *
      * 纯本地查询，不发外部请求；任何异常都退化成空串，调用方按「没有记忆」处理。
+     *
+     * 两层的顺序与配额由 `compose.ts` 决定：事实在前、情节在后，各自不超配额，
+     * 合计不超总预算；超预算时先砍事实再砍情节。
      */
     fragment(query: string) {
-      if (!index || !query) return '';
+      if (!query) return '';
+      let episodes = '';
       try {
-        return index.recall(query, episode.budgetChars);
+        if (index) episodes = index.recall(query, episode.budgetChars);
+      } catch {
+        episodes = '';
+      }
+      try {
+        const composed = composeMemoryFragment(
+          { facts: facts.enabled ? factStore.list() : [], episodes },
+          // 预算（字符数）与置信度门槛（事实规则）在配置里是两段，在这里才合成
+          // 一个 `ComposeOptions`。两层都过一遍：预案超了先砍事实，见 compose.ts。
+          // 情节配额取自 `episode.budgetChars`：召回与拼装必须用同一个数，
+          // 否则召回按 400 取、拼装按 300 砍，白查一遍还看不出来。
+          {
+            ...facts.budget,
+            episodeChars: episode.budgetChars,
+            minConfidence: facts.minConfidence,
+          },
+        );
+        return composed.text;
       } catch {
         return '';
+      }
+    },
+
+    stats() {
+      return {
+        turns: store.restored,
+        episodes: index?.size() ?? 0,
+        facts: facts.enabled ? factStore.size() : 0,
+        negatives: facts.enabled ? factStore.negatives().length : 0,
+        distill: {
+          enabled: !!distiller,
+          usedToday: distiller?.usedToday() ?? 0,
+          dailyBudget: distill?.dailyBudget ?? 0,
+        },
+        layers: {
+          // 工作记忆随端口一起存在，走到这里就是开着的
+          turns: true,
+          // `createEpisodeIndex` 只在 episode.enabled 时才被调用，所以有实例即启用
+          episode: !!index,
+          facts: facts.enabled,
+        },
+      };
+    },
+
+    /**
+     * 按作用域清除记忆（spec: 记忆可清除）。
+     *
+     * 默认连工作记忆一起清——「清除记忆」在用户眼里就是「让它忘掉」，只清一半
+     * 会让人以为没生效。需要保留最近对话时传 `keepTurns: true`。
+     */
+    clear(options) {
+      try {
+        factStore.clear();
+        index?.clear();
+        if (!options?.keepTurns) store.clear();
+      } catch (error) {
+        log?.warn('清除记忆失败', { error: (error as Error).message });
       }
     },
 
@@ -152,6 +343,8 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
       // `createMemoryPort()`（同参数）拿到一个「已停写」的端口——症状是对话
       // 正常但磁盘上什么都没有，看起来像「记忆没落盘」。
       if (kPorts.get(key)?.port === port) kPorts.delete(key);
+      // 定时器不随端口一起留下：热加载会重建端口，旧的一直在后台跑就是泄漏
+      distiller?.stop();
       store.release();
     },
   };
@@ -162,6 +355,8 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     scope,
     restored: store.restored,
     episodes: index?.size() ?? 0,
+    facts: facts.enabled ? factStore.size() : 0,
+    distill: !!distiller,
     ttlSeconds: Math.max(1, ttlSeconds),
     maxTurns,
     episode: episode.enabled,

@@ -1,6 +1,7 @@
 import { ChatBot, type IMessage } from '@mi-gpt/chat';
 import type { AskAIOptions, IReply } from '@mi-gpt/engine/base';
 import { type EngineConfig, MiGPTEngine } from '@mi-gpt/engine/index';
+import { OpenAI } from '@mi-gpt/openai';
 import { deepMerge, sleep } from '@mi-gpt/utils';
 import { createLogger } from '@mi-gpt/utils/log';
 import type { DeepPartial, Prettify } from '@mi-gpt/utils/typing';
@@ -126,12 +127,30 @@ class MiJiaEngine extends MiGPTEngine {
    * 模型客户端与流式参数，轮询线程继续跑。
    *
    * 能热更新的都是「装配参数」（提示词、地区、搜索/高德/行情开关、超时、
-   * 单句长度、上下文条数）；账号、密钥、端口仍要重启才生效。
+   * 单句长度、上下文条数）；小米账号与端口仍要重启才生效。
+   *
+   * 模型凭据（`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `EXA_API_KEY`）现在也能在
+   * 运行期变——设置页写的。但**光把新配置送进 `ChatBot.init` 没用**：
+   * `OpenAI.init` 里是 `this._client ??= new OpenAIClient({...})`，客户端一旦存在，
+   * 新 `apiKey` 就被完全忽略。所以调用方必须在凭据真的变了时传
+   * `credentialsChanged: true`，这里先把客户端扔掉，`init` 才会按新值重建。
+   *
+   * 为什么由调用方判断「真的变了」而不是每次都重建：重建会丢掉连接池与
+   * keep-alive，而启动后大部分热加载改的是提示词、开关这类东西，没必要切断
+   * 已建立的连接。
    */
-  applyConfig(config: MiGPTConfig) {
+  applyConfig(config: MiGPTConfig, options: { credentialsChanged?: boolean } = {}) {
     this.config = deepMerge(kDefaultMiGPTConfig, config);
+    /**
+     * 只重置客户端，**不碰 `ChatBot.history` 与记忆端口**。
+     *
+     * 不能改用 `ChatBot.dispose()`：它会执行 `this.history = []` 并清掉记忆端口，
+     * 于是每次换 Key 都丢一次当前对话上下文——用户会发现自己刚说过的指代突然
+     * 接不上了。`resetClient()` 只做 `_client = undefined` 这一件事。
+     */
+    if (options.credentialsChanged) OpenAI.resetClient();
     // ChatBot.init 会重新应用 prompt/context/stream 与 openai 各段配置；
-    // 已建的 HTTP 客户端不会被重建（凭据只来自环境变量，运行期不会变）
+    // 客户端若刚被重置，这里会按新的 baseURL / apiKey 重建
     ChatBot.init(this.config as any);
   }
 

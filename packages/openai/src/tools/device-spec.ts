@@ -300,3 +300,36 @@ export async function resolveDeviceSpec(
   specCache.set(key, resolved ?? null);
   return resolved;
 }
+
+/**
+ * 「这个型号能不能读」的三态结论。
+ *
+ * 必须是三态而不是「有/无」：`unsupported`（查过，这型号本来就不测电）与 `unknown`
+ * （还没查过）对用户的含义完全不同——前者再点也没用，后者点一下就会去解析。
+ * 把它们压成同一种「不支持」，会让一台插座被误判成不测电。
+ */
+export type DeviceSpecPeek =
+  | { state: 'resolved'; spec: DeviceSpec }
+  | { state: 'unsupported' }
+  | { state: 'unknown' };
+
+/**
+ * 只看内置表与解析缓存，**不发起任何网络请求**。
+ *
+ * 设备清单要判断「这个型号支持读数吗」，但清单里可能有十几台设备：为每一台都去查
+ * 规格库就是十几次第三方请求，页面打开要等到天荒地老。所以列表查询只用零成本的
+ * 来源——内置表命中，或本进程之前解析过的缓存。查不到就如实标「未知，读取时再解析」，
+ * 而不是为了显得确定而去联网。
+ */
+export function peekDeviceSpec(model: string): DeviceSpecPeek {
+  const key = String(model ?? '').trim();
+  if (!key) return { state: 'unknown' };
+  const builtin = kBuiltinDeviceSpecs[key];
+  if (builtin) return { state: 'resolved', spec: builtin };
+  // 缓存里存 null 表示「解析过，但这型号没有可用计量属性」
+  if (specCache.has(key)) {
+    const cached = specCache.get(key);
+    return cached ? { state: 'resolved', spec: cached } : { state: 'unsupported' };
+  }
+  return { state: 'unknown' };
+}

@@ -14,6 +14,12 @@
  * 以包内为准并同步回 docs/migpt-ui-rules.md。
  */
 :root {
+  /*
+   * `color-scheme` 决定浏览器自己画的那几样东西：原生下拉框的弹层、滚动条、
+   * 自动填充底色、表单控件的默认文字色。只翻转我们自己的变量、不声明它，
+   * 深色下会出现「白底的原生 select 弹层」这类只在点击时才暴露的破绽。
+   */
+  color-scheme: light;
   --background: #fafafa;
   --foreground: #0a0a0a;
   --card: #ffffff;
@@ -33,11 +39,17 @@
   --border: #e4e4e7;
   --input: #e4e4e7;
   --ring: #a1a1aa;
-  --chart-1: #f97316;
-  --chart-2: #0d9488;
-  --chart-3: #1e3a8a;
-  --chart-4: #eab308;
-  --chart-5: #f59e0b;
+  /*
+   * 语义色只有这三个：成功、警告、危险。标记与提示条的底色、描边都由它们
+   * 与 `--card` / `--foreground` 按比例混出来（见 components.css），所以换主题
+   * 只需要改这里，不必为浅色深色各写一套。
+   *
+   * 控制台不画图（没有 canvas，没有作图的 svg），原 sealos-ui 里的
+   * `--chart-1..5` 因此没有复制过来：留着会让人以为这里有一套需要遵守的图表色。
+   */
+  --success: #16a34a;
+  --warning: #d97706;
+  --overlay: rgba(0, 0, 0, 0.24);
   --sidebar: #ffffff;
   --sidebar-foreground: #18181b;
   --sidebar-primary: #18181b;
@@ -49,6 +61,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --background: #18181b;
   --foreground: #fafafa;
   --card: #27272a;
@@ -68,11 +81,11 @@
   --border: #27272a;
   --input: rgba(255, 255, 255, 0.15);
   --ring: #71717a;
-  --chart-1: #3b82f6;
-  --chart-2: #10b981;
-  --chart-3: #f59e0b;
-  --chart-4: #a855f7;
-  --chart-5: #f43f5e;
+  /* 深色下这两个要提亮：同一份 #16a34a 落在深底上会糊成一团看不清 */
+  --success: #22c55e;
+  --warning: #fbbf24;
+  /* 深色底上 24% 的黑几乎看不出层次，遮罩要更实 */
+  --overlay: rgba(0, 0, 0, 0.6);
   --sidebar: #27272a;
   --sidebar-foreground: #fafafa;
   --sidebar-primary: #3b82f6;

@@ -1,7 +1,7 @@
 /**
  * 极简 hash 路由。
  *
- * 用 hash 而不是 History API：服务端对 `/console/*` 已做 SPA 兜底，但 hash 路由
+ * 用 hash 而不是 History API：服务端对页面前缀下的任意子路径已做 SPA 兜底，但 hash 路由
  * 能让「刷新后停在当前页」在不依赖任何服务端约定的前提下成立，也让静态预览
  * （直接打开 dist/index.html）可以工作。
  */

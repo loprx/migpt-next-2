@@ -45,6 +45,22 @@ function withTempDir(run) {
 const makeIndex = (dir, options = {}) =>
   createEpisodeIndex({ dir, scope: kScope, retentionDays: 7, maxEntries: 2000, ...options });
 
+/**
+ * 端口参数里与情节无关的那几段（事实、注入预算、蒸馏）。
+ *
+ * 抽出来是因为它们在本文件里只是「填满必填项」：情节的用例不该逐个复述事实层的
+ * 默认值，否则今后调事实配额，这里全都要跟着改一遍。
+ */
+const kPortRest = {
+  facts: {
+    enabled: true,
+    maxEntries: 200,
+    minConfidence: 0.5,
+    // 情节层的配额在这里：召回与拼装共用同一个数（`budget.episodeChars` 已合并进来）
+    budget: { factsChars: 400, totalChars: 800 },
+  },
+};
+
 test('切词：中文切成交叠 2-gram，单字保留，英文数字按词转小写', () => {
   assert.deepEqual(tokenize('药店'), ['药店']);
   assert.deepEqual(tokenize('那家店'), ['那家', '家店']);
@@ -189,6 +205,7 @@ test('组合端口：情节关闭时没有往事，工作记忆照常', () => {
       ttlSeconds: 600,
       maxTurns: 10,
       episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      ...kPortRest,
     });
     assert.ok(port, '情节关闭不该让整个记忆端口失效');
     assert.equal(port.episodes, 0);
@@ -212,6 +229,7 @@ test('组合端口：写入的对话会进索引，能被 fragment 召回', () =
       ttlSeconds: 600,
       maxTurns: 10,
       episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+      ...kPortRest,
     };
     const port = createMemoryPort(options);
     assert.ok(port);

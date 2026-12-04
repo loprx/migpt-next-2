@@ -6,7 +6,7 @@
   "type": "module",
   "files": ["dist"],
   "scripts": {
-    "build": "tsup && node scripts/copy-html.mjs",
+    "build": "tsup && node scripts/make-favicon.mjs && node scripts/copy-html.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {

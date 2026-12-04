@@ -44,6 +44,8 @@ interface TurnRow {
 export interface MemoryStore extends IMemoryPort {
   /** 恢复时实际读回的条数（不含本次进程新增），供启动日志使用 */
   readonly restored: number;
+  /** 清空本作用域的正文与标记（「清除记忆」用） */
+  clear(): void;
   /** 停止写入（连接由 `db.ts` 持有，这里不关它） */
   release(): void;
 }
@@ -226,6 +228,21 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore | un
     flush() {
       // SQLite 的写入在 INSERT 返回时已提交，无需额外动作。
       // 接口留着是为了 `IMemoryPort` 的形状稳定。
+    },
+
+    /**
+     * 清空本作用域的正文与标记（「清除记忆」用）。
+     *
+     * 内存里那份一起清：只删库不清内存，就会出现「接口说清了、下一轮还在用」
+     * ——`load()` 读的是内存那份，它才是 `ChatBot` 真正的历史来源。
+     */
+    clear() {
+      try {
+        db.prepare('DELETE FROM turns WHERE scope = ?').run(scope);
+      } catch (error) {
+        log?.warn('清空工作记忆失败', { error: (error as Error).message });
+      }
+      history.length = 0;
     },
 
     release() {

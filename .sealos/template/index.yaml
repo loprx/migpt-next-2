@@ -7,7 +7,7 @@ spec:
   url: ''
   gitRepo: ''
   author: ''
-  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/health、/say、/ask），远端应用可主动让音箱说话或提问。凭据可在部署时填写，也可部署后在应用设置里补。
+  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。凭据可在部署时填写，也可部署后在应用设置里补。
   readme: ''
   icon: ''
   templateType: inline

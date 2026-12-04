@@ -136,7 +136,7 @@ export function createHomeDeviceTool() {
 }
 
 /** 设备清单里我们关心的字段 */
-interface DeviceEntry {
+export interface DeviceEntry {
   did?: string;
   name?: string;
   model?: string;
@@ -219,7 +219,7 @@ const kUnitCritical = new Set(['power', 'voltage', 'current']);
  * 必须看 `code`：只读 `value` 会把「读不到」和「读到 0」混为一谈，而这两件事对
  * 用户的意义完全相反（待机 0W vs 没读到）。
  */
-function pickValues(
+export function pickValues(
   slots: Array<{ slot: string; prop: { siid: number; piid: number; scale?: number } }>,
   rows: any[],
 ) {
@@ -271,7 +271,7 @@ function pickValues(
  * 判断永远不成立，网关照实返回 `-704040003`（属性不存在）时也只播一句含糊的
  * 「没有返回可用的读数」，用户得不到「这台设备不支持测电」这个真正的结论。
  */
-function collectSpecProps(spec: DeviceSpec) {
+export function collectSpecProps(spec: DeviceSpec) {
   const slots: Array<[string, { siid: number; piid: number; scale?: number } | undefined]> = [
     ['switch', spec.switch],
     ['power', spec.power],
@@ -302,7 +302,7 @@ function refuse(
 }
 
 /** 读一台设备的结果：数值、缺项，以及「为什么没读到」 */
-interface Reading {
+export interface Reading {
   name: string;
   values: Record<string, number | boolean>;
   missing: string[];
@@ -322,7 +322,7 @@ interface Reading {
  * 单台问答与合计都用它，所以失败原因在这里一次说清：离线、没有设备标识、型号查
  * 不到读数方式、读不到响应、属性全不存在。每条都能直接播报，调用方不用再猜。
  */
-async function readDevice(
+export async function readDevice(
   session: MiDeviceSession,
   device: DeviceEntry,
   config: { queryTimeout: number; specTimeout: number },

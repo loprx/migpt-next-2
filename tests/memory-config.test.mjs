@@ -63,6 +63,22 @@ test('默认值：开启、落在持久卷、静默 600 秒、条数跟随历史
       maxTurns: 0,
       // 情节检索（P3）与工作记忆是两套保留期：这里按天，上面的 ttlSeconds 按分钟
       episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+      // 长期事实（P1）：默认开启也不花钱——写入只发生在蒸馏产出时，而蒸馏默认关闭
+      facts: { enabled: true, maxEntries: 200, minConfidence: 0.5 },
+      // 注入预算（design D8）：事实 ≤400 + 情节 ≤400，合计硬上限 800
+      // 情节层的配额只有一处：`episode.budgetChars`。配两处必然有一天对不上。
+      budget: { factsChars: 400, totalChars: 800 },
+      // 蒸馏默认关闭（design Migration Plan 第 2 条）：它要花模型调用
+      distill: {
+        enabled: false,
+        silenceSeconds: 60,
+        dailyBudget: 200,
+        maxTurns: 20,
+        // 写入门槛比注入门槛（0.5）更严：宁可少记，也不要记错
+        minConfidence: 0.6,
+        // 蒸馏单独配模型：按对话段的量算，用便宜的小模型就够
+        model: 'deepseek-chat',
+      },
     });
     assert.deepEqual(settings.invalid, []);
   });
@@ -126,6 +142,16 @@ test('非法值回落默认并记入 invalid，而不是让服务起不来', () 
         ttlSeconds: 600,
         maxTurns: 0,
         episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+        facts: { enabled: true, maxEntries: 200, minConfidence: 0.5 },
+        budget: { factsChars: 400, totalChars: 800 },
+        distill: {
+          enabled: false,
+          silenceSeconds: 60,
+          dailyBudget: 200,
+          maxTurns: 20,
+          minConfidence: 0.6,
+          model: 'deepseek-chat',
+        },
       });
       const invalid = settings.invalid.join('\n');
       assert.match(invalid, /memory\.enabled/);

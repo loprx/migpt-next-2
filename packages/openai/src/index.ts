@@ -67,10 +67,21 @@ export {
   stripHtml,
 } from './search.js';
 export type { ExaSearchConfig, LocalSearchConfig, SearchHit } from './search.js';
-export { detectDeviceQuery, homeDeviceTool } from './tools/index.js';
+export {
+  detectDeviceQuery,
+  homeDeviceTool,
+  kBuiltinDeviceSpecs,
+  peekDeviceSpec,
+  readDevice,
+  resolveDeviceSpec,
+} from './tools/index.js';
 export type {
   AgentTool,
+  DeviceEntry,
+  DeviceSpec,
+  DeviceSpecPeek,
   MiDeviceSession,
+  Reading,
   ToolContext,
   ToolOutcome,
 } from './tools/index.js';
@@ -78,15 +89,20 @@ export {
   applyToolRegistry,
   describeRegistry,
   describeToolStates,
+  findRegisteredTool,
+  envRefsOf,
   getAgentTools,
   getAvailableTools,
   getFacilityWords,
+  isToolDisabled,
   kDefaultFacilityWords,
   kRegistryYaml,
   kToolImplementations,
+  parseHttpDeclaration,
   parseToolRegistry,
   parseToolRegistryFull,
   resetToolRegistry,
+  setToolEnvView,
   setFacilityWords,
   ToolRegistryError,
 } from './tools/index.js';
@@ -219,6 +235,34 @@ class _OpenAI {
     this._recordToolCall = record;
   }
 
+  /**
+   * 一次性纯文本补全：不挂工具、不走联网搜索、不做规则判定。
+   *
+   * 给记忆层的「蒸馏」用：它要的是「把这段对话压成 JSON」，与语音链路那套
+   * 工具分发完全无关。刻意**不复用** `chat()`：那条路上有任何工具被规则命中，
+   * 蒸馏请求就会先去查天气或股价，既慢又可能把外部资料写进长期事实。
+   *
+   * 失败按抛错返回（与 `chat()` 的「转成空串」不同）：蒸馏的调用方需要区分
+   * 「模型说没有值得记的」和「模型根本没答上」，前者该清空这段、后者该保留重试机会。
+   */
+  async complete(
+    prompt: string,
+    options?: { model?: string; timeoutMs?: number },
+  ): Promise<string> {
+    // 客户端在 init() 里按配置建一次；这里没有就等于配置没完成，直接说不
+    if (!this._client) throw new Error('模型客户端尚未初始化');
+    const res = await this._client.chat.completions.create(
+      {
+        model: options?.model || this.config.model || 'gpt-4o-mini',
+        messages: [{ role: 'user', content: prompt }],
+        stream: false,
+      },
+      options?.timeoutMs ? { timeout: options.timeoutMs } : undefined,
+    );
+    // `choices[0].message.content` 在少数供应商上会是 null，统一收敛成空串
+    return res.choices?.[0]?.message?.content?.trim() ?? '';
+  }
+
   init(config?: OpenAIConfig) {
     this.config = deepMerge(kDefaultOpenAIConfig, config);
     this._initWebSearchRules();
@@ -321,6 +365,26 @@ class _OpenAI {
   dispose() {
     this._client = null as any;
     this._abortCallbacks = {};
+  }
+
+  /**
+   * 只扔掉模型客户端，下一次 `init()` 会按当时的配置重建一个。
+   *
+   * 为什么需要它：`init()` 里是 `this._client ??= new OpenAIClient({...})`——
+   * 客户端一旦存在，传进来的新 `apiKey` 就被**完全忽略**。所以在运行期换了
+   * Key 之后，光把新配置送进 `init()` 不会生效，请求仍带着旧 Key，而症状
+   * （401，或计费落在旧账号）几乎无法从外部察觉。
+   *
+   * 为什么不直接用 `dispose()`：那是「整体退出」的语义，它还会清空
+   * `_abortCallbacks`（在途请求的中断回调）。换 Key 时清掉它们，等于让正在
+   * 生成的那一段无法被取消，只会留下悬挂的控制器。这里刻意**只**动客户端。
+   *
+   * 更不能借 `ChatBot.dispose()`：它还会 `history = []` 并清掉记忆端口，
+   * 于是每换一次 Key 就丢一次当前对话上下文——用户会发现自己刚说过的指代
+   * 突然接不上了。
+   */
+  resetClient() {
+    this._client = undefined;
   }
 
   cancel(requestId?: string) {

@@ -82,6 +82,38 @@ function buildIndex(implementations: AgentTool[]) {
 /** 校验用最小上下文：只求 `describe` 能给出一个函数名 */
 const kValidationCtx: ToolContext = { location: '' };
 
+/**
+ * 声明式工具读变量的来源。
+ *
+ * 默认就是 `process.env`；服务端会换成「进程环境叠加库内工具变量」的视图
+ * （design D4）。为什么不改声明语法：`${VAR}` 已经写进既有规格，换语法是破坏性的，
+ * 而真正的问题从来不是语法，是**取值只有进程环境一个来源**。
+ */
+let kToolEnvProvider: () => NodeJS.ProcessEnv = () => process.env;
+
+export function setToolEnvView(provider: (() => NodeJS.ProcessEnv) | undefined) {
+  kToolEnvProvider = provider ?? (() => process.env);
+}
+
+/**
+ * 传给 `createHttpTool` 的环境视图。
+ *
+ * 必须是**活视图**：`createHttpTool` 在构造时就把 `env` 存了下来（`const env = deps.env`），
+ * 直接传一份快照的话，用户在页面上填完变量得等下一次重新解析清单才生效——而页面
+ * 承诺的是「下一次命中就带新值」。所以这里用 Proxy，每次读取都现取。
+ */
+export const kToolEnvView: NodeJS.ProcessEnv = new Proxy({} as NodeJS.ProcessEnv, {
+  get: (_target, key) => (typeof key === 'string' ? kToolEnvProvider()[key] : undefined),
+  has: (_target, key) => typeof key === 'string' && key in kToolEnvProvider(),
+  ownKeys: () => Reflect.ownKeys(kToolEnvProvider()),
+  getOwnPropertyDescriptor: (_target, key) => {
+    if (typeof key !== 'string') return undefined;
+    const value = kToolEnvProvider()[key];
+    // 不可枚举就拿不到 `Object.keys`，但对本用途（按键取值）已经够
+    return value === undefined ? undefined : { value, enumerable: true, configurable: true };
+  },
+});
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -286,7 +318,8 @@ function compileEntry(
     );
   }
 
-  return createHttpTool(declaration);
+  // 变量来源是「进程环境叠加库内工具变量」的活视图，不是 `process.env` 快照
+  return createHttpTool(declaration, { env: kToolEnvView });
 }
 
 /** 从条目里取出声明对象；是内置名字时返回 undefined */
@@ -377,6 +410,24 @@ export function resetToolRegistry() {
 /** 当前清单里的工具（按声明顺序） */
 export function getAgentTools() {
   return activeTools;
+}
+
+/**
+ * 按名在**清单全量**里找工具，包括被关闭的那些。
+ *
+ * 与 `findTool(name)` 的区别只有范围：那个只在可用集合里找（「模型报个名字就该
+ * 能不能执行」这个问题的答案），这个连关掉的一起找。工具页要试调用一条**刚被
+ * 关掉**的工具时，必须先拿到它才能说清「关掉了」而不是「没有这条工具」——
+ * 两种处境的下一步完全不同。
+ */
+export function findRegisteredTool(name: string | undefined) {
+  if (!name) return undefined;
+  return activeEntries.find((tool) => tool.name === name);
+}
+
+/** 这条工具是否在「已关闭」名单里 */
+export function isToolDisabled(name: string): boolean {
+  return activeDisabled.has(name);
 }
 
 /**

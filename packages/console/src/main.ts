@@ -16,10 +16,7 @@ import './components.css';
 import { UnauthorizedError } from './api.js';
 import { h, render } from './dom.js';
 import { renderLogin } from './login.js';
-import { renderDebug } from './pages/debug.js';
-import { hasMissingPage, renderMissing } from './pages/missing.js';
-import { renderOverview } from './pages/overview.js';
-import { renderTools } from './pages/tools.js';
+import { navPlan } from './nav.js';
 import { type RouterHandle, defineRoute, navigate, routes, startRouter } from './router.js';
 import { clearToken, getToken, kMaskedToken } from './token.js';
 
@@ -123,63 +120,13 @@ function showConsole() {
 /* ---------- 路由注册 ---------- */
 
 /**
- * 导航清单，**一份**而不是「已接入数组 + 未接入数组」。
+ * 导航清单来自 `nav.ts`：那份清单要能被测试直接导入并断言（`main.ts` 在导入时就要取
+ * `#app`、构造整个壳，Node 里导不进来）。顺序与「某项有没有接入」都只在那里定义一处。
  *
- * 两个数组分开放时，导航顺序等于「先排完已接入、再排完未接入」，于是「工具」接入
- * 之后会被顶到「请求记录」前面——而这两项的相对位置本来就该固定，接入与否只是
- * 样式和内容的差别。合成一份之后，顺序只由这里决定，某一页接入时只需改 `ready`
- * 与 `handler`，不必再挪动位置。
+ * 这里只做注册，不做别的：`ready` 恒为 true，因为八项全部有真实数据来源。
  */
-type NavEntry =
-  | {
-      id: string;
-      label: string;
-      ready: true;
-      handler: (container: HTMLElement) => void | Promise<void>;
-    }
-  | { id: string; label: string; ready: false };
-
-/**
- * 顺序即导航顺序。未接入的页面照样注册：它们出现在导航里的理由（design D6）是
- * 「这些正是本版希望最终看到的东西」，完全隐藏会让监控端无从对应；在场并写明缺口，
- * 本身就是后续变更的可见进度。
- */
-const navEntries: NavEntry[] = [
-  {
-    id: 'overview',
-    label: '概览',
-    ready: true,
-    handler: (container) => renderOverview(container, { onUnauthorized: handleUnauthorized }),
-  },
-  {
-    id: 'debug',
-    label: '调试',
-    ready: true,
-    handler: (container) => renderDebug(container, { onUnauthorized: handleUnauthorized }),
-  },
-  { id: 'requests', label: '请求记录', ready: false },
-  {
-    id: 'tools',
-    label: '工具',
-    ready: true,
-    handler: (container) => renderTools(container, { onUnauthorized: handleUnauthorized }),
-  },
-  { id: 'devices', label: '设备', ready: false },
-  { id: 'sessions', label: '会话', ready: false },
-  { id: 'memory', label: '记忆', ready: false },
-];
-
-for (const entry of navEntries) {
-  if (entry.ready) {
-    defineRoute({ id: entry.id, label: entry.label, ready: true }, entry.handler);
-    continue;
-  }
-  // 没有说明卡片可渲染的入口直接跳过，避免点进去是一片空白
-  if (!hasMissingPage(entry.id)) continue;
-  const id = entry.id;
-  defineRoute({ id, label: entry.label, ready: false }, (container) =>
-    renderMissing(container, id),
-  );
+for (const entry of navPlan(handleUnauthorized)) {
+  defineRoute({ id: entry.id, label: entry.label, ready: true }, entry.handler);
 }
 
 /* ---------- 启动 ---------- */

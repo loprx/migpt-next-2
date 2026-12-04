@@ -241,9 +241,22 @@ export class ConfigStore {
    * 内容没变就直接返回：kubelet、编辑器的保存、`fs.watch` 的重复事件都会
    * 触发多轮回调，没必要每次都重建日志与模型客户端。
    */
-  async reload(reason = 'manual'): Promise<ReloadResult> {
+  /**
+   * 重新读文件并在内容确实变化时通知订阅者。
+   *
+   * 内容没变就直接返回：kubelet、编辑器的保存、`fs.watch` 的重复事件都会
+   * 触发多轮回调，没必要每次都重建日志与模型客户端。
+   *
+   * `force` 只为一件事存在：**密钥写进了 `settings.db`，而 `app.yaml` 一个字节都没变**。
+   * `apiToken`、`openai.amap.apiKey` 这些字段是在加载期从解析器取值的，文件不变就
+   * 不会重算，于是会一直停在旧值——表现是「在页面设了登录凭据，刷新后门还是关的」
+   * 「换了 Key，下一次请求还带旧的」。那两句话正是本变更要消灭的故障，所以保存密钥
+   * 之后必须强制重算一次。
+   */
+  async reload(reason = 'manual', options: { force?: boolean } = {}): Promise<ReloadResult> {
     const raw = this.#readRaw();
-    if (raw === this.#raw) {
+    const changed = raw !== this.#raw;
+    if (!changed && !options.force) {
       return {
         changed: false,
         applied: false,
@@ -256,11 +269,20 @@ export class ConfigStore {
     this.#lastReason = reason;
 
     const next = this.#load();
-    if (!next.configFile.loaded) {
-      // 解析失败 / 文件消失：保留上一份好的配置，只记下原因
+    /**
+     * 判据用 `error` 而不是 `loaded`。
+     *
+     * 「没挂配置文件」是正常情况（本地开发就是这样，`loaded` 为 false 但没有 `error`），
+     * 与「文件写坏了」必须分开：前者应当照常采纳新算出来的配置，后者才要保留上一份
+     * 好的配置。这一条在 `force` 路径上尤其要紧——密钥落库后要靠这次重算把
+     * `apiToken` 之类的字段刷新出来，若在没有配置文件时被拦掉，表现就是
+     * 「页面里设了登录凭据，刷新后门还是关的」。
+     */
+    if (next.configFile.error) {
+      // 解析失败 / 显式指定的文件消失：保留上一份好的配置，只记下原因
       this.#lastError = next.configFile.error ?? '配置文件不可读';
       return {
-        changed: true,
+        changed,
         applied: false,
         settings: this.#settings,
         error: this.#lastError,
@@ -281,7 +303,7 @@ export class ConfigStore {
       }
     }
 
-    return { changed: true, applied: true, settings: next, invalid: next.invalid };
+    return { changed, applied: true, settings: next, invalid: next.invalid };
   }
 
   /**

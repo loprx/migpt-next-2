@@ -33,6 +33,22 @@ import { createMemoryStore } from '../packages/server/dist/memory/turns.js';
 
 const kScope = '1A2B3C4D';
 
+/**
+ * 端口参数里与工作记忆无关的那几段（事实、注入预算）。
+ *
+ * 抽出来是为了让本文件只关心工作记忆：今后调事实配额或预算，这里不必跟着改。
+ * 蒸馏不给——不给就是完全不启用，没有定时器也没有模型调用。
+ */
+const kPortRest = {
+  facts: {
+    enabled: true,
+    maxEntries: 200,
+    minConfidence: 0.5,
+    // 情节层配额走 `episode.budgetChars`，这里只剩事实配额与合计上限
+    budget: { factsChars: 400, totalChars: 800 },
+  },
+};
+
 function withTempDir(run) {
   const dir = mkdtempSync(join(tmpdir(), 'migpt-mem-'));
   try {
@@ -288,6 +304,7 @@ test('端口工厂：关闭时不碰磁盘，热加载复用同一实例', () =>
         ttlSeconds: 600,
         maxTurns: 10,
         episode: { enabled: true, days: 7, maxEntries: 100, budgetChars: 400 },
+        ...kPortRest,
       }),
       undefined,
       'MEMORY_ENABLED=0 必须与引入记忆层之前完全一致',
@@ -301,6 +318,7 @@ test('端口工厂：关闭时不碰磁盘，热加载复用同一实例', () =>
       ttlSeconds: 600,
       maxTurns: 10,
       episode: { enabled: false, days: 7, maxEntries: 100, budgetChars: 400 },
+      ...kPortRest,
     };
     const first = createMemoryPort(options);
     const second = createMemoryPort(options);
@@ -372,12 +390,17 @@ test('增量迁移：旧库里没有 tool_calls，新代码打开后建表建索
       .map((row) => row.name);
     assert.ok(tables.includes('tool_calls'), 'tool_calls 表应被补建');
     assert.ok(tables.includes('turns'), '旧表仍在');
+    // 请求记录是同一批补建的：`CREATE TABLE IF NOT EXISTS` 在打开库时执行，
+    // 所以旧库不该需要任何 ALTER 或迁移脚本
+    assert.ok(tables.includes('requests'), 'requests 表应被补建');
 
     const indexes = memory.db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
       .all()
       .map((row) => row.name);
     assert.ok(indexes.includes('tool_calls_tool_ts'), '索引应被补建');
+    assert.ok(indexes.includes('requests_ts'), '按时间倒序取页要它');
+    assert.ok(indexes.includes('requests_trace'), '按标识查详情要它');
 
     // 3) 旧数据必须原样在：证明这是增量迁移而不是重建
     const kept = memory.db
@@ -394,5 +417,24 @@ test('增量迁移：旧库里没有 tool_calls，新代码打开后建表建索
       .run(Date.now(), 'search_weather', '规则命中', 1, 0, 42, '{}', null);
     const counted = memory.db.prepare('SELECT COUNT(*) AS n FROM tool_calls').all()[0];
     assert.equal(Number(counted.n), 1);
+
+    // 5) 新表也能写：一行一个请求，分段只作为 JSON 列跟随父请求
+    memory.db
+      .prepare(
+        'INSERT INTO requests (trace_id, ts, outcome, duration_ms, tools, steps, error) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(
+        'trace-001',
+        Date.now(),
+        'ok',
+        1200,
+        'search_weather',
+        JSON.stringify([{ step: 'tool', tool: 'search_weather', durationMs: 300, ok: true }]),
+        null,
+      );
+    const requestRows = memory.db.prepare('SELECT trace_id, steps FROM requests').all();
+    assert.equal(requestRows.length, 1);
+    assert.equal(requestRows[0].trace_id, 'trace-001');
+    assert.equal(JSON.parse(requestRows[0].steps).length, 1, 'steps 是 JSON 数组');
   });
 });

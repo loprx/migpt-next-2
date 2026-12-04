@@ -125,6 +125,19 @@ CREATE TABLE IF NOT EXISTS tool_calls (
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS tool_calls_tool_ts ON tool_calls(tool, ts);
+
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trace_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  outcome TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  tools TEXT NOT NULL DEFAULT '',
+  steps TEXT NOT NULL DEFAULT '[]',
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
+CREATE INDEX IF NOT EXISTS requests_trace ON requests(trace_id);
 `;
 
 /**

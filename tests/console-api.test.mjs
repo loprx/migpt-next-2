@@ -6,10 +6,15 @@ import {
   UnauthorizedError,
   ask,
   checkToken,
+  clearMemory,
+  deleteMemoryFact,
   fetchConfig,
   fetchHealth,
+  fetchMemoryFacts,
+  fetchMemoryStats,
   fetchToolCalls,
   fetchTools,
+  previewMemoryFragment,
   resetTools,
   saveTools,
 } from '../packages/console/dist/test/api.js';
@@ -54,8 +59,9 @@ test('200：解析 JSON 并把数据原样返回', async () => {
 
   assert.equal(health.configured, false);
   assert.deepEqual(health.missingEnv, ['OPENAI_API_KEY']);
-  assert.equal(calls[0].path, '/health');
-  // /health 免鉴权，绝不能带凭据（带了也不会错，但语义上不该有）
+  // 接口统一挂在 `/api` 下：断言写完整地址，前缀漏拼时必须在这里失败
+  assert.equal(calls[0].path, '/api/health');
+  // /api/health 免鉴权，绝不能带凭据（带了也不会错，但语义上不该有）
   assert.equal(calls[0].init.headers.Authorization, undefined);
 });
 
@@ -183,7 +189,7 @@ test('fetchTools：解析清单状态与 content', async () => {
 
   const data = await fetchTools();
 
-  assert.equal(calls[0].path, '/tools', 'GET /tools，不带多余参数');
+  assert.equal(calls[0].path, '/api/tools', 'GET /api/tools，不带多余参数');
   assert.equal(calls[0].init.method, 'GET');
   assert.equal(data.hotReload, true);
   assert.equal(data.content, 'tools:\n  - web_search\n', '编辑抽屉要靠它预填');
@@ -193,11 +199,11 @@ test('fetchTools：解析清单状态与 content', async () => {
   assert.deepEqual(data.records, { enabled: true, maxRows: 5000 });
 });
 
-test('saveTools：整份 content 与 ops 两种提交都走 POST /tools', async () => {
+test('saveTools：整份 content 与 ops 两种提交都走 POST /api/tools', async () => {
   const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
 
   await saveTools({ content: 'tools: []\n', reason: 'console' });
-  assert.equal(calls[0].path, '/tools');
+  assert.equal(calls[0].path, '/api/tools');
   assert.equal(calls[0].init.method, 'POST');
   assert.deepEqual(JSON.parse(calls[0].init.body), { content: 'tools: []\n', reason: 'console' });
 
@@ -227,11 +233,11 @@ test('saveTools：校验失败原样带出服务端原因（400）', async () =>
   );
 });
 
-test('resetTools：DELETE /tools', async () => {
+test('resetTools：DELETE /api/tools', async () => {
   const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true, source: 'runtime' }) }));
 
   await resetTools();
-  assert.equal(calls[0].path, '/tools');
+  assert.equal(calls[0].path, '/api/tools');
   assert.equal(calls[0].init.method, 'DELETE');
 });
 
@@ -242,12 +248,12 @@ test('fetchToolCalls：查询参数拼进 URL，省略时不带问号', async ()
   }));
 
   await fetchToolCalls();
-  assert.equal(calls[0].path, '/tools/calls', '没有参数时不该出现裸问号');
+  assert.equal(calls[0].path, '/api/tools/calls', '没有参数时不该出现裸问号');
 
   await fetchToolCalls({ tool: 'search_weather', limit: 20, offset: 40 });
   const url = String(calls[1].path);
-  assert.ok(url.startsWith('/tools/calls?'), url);
-  const query = new URLSearchParams(url.slice('/tools/calls?'.length));
+  assert.ok(url.startsWith('/api/tools/calls?'), url);
+  const query = new URLSearchParams(url.slice('/api/tools/calls?'.length));
   assert.equal(query.get('tool'), 'search_weather');
   assert.equal(query.get('limit'), '20');
   assert.equal(query.get('offset'), '40');
@@ -278,4 +284,172 @@ test('工具接口：401 抛 UnauthorizedError，非 JSON 抛 ApiError', async (
       return true;
     },
   );
+});
+
+/* ---------- /memory（tasks 2.1） ---------- */
+
+/**
+ * 记忆页的五个接口。
+ *
+ * 这一层的难点全在**「不可用」的三种含义**上，它们各自对应不同的下一步：
+ * 开关关了（`MEMORY_ENABLED=0`）、存储打不开（目录不可写）、以及「确实还没有记忆」。
+ * 后端用 `disabled: true` + `reason` 表达前两种，页面据此分色分文案；若这一层
+ * 把它们压成一个空对象，页面就再也分不出「没聊过」和「没开着」。
+ *
+ * 另外两处必须断言：删除时 `value` 真的进了查询串（否则服务端只能按 key 删，
+ * 用户否定的具体旧值就保不住），以及 409（值不匹配）**不是** 401。
+ */
+
+test('fetchMemoryStats：解析四类条数与蒸馏预算', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({
+      ok: true,
+      turns: 12,
+      episodes: 2,
+      facts: 5,
+      negatives: 1,
+      distill: { enabled: true, usedToday: 3, dailyBudget: 20 },
+      dir: '/data/memory',
+    }),
+  }));
+
+  const stats = await fetchMemoryStats();
+
+  assert.equal(calls[0].path, '/api/memory/stats');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(stats.turns, 12);
+  assert.equal(stats.episodes, 2);
+  assert.equal(stats.distill.dailyBudget, 20);
+  assert.equal(stats.dir, '/data/memory');
+});
+
+test('fetchMemoryStats：关闭时给 disabled 与开关名，不是「0 条」', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, disabled: true, reason: 'MEMORY_ENABLED=0' }),
+  }));
+
+  const stats = await fetchMemoryStats();
+
+  assert.equal(stats.disabled, true);
+  assert.match(stats.reason, /MEMORY_ENABLED=0/, '页面要能照着这一句去改配置');
+  // 关闭时后端不返回这些字段：页面必须靠 disabled 判断，不能把它读成 0
+  assert.equal(stats.turns, undefined);
+  assert.equal(stats.facts, undefined);
+});
+
+test('fetchMemoryFacts：事实与否定样本一起返回', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({
+      ok: true,
+      count: 1,
+      facts: [
+        {
+          key: 'pet.cat.name',
+          value: '豆豆',
+          confidence: 0.9,
+          firstSeen: 1700000000000,
+          lastSeen: 1700000100000,
+          history: [{ value: '咪咪', at: 1699999999000 }],
+        },
+      ],
+      negatives: [{ key: 'pet.cat.name', value: '咪咪', at: 1700000200000 }],
+    }),
+  }));
+
+  const data = await fetchMemoryFacts();
+
+  assert.equal(data.count, 1);
+  assert.equal(data.facts[0].history.length, 1, '旧值数量要在页面上显示出来');
+  assert.equal(data.negatives[0].value, '咪咪');
+});
+
+test('deleteMemoryFact：key 与 value 都进查询串', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, removed: { key: 'pet.cat.name', value: '豆豆' }, facts: 4 }),
+  }));
+
+  const result = await deleteMemoryFact({ key: 'pet.cat.name', value: '豆豆' });
+
+  assert.equal(calls[0].init.method, 'DELETE');
+  const url = String(calls[0].path);
+  const query = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+  assert.equal(query.get('key'), 'pet.cat.name');
+  assert.equal(query.get('value'), '豆豆', '不带 value 时服务端只能按 key 删，会删错值');
+  assert.equal(result.facts, 4);
+});
+
+test('deleteMemoryFact：省略 value 时不拼空参数', async () => {
+  const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
+
+  await deleteMemoryFact({ key: 'user.city' });
+
+  const url = String(calls[0].path);
+  assert.equal(url, '/api/memory/facts?key=user.city');
+  assert.equal(url.includes('value='), false);
+});
+
+test('deleteMemoryFact：409 是业务失败，不能当成凭据失效', async () => {
+  stubFetch(() => ({
+    status: 409,
+    body: JSON.stringify({ ok: false, error: '键对上了但值不匹配，未删除（当前值：豆豆）' }),
+  }));
+
+  await assert.rejects(
+    () => deleteMemoryFact({ key: 'pet.cat.name', value: '咪咪' }),
+    (error) => {
+      // 关键：409 若被误判成 401，用户会被踢回登录页，而他只是删了一个旧值
+      assert.equal(error instanceof UnauthorizedError, false);
+      assert.ok(error instanceof ApiError);
+      assert.equal(error.status, 409);
+      assert.match(error.message, /当前值：豆豆/, '服务端给了当前值，要原样带给用户');
+      return true;
+    },
+  );
+});
+
+test('previewMemoryFragment：q 进查询串并解析片段', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, query: '我家猫叫什么', chars: 18, fragment: '【记忆】猫叫豆豆' }),
+  }));
+
+  const data = await previewMemoryFragment('我家猫叫什么');
+
+  const url = String(calls[0].path);
+  assert.ok(url.startsWith('/api/memory/fragment?'), url);
+  assert.equal(new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('q'), '我家猫叫什么');
+  assert.equal(data.chars, 18);
+  assert.equal(data.fragment, '【记忆】猫叫豆豆');
+});
+
+test('clearMemory：keepTurns 显式放进请求体', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, keepTurns: true, turns: 12, episodes: 0, facts: 0, negatives: 1 }),
+  }));
+
+  const result = await clearMemory({ keepTurns: true });
+
+  assert.equal(calls[0].path, '/api/memory/clear');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { keepTurns: true });
+  // 返回的是清除**之后**的实况：页面直接用它刷新，不必再查一次
+  assert.equal(result.episodes, 0);
+  assert.equal(result.turns, 12);
+});
+
+test('clearMemory：默认不保留工作记忆', async () => {
+  const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
+
+  await clearMemory();
+  assert.deepEqual(JSON.parse(calls[0].init.body), { keepTurns: false });
+});
+
+test('记忆接口：401 抛 UnauthorizedError', async () => {
+  stubFetch(() => ({ status: 401, body: JSON.stringify({ ok: false, error: '未授权' }) }));
+  await assert.rejects(() => fetchMemoryStats(), (error) => error instanceof UnauthorizedError);
 });

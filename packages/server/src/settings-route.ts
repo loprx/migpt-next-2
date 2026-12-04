@@ -1,0 +1,866 @@
+/**
+ * `/settings`：设置页的读写接口。
+ *
+ * # 为什么字段清单由服务端下发
+ *
+ * 「改完何时生效」是对实现的断言，不是文案。写在前端就等于有两份表：改一处实现要
+ * 同时改前端，迟早会漏，而症状是「页面说立即生效、实际要重启」——比不标注更糟。
+ * 所以清单（`settings/schema.ts`）与当前值在这里一起算好，前端只负责渲染。
+ *
+ * # 每项要回答的四个问题
+ *
+ * 1. **现在是什么值**：`value`（密钥类不给，只给 `masked`）。
+ * 2. **这个值从哪来**：`source` = `env` / `store` / `file` / `default` / `missing`。
+ *    只报「当前值」是不够的：页面里改过、却被环境变量压住时，用户需要看到究竟是谁
+ *    说了算，否则会一直以为自己的保存没生效。
+ * 3. **现在能不能改**：`editable` 是结构性判断（这个项设计上归不归页面），
+ *    `editableNow` 还要叠加「是否被环境变量固定」与「写它是否需要登录凭据」。
+ *    两者分开是因为原因不同：前者要说明「为什么它不归页面」，后者要说明「怎么解封」。
+ * 4. **写坏了没有**：`invalid` + `invalidReason`，这就是 `config.ts` 里 `invalid`
+ *    数组的逐项映射——用户能在分组里看到「这一项写错了、已回落默认值」。
+ *
+ * # 写入：定向更新，绝不整份重写
+ *
+ * `app.yaml` 是用户也会直接编辑的文件，里面有注释、有顺序、有页面没覆盖的键。整份
+ * 重写会把这些抹掉，而且抹得没有提示。所以写入走「读原文 → `parseDocument` → 只改
+ * 提交的那几个点分路径 → `toString`」：`yaml` 的 `parseDocument` 保留注释（实测确认），
+ * 未提交的键原样留着，设置页与直编因此不会各持一份。
+ *
+ * 两个写入目标分开走：
+ *
+ * - **密钥**落 `settings.db`（`SecretResolver`），**绝不进 `app.yaml`**——配置文件会被
+ *   挂成 ConfigMap，谁都能看；
+ * - **其余项**落 `app.yaml`，经 `ConfigStore.write()`，于是共用既有那条热加载链路。
+ *
+ * # 并发
+ *
+ * 「读-改-写」会丢别人的改动：用户在直编里改了几行、同时又在页面上点了保存，后写的
+ * 那份会把前一份覆盖掉。所以写入前比对 `mtime`，与客户端传来的不一致就返回 409 让
+ * 用户刷新。
+ *
+ * # 为什么不在这里做鉴权
+ *
+ * 与其他路由一致：`index.ts` 在调用本模块之前已统一判过。`authorized` 这个入参只
+ * 让「未授权」这条分支可以在不起真服务的情况下被测到（`tests/settings-route.test.mjs`），
+ * 生产路径上它恒为 `true`——真闸门是 `index.ts` 那道。
+ */
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
+import { parse as parseYaml, parseDocument } from 'yaml';
+
+import { normalizeBasePath } from './base-path.js';
+import type { AppSettings } from './config.js';
+import {
+  type SettingField,
+  kAllSettingFields,
+  kSettingGroups,
+  readAtPath,
+} from './settings/schema.js';
+
+/** 把对象写成 JSON 响应（与 `index.ts` 的同名辅助函数行为一致） */
+function json(res: ServerResponse, status: number, body: unknown) {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+function readBody(req: IncomingMessage, limit = 1024 * 256): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** 一项当前取值的来源 */
+type ValueSource = 'env' | 'store' | 'file' | 'default' | 'missing';
+
+/** 一次「现读」的结果：GET 拿它渲染，POST 写完再读一次拿它回显 */
+export interface SettingsSnapshot {
+  /** 当前生效配置（`store.current`） */
+  settings: AppSettings;
+  /** 配置文件原文；用来判断「文件里到底有没有这个键」。读不到给空串 */
+  fileContent: string;
+  config: {
+    path: string;
+    source: string;
+    hotReload: boolean;
+    mtime?: string;
+    invalid: string[];
+    loaded: boolean;
+    error?: string;
+  };
+}
+
+export interface SettingsSecretPort {
+  describe(name: string): {
+    name: string;
+    configured: boolean;
+    source: 'env' | 'store' | 'missing';
+    masked?: string;
+    inStore: boolean;
+  };
+  set(name: string, value: string): void;
+  remove(name: string): void;
+  readonly available: boolean;
+  readonly file?: string;
+}
+
+/**
+ * 工具变量的读写口子（tasks 5.4）。
+ *
+ * 形状与 `SettingsSecretPort` 一致，但**故意是另一个端口**：两者的授权边界不同
+ * （见 `settings/tool-env.ts` 文件头）。共用同一个接口会让「填一个工具变量」这条
+ * 路径在类型上就能写到密钥表里去。
+ */
+export interface SettingsToolEnvPort {
+  describe(name: string): {
+    name: string;
+    configured: boolean;
+    source: 'env' | 'store' | 'missing';
+    masked?: string;
+    inStore: boolean;
+  };
+  set(name: string, value: string): void;
+  remove(name: string): void;
+  readonly available: boolean;
+  readonly file?: string;
+}
+
+export interface SettingsToolEnvOptions {
+  store: SettingsToolEnvPort;
+  /**
+   * 当前清单里**被请求头引用**的变量名 → 用到它的工具名。
+   *
+   * 必须是函数：清单随时可能被改（页面新增工具、直编保存），拿一份快照会出现
+   * 「刚加的工具、填它的变量却被拒」。
+   */
+  refs(): Map<string, string[]>;
+}
+
+export interface SettingsWriteResult {
+  changed: boolean;
+  applied: boolean;
+  invalid: string[];
+  error?: string;
+}
+
+export interface SettingsRouteOptions {
+  /**
+   * 现读一次。
+   *
+   * 必须是函数而不是快照：写入要拿「此刻」的原文做基础，写完还要再读一次来回显——
+   * 缓存一份会让「保存后页面显示的值」与真正生效的值差一拍。
+   */
+  read(): SettingsSnapshot;
+  /** 密钥解析器：掩码与「配没配」只能从这里拿 */
+  secrets: SettingsSecretPort;
+  /** 写入配置文本并热加载；不传表示本进程不支持写配置 */
+  writeConfig?(content: string, reason?: string): Promise<SettingsWriteResult>;
+  /** 密钥落库之后让引擎用上新凭据；不传表示没有引擎在跑 */
+  onSecretsChanged?(): void | Promise<void>;
+  /** 鉴权是否通过（生产路径恒为 true，见文件头） */
+  authorized?: boolean;
+  /** 工具变量：不传表示本进程不提供这条入口 */
+  toolEnv?: SettingsToolEnvOptions;
+}
+
+/** 密钥类：只回掩码或不回值 */
+function isSecretLike(field: SettingField): boolean {
+  return field.type === 'secret' || field.type === 'credential';
+}
+
+/** 把 `app.yaml` 解析成对象；解析不了就当空文件（来源一律显示为默认值） */
+function parseFile(content: string): Record<string, unknown> {
+  if (!content.trim()) return {};
+  try {
+    const parsed: unknown = parseYaml(content);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+/** 按点分路径判断文件里有没有这个键（`undefined` 与「显式 null」都算没写） */
+function hasAtPath(file: Record<string, unknown>, path: string): boolean {
+  let cursor: unknown = file;
+  for (const key of path.split('.')) {
+    if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) return false;
+    const record = cursor as Record<string, unknown>;
+    if (!(key in record)) return false;
+    cursor = record[key];
+  }
+  return cursor !== undefined && cursor !== null;
+}
+
+/**
+ * `config.ts` 记进 `invalid` 的文案以「哪一项」开头（见 `createReader` 的 `fail()`），
+ * 这里按候选名做前缀匹配，把它归到对应字段上。
+ *
+ * 三个候选都要看：文件路径（`server.basePath`）、页面路径（`basePath`）、环境变量名
+ * （`BASE_PATH`）。环境变量写错时 `fail()` 用的是变量名，只比对前两个会漏。
+ */
+function matchInvalid(field: SettingField, invalid: string[]): string | undefined {
+  const candidates = [field.configPath, field.path, field.env].filter(
+    (item): item is string => typeof item === 'string' && item.length > 0,
+  );
+  for (const reason of invalid) {
+    for (const candidate of candidates) {
+      if (reason.startsWith(candidate)) return reason;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 写入前的取值校验。
+ *
+ * 与 `config.ts` 的读取器**刻意不同**：读取器遇到错值会回落默认值并记进 `invalid`
+ * （配置是用户手写的，手上那份必须继续跑）；写入则当场拒绝——用户就在屏幕前，此时
+ * 静默改成默认值等于骗他「已保存」。
+ */
+function validateValue(
+  field: SettingField,
+  raw: unknown,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  switch (field.type) {
+    case 'boolean':
+      if (typeof raw !== 'boolean') return { ok: false, error: '应为 true 或 false' };
+      return { ok: true, value: raw };
+
+    case 'number': {
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+        return { ok: false, error: '应为数字' };
+      }
+      if (field.min !== undefined && raw < field.min) {
+        return { ok: false, error: `不能小于 ${field.min}` };
+      }
+      if (field.max !== undefined && raw > field.max) {
+        return { ok: false, error: `不能大于 ${field.max}` };
+      }
+      // 硬上限当场拒，不学读取器那样静默钳制：钳制之后用户在页面上看到的是另一个数，
+      // 却以为保存成功——「请求记录被悄悄改小」正是最容易被当成「记录丢了」的那种故障
+      if (field.cappedBy !== undefined && raw > field.cappedBy) {
+        return { ok: false, error: `不能超过硬上限 ${field.cappedBy}` };
+      }
+      return { ok: true, value: raw };
+    }
+
+    case 'enum':
+      if (typeof raw !== 'string' || !(field.options ?? []).includes(raw)) {
+        return { ok: false, error: `应为以下之一：${(field.options ?? []).join(' / ')}` };
+      }
+      return { ok: true, value: raw };
+
+    case 'stringArray':
+      if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+        return { ok: false, error: '应为字符串数组' };
+      }
+      return { ok: true, value: raw };
+
+    case 'secret':
+    case 'credential':
+      if (typeof raw !== 'string') return { ok: false, error: '应为字符串' };
+      return { ok: true, value: raw };
+
+    default: {
+      if (typeof raw !== 'string') return { ok: false, error: '应为字符串' };
+      // 前缀写错会让整站地址失效（读侧只会回落 `/` 并记 invalid），所以写入时就挡住
+      if (field.path === 'basePath') {
+        const normalized = normalizeBasePath(raw);
+        if (normalized === undefined) {
+          return { ok: false, error: '不能含空白、? 或 #' };
+        }
+        return { ok: true, value: normalized };
+      }
+      return { ok: true, value: raw };
+    }
+  }
+}
+
+/**
+ * 门的唯一豁免：登录凭据本身。
+ *
+ * 不豁免就会自锁——没设 `API_TOKEN` 时禁止改密钥，而设 `API_TOKEN` 这一项自己也算
+ * 密钥，于是永远没有机会把门打开。豁免它不削弱这道门：改这一项正是「开门」这个动作。
+ */
+const kGateExempt = new Set(['apiToken']);
+
+/** 门关上时跟着禁写的**配置项**（密钥类另外判断） */
+const kGatedPaths = new Set(['openai.baseURL']);
+
+/** 该项此刻的取值是否被环境变量固定住 */
+function isFixedByEnv(field: SettingField, secrets: SettingsSecretPort): boolean {
+  if (field.storage === 'config') {
+    return field.env !== undefined && (process.env[field.env] ?? '').trim().length > 0;
+  }
+  return field.env !== undefined && secrets.describe(field.env).source === 'env';
+}
+
+/** 算出「此刻能不能改」，以及为什么不能 */
+function lockedReasonOf(
+  field: SettingField,
+  options: { fromEnv: boolean; gateOpen: boolean },
+): string | undefined {
+  if (!field.editable) return field.reason;
+  if (options.fromEnv) {
+    return `当前取值来自环境变量 ${field.env}，改它要改部署配置并重启；页面无法覆盖环境变量。`;
+  }
+  if (!options.gateOpen && !kGateExempt.has(field.path)) {
+    if (isSecretLike(field) || kGatedPaths.has(field.path)) {
+      return '服务未设置控制台登录凭据（API_TOKEN），此时不允许改写密钥与模型地址：任何知道地址的人都能把对话引到自己服务器上。请先设置登录凭据。';
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 把快照渲染成页面要的形状。
+ *
+ * GET 直接回它，POST 写完再算一次回它——于是「保存后页面显示的就是刚写进去的」
+ * 不需要前端自己拼，也不需要它猜来源变成了什么。
+ */
+function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot) {
+  const file = parseFile(snapshot.fileContent);
+  const invalid = snapshot.config.invalid ?? [];
+  const gateOpen = !!snapshot.settings.apiToken;
+
+  const fields = kAllSettingFields.map((field) => {
+    const described = field.env ? options.secrets.describe(field.env) : undefined;
+    const fromEnv = isFixedByEnv(field, options.secrets);
+
+    let source: ValueSource;
+    if (isSecretLike(field)) {
+      source = described?.source ?? 'missing';
+    } else if (fromEnv) {
+      source = 'env';
+    } else if (hasAtPath(file, field.configPath ?? field.path)) {
+      source = 'file';
+    } else {
+      source = 'default';
+    }
+
+    const lockedReason = lockedReasonOf(field, { fromEnv, gateOpen });
+    const invalidReason = matchInvalid(field, invalid);
+
+    return {
+      ...field,
+      // 密钥类不回当前值：能登录控制台不等于能拿走所有 Key
+      value: isSecretLike(field) ? null : (readAtPath(snapshot.settings, field.path) ?? null),
+      masked: field.type === 'secret' ? described?.masked : undefined,
+      configured: described?.configured,
+      inStore: described?.inStore,
+      source,
+      fromEnv,
+      editableNow: lockedReason === undefined,
+      lockedReason,
+      invalid: invalidReason !== undefined,
+      invalidReason,
+      /** 该值已被代码里的硬上限钳过（例如请求记录条数） */
+      cappedBy: field.cappedBy,
+    };
+  });
+
+  return {
+    ok: !snapshot.config.error,
+    groups: kSettingGroups,
+    fields,
+    /** 全局无效项：也包含无法归到任何字段上的那些（例如根节点写坏） */
+    invalid,
+    config: {
+      path: snapshot.config.path,
+      source: snapshot.config.source,
+      hotReload: snapshot.config.hotReload,
+      /** 客户端保存时要原样带回来，用来判断「期间被别人改过没有」 */
+      mtime: snapshot.config.mtime,
+      loaded: snapshot.config.loaded,
+      error: snapshot.config.error ?? null,
+    },
+    secrets: {
+      /** 库不可用时页面必须说明「改不了，只能改环境变量」 */
+      available: options.secrets.available,
+      file: options.secrets.file ?? null,
+    },
+    auth: {
+      /**
+       * 没有登录凭据时，密钥与模型地址这两类写入会被拒（design D3b）。
+       * 页面据此把这几项标成不可编辑，而不是等用户填完再吃 409。
+       */
+      gateOpen,
+    },
+  };
+}
+
+/** 一条写入结果，逐项回报（spec: 单项无效不整体失败） */
+interface ItemResult {
+  path: string;
+  ok: boolean;
+  error?: string;
+}
+
+/** 一项要写入的东西：改文件 / 改库 */
+interface PlannedWrite {
+  field: SettingField;
+  /** 密钥：环境变量名 */
+  secretName?: string;
+  /** 密钥值（空串表示删除库内值） */
+  secretValue?: string;
+  /** 配置：文件键路径 */
+  configPath?: string;
+  /** 配置值；`undefined` 且 `remove` 为真表示删键 */
+  value?: unknown;
+  remove?: boolean;
+}
+
+/**
+ * 应用一次写入。
+ *
+ * 顺序有讲究：**先把所有项校验完，再动任何东西**。否则一项非法会让前半段已经落盘、
+ * 后半段没落，用户看到的是「报错了但有些项生效了」，无从判断该重试哪几项。
+ */
+async function applyWrite(
+  body: Record<string, unknown>,
+  options: SettingsRouteOptions,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const setMap =
+    body.set && typeof body.set === 'object' && !Array.isArray(body.set)
+      ? (body.set as Record<string, unknown>)
+      : {};
+  const entries = Object.entries(setMap);
+  const removals = (Array.isArray(body.unset) ? body.unset : []).filter(
+    (item): item is string => typeof item === 'string',
+  );
+
+  if (entries.length === 0 && removals.length === 0) {
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        error: '没有要改的项：请给 set（路径→值）或 unset（要恢复默认的路径列表）',
+      },
+    };
+  }
+
+  const snapshot = options.read();
+  const gateOpen = !!snapshot.settings.apiToken;
+  const results: ItemResult[] = [];
+  const plan: PlannedWrite[] = [];
+
+  /** 校验一项并登记到计划里；失败时把原因记进 results */
+  const consider = (path: string, raw: unknown, remove: boolean) => {
+    const field = kAllSettingFields.find((item) => item.path === path);
+    if (!field) {
+      results.push({ path, ok: false, error: '未登记的设置项（页面与服务端清单不一致）' });
+      return;
+    }
+    if (!field.editable) {
+      results.push({ path, ok: false, error: field.reason ?? '该项不允许在页面修改' });
+      return;
+    }
+    if (field.type === 'credential') {
+      results.push({ path, ok: false, error: '账号凭据只能从环境变量读取，页面不接收写入' });
+      return;
+    }
+
+    const locked = lockedReasonOf(field, {
+      fromEnv: isFixedByEnv(field, options.secrets),
+      gateOpen,
+    });
+    if (locked) {
+      results.push({ path, ok: false, error: locked });
+      return;
+    }
+
+    if (isSecretLike(field)) {
+      if (!field.env) {
+        results.push({ path, ok: false, error: '该项缺少对应的环境变量名，无法落库' });
+        return;
+      }
+      if (remove) {
+        // 删库内值 = 回落到环境变量或未配置，与解析器 `set('')` 同义
+        plan.push({ field, secretName: field.env, secretValue: '' });
+      } else {
+        const checked = validateValue(field, raw);
+        if (!checked.ok) {
+          results.push({ path, ok: false, error: checked.error });
+          return;
+        }
+        plan.push({ field, secretName: field.env, secretValue: String(checked.value) });
+      }
+      results.push({ path, ok: true });
+      return;
+    }
+
+    const configPath = field.configPath ?? field.path;
+    if (remove) {
+      // 删键即回落代码默认值：不存一份默认值副本，避免与代码里改过的默认值脱节
+      plan.push({ field, configPath, remove: true });
+      results.push({ path, ok: true });
+      return;
+    }
+
+    const checked = validateValue(field, raw);
+    if (!checked.ok) {
+      results.push({ path, ok: false, error: checked.error });
+      return;
+    }
+    plan.push({ field, configPath, value: checked.value });
+    results.push({ path, ok: true });
+  };
+
+  for (const [path, raw] of entries) consider(path, raw, false);
+  for (const path of removals) consider(path, undefined, true);
+
+  // ── 落盘 ────────────────────────────────────────────────────────────────────
+  const configWrites = plan.filter((item) => item.configPath !== undefined);
+  const secretWrites = plan.filter((item) => item.secretName !== undefined);
+  let reloaded: SettingsWriteResult | undefined;
+
+  if (configWrites.length > 0) {
+    if (!options.writeConfig || !snapshot.config.hotReload) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          results,
+          error: `当前配置来自 ${snapshot.config.source}，不支持通过接口改写；请设 CONFIG_FILE 指向持久卷上的文件`,
+        },
+      };
+    }
+    // 并发保护：客户端看到的 mtime 与现在不一致，说明别人（多半是直编）改过了
+    const clientMtime = typeof body.mtime === 'string' ? body.mtime : undefined;
+    if (clientMtime !== snapshot.config.mtime) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          results,
+          conflict: true,
+          mtime: snapshot.config.mtime,
+          error:
+            '配置文件在此期间被改动过（可能是直接编辑）：请刷新确认最新值后再保存，否则会覆盖掉别人的改动。',
+        },
+      };
+    }
+
+    const doc = parseDocument(snapshot.fileContent || '');
+    // 原文语法坏时不往上叠写入：会拿一份半懂的树覆盖掉用户手里那份还能跑的配置
+    if (doc.errors.length > 0) {
+      const first = doc.errors[0];
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          results,
+          error: `配置文件当前无法解析（${first?.message ?? '未知错误'}），先从直编入口修好再改设置。`,
+        },
+      };
+    }
+
+    for (const item of configWrites) {
+      const keys = (item.configPath as string).split('.');
+      if (item.remove) doc.deleteIn(keys);
+      else doc.setIn(keys, item.value);
+    }
+
+    try {
+      reloaded = await options.writeConfig(doc.toString(), 'settings');
+    } catch (error) {
+      const status = (error as { status?: number }).status ?? 500;
+      return {
+        status,
+        body: { ok: false, results, error: (error as Error)?.message ?? String(error) },
+      };
+    }
+
+    /**
+     * 三种结局要分开（与 `POST /config` 同一套判据）：
+     *
+     * - 内容没变（`changed === false`）：200。用户提交了与现有值相同的值不是错误，
+     *   报错只会让他以为保存失败、反复重试。注意此时 `applied` 也是 false——
+     *   `reload()` 在内容没变时提前返回，所以**不能**只看 `applied`。
+     * - 写进去并被采纳（`applied === true`）：200。
+     * - 写进去了但没被采纳（解析失败）：422，保留的是上一份好的配置。
+     */
+    if (!reloaded.applied && (reloaded.changed || reloaded.error)) {
+      return {
+        status: 422,
+        body: {
+          ok: false,
+          results,
+          error: reloaded.error ?? '配置未能生效，已保留上一份可用的配置',
+          invalid: reloaded.invalid,
+        },
+      };
+    }
+  }
+
+  if (secretWrites.length > 0) {
+    if (!options.secrets.available) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          results,
+          error: '密钥存储不可用（目录不可写），本次没有保存任何密钥；请改用环境变量。',
+        },
+      };
+    }
+    for (const item of secretWrites) {
+      const name = item.secretName as string;
+      const value = item.secretValue ?? '';
+      if (value.trim()) options.secrets.set(name, value);
+      else options.secrets.remove(name);
+    }
+    // 密钥不在配置文件里，热加载不会因此触发：显式通知一次，否则「页面存了新 Key、
+    // 下一次请求还带旧的」——症状只有 401 或计费落在旧账号，几乎查不出来
+    await options.onSecretsChanged?.();
+  }
+
+  // 写完再读一次：回显的必须是**现在**的值与来源，不是请求进来时那一眼
+  const after = options.read();
+  return {
+    status: results.every((item) => item.ok) ? 200 : 207,
+    body: {
+      results,
+      changed: {
+        config: reloaded?.changed ?? false,
+        secrets: secretWrites.map((item) => item.field.path),
+      },
+      // 展开在前：`buildPayload` 里的 `ok` 是「配置本身有没有错」，而这里的 `ok` 是
+      // 「这次提交有没有失败项」。两者含义不同，以提交结果为准
+      ...buildPayload(options, after),
+      ok: results.every((item) => item.ok),
+    },
+  };
+}
+
+/**
+ * 处理 `/settings` 请求。
+ *
+ * @param rel 已按挂载前缀归一化的路径（`apiRelativePath` 的产物）
+ * @returns 命中返回 `true`，未命中返回 `false` 让既有路由继续走
+ */
+/**
+ * 工具变量：读当前可填的变量与状态，写取值（tasks 5.4）。
+ *
+ * # 只接受「请求头里引用过」的名字
+ *
+ * `envRefsOf` 只扫 `request.headers`，所以一个只写在 `url` 或 `body` 里的 `${VAR}`
+ * 不会被这里认可。这不是偷懒，是刻意的边界：URL 里的密钥会进访问日志、错误消息和
+ * 调用记录，而这条路径存在的目的是「让用户能填 Key 而不用改文件」。所以拒绝时要说
+ * 清**原因和改法**，不能只回一句「不支持」。
+ *
+ * # 为什么 GET 也要列出没配置的变量
+ *
+ * 页面的入口是「这个工具缺什么」。只回已配置的名字，用户就得自己去声明里翻——而那
+ * 正是这个页面要替掉的动作。
+ */
+async function handleToolEnv(
+  req: IncomingMessage,
+  res: ServerResponse,
+  options: SettingsRouteOptions,
+) {
+  if (!options.toolEnv) {
+    json(res, 404, { ok: false, error: '本进程没有提供工具变量入口' });
+    return;
+  }
+
+  const { store, refs } = options.toolEnv;
+
+  /** 当前清单里的引用关系；每次现算，刚加的工具填变量不会被拒 */
+  const describeAll = () => {
+    const map = refs();
+    const vars = [...map.entries()]
+      .map(([name, tools]) => ({ ...store.describe(name), tools }))
+      // 变量名排序：页面列出来时位置稳定，不因清单顺序变动而跳
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return vars;
+  };
+
+  if (req.method === 'GET') {
+    json(res, 200, {
+      ok: true,
+      available: store.available,
+      file: store.file ?? null,
+      vars: describeAll(),
+      /**
+       * 这条局限写进响应而不是留在文档里：用户填了变量、工具却仍然「缺变量」，
+       * 唯一的线索就是它。
+       */
+      note: '变量只能用于请求头（request.headers 里的 ${NAME}）；写在 url 或 body 里不会被识别，也不会进这里。',
+    });
+    return;
+  }
+
+  if (req.method !== 'PUT' && req.method !== 'POST') {
+    json(res, 405, { ok: false, error: '支持 GET / PUT' });
+    return;
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const raw = await readBody(req);
+    const parsed: unknown = raw.trim() ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('请求体必须是 JSON 对象');
+    }
+    body = parsed as Record<string, unknown>;
+  } catch (error) {
+    json(res, 400, { ok: false, error: (error as Error)?.message ?? String(error) });
+    return;
+  }
+
+  const setMap =
+    body.set && typeof body.set === 'object' && !Array.isArray(body.set)
+      ? (body.set as Record<string, unknown>)
+      : {};
+  const unset = (Array.isArray(body.unset) ? body.unset : []).filter(
+    (item): item is string => typeof item === 'string',
+  );
+
+  if (Object.keys(setMap).length === 0 && unset.length === 0) {
+    json(res, 400, {
+      ok: false,
+      error: '没有要改的变量：请给 set（变量名→取值）或 unset（要清除的变量名列表）',
+    });
+    return;
+  }
+
+  const known = refs();
+  const results: Array<{ name: string; ok: boolean; error?: string }> = [];
+  const writes: Array<{ name: string; value: string }> = [];
+
+  /** 先全部校验，再动任何一个（与 `applyWrite` 同一条理由：不留半生效状态） */
+  for (const [name, value] of Object.entries(setMap)) {
+    const variable = name.trim();
+    const owners = known.get(variable);
+    if (!owners) {
+      results.push({
+        name: variable || '(空)',
+        ok: false,
+        error: `当前清单里没有请求头引用变量「${variable}」。变量只能用于请求头（request.headers 里的 \${${variable}}），写在 url 或 body 里不会被识别。`,
+      });
+      continue;
+    }
+    if (typeof value !== 'string') {
+      results.push({ name: variable, ok: false, error: '取值必须是字符串' });
+      continue;
+    }
+    results.push({ name: variable, ok: true });
+    writes.push({ name: variable, value });
+  }
+
+  for (const raw of unset) {
+    const variable = raw.trim();
+    if (!known.has(variable)) {
+      results.push({
+        name: variable || '(空)',
+        ok: false,
+        error: `当前清单里没有请求头引用变量「${variable}」`,
+      });
+      continue;
+    }
+    results.push({ name: variable, ok: true });
+    writes.push({ name: variable, value: '' });
+  }
+
+  const failed = results.filter((item) => !item.ok);
+  if (failed.length > 0) {
+    // 一项不支持就整体不写：部分生效会让「哪些变量生效了」无法从页面看出来
+    json(res, 400, { ok: false, results, error: failed[0]?.error });
+    return;
+  }
+
+  if (!store.available) {
+    json(res, 409, {
+      ok: false,
+      results,
+      error: '工具变量存储不可用（目录不可写），本次没有保存任何变量；请改用环境变量。',
+    });
+    return;
+  }
+
+  for (const item of writes) {
+    // 空串在这里等同删除（`ToolEnvStore.set` 的既有语义），回落到环境变量或未配置
+    if (item.value.trim()) store.set(item.name, item.value);
+    else store.remove(item.name);
+  }
+
+  json(res, 200, {
+    ok: true,
+    results,
+    vars: describeAll(),
+    note: '变量只能用于请求头（request.headers 里的 ${NAME}）。',
+  });
+}
+
+export async function handleSettings(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  rel: string,
+  options: SettingsRouteOptions,
+): Promise<boolean> {
+  if (rel === '/settings/tool-env') {
+    if (options.authorized === false) {
+      json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+      return true;
+    }
+    await handleToolEnv(req, res, options);
+    return true;
+  }
+
+  if (rel !== '/settings') return false;
+
+  if (options.authorized === false) {
+    json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+    return true;
+  }
+
+  if (req.method === 'GET') {
+    json(res, 200, {
+      ...buildPayload(options, options.read()),
+      query: url.search.length > 1 ? Object.fromEntries(url.searchParams) : undefined,
+    });
+    return true;
+  }
+
+  if (req.method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      const raw = await readBody(req);
+      const parsed: unknown = raw.trim() ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('请求体必须是 JSON 对象');
+      }
+      body = parsed as Record<string, unknown>;
+    } catch (error) {
+      const message = (error as Error)?.message ?? String(error);
+      json(res, 400, { ok: false, error: message });
+      return true;
+    }
+
+    const outcome = await applyWrite(body, options);
+    json(res, outcome.status, outcome.body);
+    return true;
+  }
+
+  json(res, 405, { ok: false, error: '支持 GET / POST' });
+  return true;
+}

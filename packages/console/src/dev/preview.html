@@ -5,11 +5,15 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="robots" content="noindex, nofollow" />
     <title>MiGPT 控制台 · 组件预览</title>
-    <!-- 与控制台一致用绝对路径，见 src/index.html 的说明 -->
-    <link rel="stylesheet" href="/console/assets/preview.css" />
+    <!-- 与控制台一致用绝对路径并带基路径占位符，见 src/index.html 的说明 -->
+    <meta name="migpt-base" content="%BASE_PREFIX%" />
+    <!-- 与控制台用同一份图标（SVG + PNG 两份），见 src/index.html 的说明 -->
+    <link rel="icon" type="image/svg+xml" href="%BASE_PREFIX%/assets/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="%BASE_PREFIX%/assets/favicon-32.png" />
+    <link rel="stylesheet" href="%BASE_PREFIX%/assets/preview.css" />
   </head>
   <body>
     <div id="app"></div>
-    <script type="module" src="/console/assets/preview.js"></script>
+    <script type="module" src="%BASE_PREFIX%/assets/preview.js"></script>
   </body>
 </html>
