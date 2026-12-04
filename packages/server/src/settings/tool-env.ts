@@ -24,6 +24,7 @@
  * 重启就能把工具救回来，不必先去修库。
  */
 import { type SettingsDb, type SettingsLogger, openSettingsDb } from './db.js';
+import { settingsDbFileFromEnv } from './secrets.js';
 
 /** 一条工具变量的状态，供页面展示 */
 export interface ToolEnvEntry {
@@ -129,7 +130,12 @@ function deleteOne(db: SettingsDb | undefined, name: string): boolean {
  */
 export function createToolEnvStore(options: ToolEnvStoreOptions = {}): ToolEnvStore {
   const processEnv = options.env ?? process.env;
-  const db = openSettingsDb({ file: options.file, log: options.log });
+  // 与密钥解析器认同一个文件：`SETTINGS_DB_FILE` 是本地开发的逃生口，两边都读它，
+  // 否则页面填的工具变量会写进 `/data/settings.db`，而服务读的是另一个库
+  const db = openSettingsDb({
+    file: options.file ?? settingsDbFileFromEnv(processEnv),
+    log: options.log,
+  });
   const store = readAll(db, options.log);
 
   const fromEnv = (name: string): string | undefined => {
@@ -171,7 +177,7 @@ export function createToolEnvStore(options: ToolEnvStoreOptions = {}): ToolEnvSt
       if (envValue !== undefined) {
         return { name, configured: true, source: 'env', masked: maskValue(envValue), inStore };
       }
-      if (storeValue !== undefined && storeValue.trim()) {
+      if (storeValue?.trim()) {
         return {
           name,
           configured: true,

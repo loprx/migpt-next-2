@@ -103,7 +103,10 @@ function clip(textValue: string): string {
  * 每一条都要能独立回答「现在该做什么」：只说「失败」的文案，用户除了反复点没有
  * 别的动作可做。
  */
-export function describeTryFailure(reason: string, summary: Record<string, unknown>): ToolTryResult['message'] {
+export function describeTryFailure(
+  reason: string,
+  summary: Record<string, unknown>,
+): ToolTryResult['message'] {
   switch (reason) {
     case 'missing-env': {
       const names = Array.isArray(summary.missing) ? summary.missing.map(String) : [];
@@ -193,7 +196,9 @@ function toResult(
       ok: false,
       name,
       reason: outcome.reason,
-      message: outcome.text ? `${describeTryFailure(outcome.reason, summary)}（工具原话：${clip(outcome.text)}）` : describeTryFailure(outcome.reason, summary),
+      message: outcome.text
+        ? `${describeTryFailure(outcome.reason, summary)}（工具原话：${clip(outcome.text)}）`
+        : describeTryFailure(outcome.reason, summary),
       outcome: 'reply',
       summary,
       durationMs,
@@ -215,7 +220,8 @@ function toResult(
     };
   }
 
-  const reason = typeof summary.reason === 'string' && summary.reason ? summary.reason : 'empty-context';
+  const reason =
+    typeof summary.reason === 'string' && summary.reason ? summary.reason : 'empty-context';
   return {
     ok: false,
     name,
@@ -326,9 +332,10 @@ export async function handleToolActions(
      * 「模型原样给的字符串」，与真实调用的取值不同——那样「试通了」并不等于
      * 「问答里也能通」。
      */
-    const given = payload.args && typeof payload.args === 'object' && !Array.isArray(payload.args)
-      ? (payload.args as Record<string, unknown>)
-      : {};
+    const given =
+      payload.args && typeof payload.args === 'object' && !Array.isArray(payload.args)
+        ? (payload.args as Record<string, unknown>)
+        : {};
     const args = tool.parseArgs?.(JSON.stringify(given)) ?? given;
 
     const startedAt = Date.now();

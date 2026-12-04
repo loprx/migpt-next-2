@@ -183,7 +183,7 @@ export function createSecretResolver(options: SecretResolverOptions = {}): Secre
           inStore,
         };
       }
-      if (storeValue !== undefined && storeValue.trim()) {
+      if (storeValue?.trim()) {
         return {
           name,
           configured: true,

@@ -83,10 +83,7 @@ function loadDoc(content: string): { doc: any; tools: any } {
   }
   const doc = parseDocument(content);
   if (doc.errors.length > 0) {
-    throw new ToolEditError(
-      `当前清单无法解析：${doc.errors[0]?.message ?? '未知错误'}`,
-      500,
-    );
+    throw new ToolEditError(`当前清单无法解析：${doc.errors[0]?.message ?? '未知错误'}`, 500);
   }
   const tools = doc.get('tools', true);
   if (!isSeq(tools)) {
@@ -142,10 +139,7 @@ function validate(content: string): void {
 /** 内置项只能开关，不能改实现也不能删（5.3 的在接口层的落地） */
 function assertEditable(name: string): void {
   if (kBuiltinNames.has(name)) {
-    throw new ToolEditError(
-      `「${name}」是内置工具，实现来自代码：可以关闭，但不能修改或删除`,
-      409,
-    );
+    throw new ToolEditError(`「${name}」是内置工具，实现来自代码：可以关闭，但不能修改或删除`, 409);
   }
 }
 
@@ -270,11 +264,7 @@ export function addTool(
  * 允许改名，但改名要连 `disabled` 里的旧名一起换掉：否则整份校验会报
  * 「disabled 里的旧名不在 tools 列表中」——一条看起来无关的报错。
  */
-export function updateTool(
-  content: string,
-  name: string,
-  declaration: unknown,
-): ToolEditResult {
+export function updateTool(content: string, name: string, declaration: unknown): ToolEditResult {
   const { doc, tools } = loadDoc(content);
   const target = String(name ?? '').trim();
   if (!target) throw new ToolEditError('缺少工具名', 400);
@@ -339,11 +329,7 @@ export function removeTool(content: string, name: string): ToolEditResult {
  * `disabled` 里的名字必须在 `tools` 里出现（校验会拦），所以先确认名字存在：
  * 否则一次拼错会让「关掉了」这件事静默失效。
  */
-export function setToolEnabled(
-  content: string,
-  name: string,
-  enabled: boolean,
-): ToolEditResult {
+export function setToolEnabled(content: string, name: string, enabled: boolean): ToolEditResult {
   const { doc, tools } = loadDoc(content);
   const target = String(name ?? '').trim();
   if (!target) throw new ToolEditError('缺少工具名', 400);
@@ -359,9 +345,7 @@ export function setToolEnabled(
     return { content, name: target, position: index + 1 };
   }
 
-  const next = enabled
-    ? current.filter((item) => item !== target)
-    : [...current, target];
+  const next = enabled ? current.filter((item) => item !== target) : [...current, target];
 
   writeDisabled(doc, next);
   const serialized = String(doc);

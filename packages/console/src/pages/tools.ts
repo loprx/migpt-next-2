@@ -229,7 +229,8 @@ function toDraft(declaration: Record<string, unknown> | undefined): DeclarationD
     // 参数与请求头用 JSON 表达：它们的形状本来就是「键 → 定义对象」，做成逐个输入
     // 会让「嵌套一点的参数定义」无处可写
     params: JSON.stringify(declaration.params ?? {}, null, 2),
-    headers: headers && Object.keys(headers as object).length > 0 ? JSON.stringify(headers, null, 2) : '',
+    headers:
+      headers && Object.keys(headers as object).length > 0 ? JSON.stringify(headers, null, 2) : '',
     extractPath: String(extract.path ?? ''),
   };
 }
@@ -243,7 +244,9 @@ function toDraft(declaration: Record<string, unknown> | undefined): DeclarationD
 function fromDraft(
   draft: DeclarationDraft,
   base: Record<string, unknown> | undefined,
-): { ok: true; declaration: Record<string, unknown> } | { ok: false; errors: Record<string, string> } {
+):
+  | { ok: true; declaration: Record<string, unknown> }
+  | { ok: false; errors: Record<string, string> } {
   const errors: Record<string, string> = {};
   const name = draft.name.trim();
   const url = draft.url.trim();
@@ -255,7 +258,8 @@ function fromDraft(
     try {
       params = JSON.parse(draft.params);
       if (!params || typeof params !== 'object' || Array.isArray(params)) {
-        errors.params = '参数必须是 JSON 对象（形如 {"city": {"type": "string"}}；没有参数就写 {}）';
+        errors.params =
+          '参数必须是 JSON 对象（形如 {"city": {"type": "string"}}；没有参数就写 {}）';
       }
     } catch (error) {
       errors.params = `参数不是合法 JSON：${(error as Error).message}`;
@@ -290,7 +294,7 @@ function fromDraft(
   };
   // 请求头清空 = 明确要删掉它，而不是「保留原来的」
   if (!headers || Object.keys(headers).length === 0) {
-    delete (declaration.request as Record<string, unknown>).headers;
+    (declaration.request as Record<string, unknown>).headers = undefined;
   }
 
   const extractPath = draft.extractPath.trim();
@@ -298,7 +302,7 @@ function fromDraft(
     const baseExtract = (base?.extract as Record<string, unknown>) ?? {};
     declaration.extract = { ...baseExtract, path: extractPath };
   } else {
-    delete declaration.extract;
+    declaration.extract = undefined;
   }
 
   if (Object.keys(errors).length > 0) return { ok: false, errors };
@@ -339,10 +343,14 @@ function toolForm(options: {
   const errorSlot = h('div');
   void errorSlot;
 
-  const input = (props: Record<string, unknown>) => h('input', { class: 'input', ...props }) as HTMLInputElement;
+  const input = (props: Record<string, unknown>) =>
+    h('input', { class: 'input', ...props }) as HTMLInputElement;
 
   const nameInput = input({ value: draft.name, placeholder: 'my_room_sensor' });
-  const descInput = input({ value: draft.description, placeholder: '读取房间温湿度（模型据此判断何时该用）' });
+  const descInput = input({
+    value: draft.description,
+    placeholder: '读取房间温湿度（模型据此判断何时该用）',
+  });
   const methodSelect = h(
     'select',
     { class: 'input' },
@@ -374,16 +382,26 @@ function toolForm(options: {
   };
 
   const paintErrors = () => {
-    render(slots.name, errors.name ? notice('bad', h('div', { class: 'small' }, errors.name)) : null);
+    render(
+      slots.name,
+      errors.name ? notice('bad', h('div', { class: 'small' }, errors.name)) : null,
+    );
     render(slots.url, errors.url ? notice('bad', h('div', { class: 'small' }, errors.url)) : null);
-    render(slots.params, errors.params ? notice('bad', h('div', { class: 'small' }, errors.params)) : null);
+    render(
+      slots.params,
+      errors.params ? notice('bad', h('div', { class: 'small' }, errors.params)) : null,
+    );
     render(
       slots.headers,
       errors.headers ? notice('bad', h('div', { class: 'small' }, errors.headers)) : null,
     );
   };
 
-  const submit = h('button', { class: 'btn btn--primary btn--sm', type: 'button' }, '保存') as HTMLButtonElement;
+  const submit = h(
+    'button',
+    { class: 'btn btn--primary btn--sm', type: 'button' },
+    '保存',
+  ) as HTMLButtonElement;
   submit.disabled = options.busy;
   submit.addEventListener('click', () => {
     const next: DeclarationDraft = {
@@ -420,12 +438,7 @@ function toolForm(options: {
       formRow('请求方法', '', methodSelect, undefined),
       formRow('请求地址', '支持 {{参数名}} 占位；参数值会按 URL 片段编码。', urlInput, undefined),
       slots.url,
-      formRow(
-        '参数',
-        'JSON 对象：参数名 → 定义。没有参数就写 {}。',
-        paramsArea,
-        undefined,
-      ),
+      formRow('参数', 'JSON 对象：参数名 → 定义。没有参数就写 {}。', paramsArea, undefined),
       slots.params,
       formRow(
         '请求头',
@@ -434,13 +447,29 @@ function toolForm(options: {
         undefined,
       ),
       slots.headers,
-      formRow('取值路径', '结果里的点号路径，如 data.temperature；留空表示直接播报整段结果。', extractInput, undefined),
-      options.error ? notice('bad', h('div', { class: 'small' }, `保存失败：${options.error}`)) : null,
+      formRow(
+        '取值路径',
+        '结果里的点号路径，如 data.temperature；留空表示直接播报整段结果。',
+        extractInput,
+        undefined,
+      ),
+      options.error
+        ? notice('bad', h('div', { class: 'small' }, `保存失败：${options.error}`))
+        : null,
       h(
         'div',
         { class: 'row' },
         submit,
-        h('button', { class: 'btn btn--ghost btn--sm', type: 'button', disabled: options.busy, onclick: options.onCancel }, '取消'),
+        h(
+          'button',
+          {
+            class: 'btn btn--ghost btn--sm',
+            type: 'button',
+            disabled: options.busy,
+            onclick: options.onCancel,
+          },
+          '取消',
+        ),
       ),
     ),
   );
@@ -449,7 +478,9 @@ function toolForm(options: {
 /* ---------- 工具列表 ---------- */
 
 /** 把清单项与合成状态按名字对上：一个说「写了什么」，一个说「这次可用吗」 */
-function joinTools(data: ToolsResponse): Array<{ entry?: ToolEntry; state?: ToolState; name: string }> {
+function joinTools(
+  data: ToolsResponse,
+): Array<{ entry?: ToolEntry; state?: ToolState; name: string }> {
   const entries = data.entries ?? [];
   const states = data.tools ?? [];
   const names: string[] = [];
@@ -556,7 +587,12 @@ function toolRow(
     actions.push(
       h(
         'button',
-        { class: 'btn btn--ghost btn--sm', type: 'button', disabled: !canWrite, onclick: () => handlers.onEdit(item.name) },
+        {
+          class: 'btn btn--ghost btn--sm',
+          type: 'button',
+          disabled: !canWrite,
+          onclick: () => handlers.onEdit(item.name),
+        },
         '编辑',
       ),
       h(
@@ -576,11 +612,7 @@ function toolRow(
     'tr',
     null,
     h('td', null, code(item.name)),
-    h(
-      'td',
-      null,
-      declarative ? badge('neutral', '页面新增') : badge('neutral', '内置实现'),
-    ),
+    h('td', null, declarative ? badge('neutral', '页面新增') : badge('neutral', '内置实现')),
     h('td', { class: 'mono' }, String(entry?.position ?? state?.order ?? index + 1)),
     h('td', null, status),
     // 原因单独一列：关掉只是一个词，缺变量要能读到具体变量名
@@ -616,12 +648,20 @@ function toolRow(
               { class: 'row', style: 'margin-top:6px' },
               h(
                 'button',
-                { class: 'btn btn--danger btn--sm', type: 'button', onclick: () => handlers.onDelete(item.name) },
+                {
+                  class: 'btn btn--danger btn--sm',
+                  type: 'button',
+                  onclick: () => handlers.onDelete(item.name),
+                },
                 '确认删除',
               ),
               h(
                 'button',
-                { class: 'btn btn--ghost btn--sm', type: 'button', onclick: () => handlers.onDelete('') },
+                {
+                  class: 'btn btn--ghost btn--sm',
+                  type: 'button',
+                  onclick: () => handlers.onDelete(''),
+                },
                 '取消',
               ),
             ),
@@ -710,7 +750,9 @@ function envRow(
       'div',
       { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
       code(variable.name),
-      variable.configured ? stateDot('ok', variable.source === 'env' ? '来自环境变量' : '已填') : stateDot('warn', '未填写'),
+      variable.configured
+        ? stateDot('ok', variable.source === 'env' ? '来自环境变量' : '已填')
+        : stateDot('warn', '未填写'),
       // 说清是哪个工具要它：变量名是用户自己起的，光看名字往往不知道用途
       h('span', { class: 'small muted' }, `被 ${variable.tools.join('、')} 使用`),
     ),
@@ -849,7 +891,11 @@ function tryCard(
   const head = h(
     'div',
     { class: 'row' },
-    h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: handlers.onClose }, '收起'),
+    h(
+      'button',
+      { class: 'btn btn--ghost btn--sm', type: 'button', onclick: handlers.onClose },
+      '收起',
+    ),
   );
 
   if (state.kind === 'running') {
@@ -955,7 +1001,9 @@ function callsCard(
         onchange: (event: Event) => filter.onChange((event.target as HTMLSelectElement).value),
       },
       h('option', { value: '', selected: !filter.tool }, '全部工具'),
-      ...toolNames.map((name) => h('option', { value: name, selected: filter.tool === name }, name)),
+      ...toolNames.map((name) =>
+        h('option', { value: name, selected: filter.tool === name }, name),
+      ),
     ),
   );
 
@@ -981,7 +1029,11 @@ function callsCard(
     body = filter.tool
       ? empty(
           `「${filter.tool}」还没有调用记录。`,
-          h('div', null, '它被对话用到之后，这里会出现一条记录；其它工具的记录请把筛选切回「全部工具」。'),
+          h(
+            'div',
+            null,
+            '它被对话用到之后，这里会出现一条记录；其它工具的记录请把筛选切回「全部工具」。',
+          ),
         )
       : empty('还没有调用记录。', h('div', null, '下一次工具被调用后，这里会出现一条记录。'));
   } else {
@@ -1041,7 +1093,11 @@ function advancedDrawer(options: {
 
   const result = h('div');
 
-  const save = h('button', { class: 'btn btn--primary btn--sm', type: 'button' }, '保存') as HTMLButtonElement;
+  const save = h(
+    'button',
+    { class: 'btn btn--primary btn--sm', type: 'button' },
+    '保存',
+  ) as HTMLButtonElement;
 
   save.addEventListener('click', async () => {
     save.disabled = true;
@@ -1090,7 +1146,11 @@ function advancedDrawer(options: {
       'div',
       { class: 'row' },
       save,
-      h('button', { class: 'btn btn--ghost btn--sm', type: 'button', onclick: options.onClose }, '收起'),
+      h(
+        'button',
+        { class: 'btn btn--ghost btn--sm', type: 'button', onclick: options.onClose },
+        '收起',
+      ),
     ),
     result,
   );
@@ -1188,7 +1248,11 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
             },
             '新增工具',
           ),
-          h('button', { class: 'btn btn--outline', type: 'button', onclick: () => void boot() }, '刷新'),
+          h(
+            'button',
+            { class: 'btn btn--outline', type: 'button', onclick: () => void boot() },
+            '刷新',
+          ),
         ),
       ),
       actionError ? notice('bad', h('div', { class: 'small' }, actionError)) : null,
@@ -1315,10 +1379,15 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
       ),
     );
 
-    render(slots.try, tryCard(tryState, { onClose: () => {
-      tryState = undefined;
-      paint();
-    } }));
+    render(
+      slots.try,
+      tryCard(tryState, {
+        onClose: () => {
+          tryState = undefined;
+          paint();
+        },
+      }),
+    );
 
     render(
       slots.env,

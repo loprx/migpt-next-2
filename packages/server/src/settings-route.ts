@@ -46,7 +46,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { parse as parseYaml, parseDocument } from 'yaml';
+import { parseDocument, parse as parseYaml } from 'yaml';
 
 import { normalizeBasePath } from './base-path.js';
 import type { AppSettings } from './config.js';
