@@ -18,3 +18,16 @@ export { renderSettings } from '../pages/settings.js';
 export { renderTools } from '../pages/tools.js';
 /** 导航清单：`main.ts` 导不进来（它导入时就取 `#app`），所以从这里再导出供路由测试断言 */
 export { navPlan } from '../nav.js';
+/**
+ * 主题规则：`applyTheme` / `watchSystemTheme` 要被直接调用（三档切换、系统变更），
+ * 而内联首屏脚本 `kThemeScript` 要与它同源验证——两处各写一份规则正是要防的事。
+ */
+export {
+  applyTheme,
+  kThemeKey,
+  kThemeModes,
+  kThemeScript,
+  readThemeMode,
+  setThemeMode,
+  watchSystemTheme,
+} from '../theme.js';

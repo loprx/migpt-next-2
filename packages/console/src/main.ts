@@ -18,6 +18,7 @@ import { h, render } from './dom.js';
 import { renderLogin } from './login.js';
 import { navPlan } from './nav.js';
 import { type RouterHandle, defineRoute, navigate, routes, startRouter } from './router.js';
+import { applyTheme, readThemeMode, watchSystemTheme } from './theme.js';
 import { clearToken, getToken, kMaskedToken } from './token.js';
 
 const mount = document.getElementById('app');
@@ -138,6 +139,16 @@ window.addEventListener('unhandledrejection', (event) => {
     handleUnauthorized();
   }
 });
+
+/**
+ * 主题：首屏已经由 `index.html` 的内联脚本落过一次，这里接管**之后的**变化。
+ *
+ * 两个动因：设置页切换档位（`setThemeMode` 已自行应用），以及系统明暗变化——
+ * 后者只在「跟随系统」档生效。监听器注册一次即可，它在每个事件里现读档位，
+ * 因此不需要在切换档位时重挂（重挂反而容易叠加多个来源，见 `theme.ts`）。
+ */
+applyTheme(readThemeMode());
+watchSystemTheme(readThemeMode);
 
 if (getToken()) showConsole();
 else showLogin();

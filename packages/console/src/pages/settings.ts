@@ -59,6 +59,7 @@ import {
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
 import { formatTime } from '../format.js';
+import { kThemeModes, readThemeMode, setThemeMode } from '../theme.js';
 import { badge, card, code, empty, loading, notice, stateDot } from '../ui.js';
 
 /** 一项待提交的改动：写入新值，或恢复默认值 */
@@ -389,12 +390,76 @@ function fieldRow(field: SettingsField, context: RowContext): HTMLElement {
   return h('div', { class: 'field' }, ...children);
 }
 
+/**
+ * 外观卡片。
+ *
+ * 外观没有服务端字段：偏好只存在浏览器里（`localStorage` 的 `migpt.theme`），
+ * 与凭据（`sessionStorage` 的 `migpt.apiToken`）分开存。所以这张卡不参与保存，
+ * 点一下就立即生效——这也意味着它不能复用下面的草稿/提交机制。
+ *
+ * 三档的落地规则本体在 `theme.ts`（`applyTheme` / `setThemeMode`），这里只画入口：
+ * 同一份规则还要在内联首屏脚本里跑一遍，理由见 `theme.ts` 的文件头。
+ */
+function appearanceCard(): HTMLElement {
+  const tabs = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '外观' });
+  const hint = h('div', { class: 'small muted' });
+
+  const paint = () => {
+    const current = readThemeMode();
+    render(
+      tabs,
+      ...kThemeModes.map((mode) =>
+        h(
+          'button',
+          {
+            class: 'tabs__item',
+            type: 'button',
+            role: 'tab',
+            'aria-selected': mode.id === current ? 'true' : 'false',
+            onclick: () => {
+              setThemeMode(mode.id);
+              paint();
+            },
+          },
+          mode.label,
+        ),
+      ),
+    );
+    // 跟随系统档要说清它此刻落在哪一档，否则用户会以为「没生效」
+    hint.textContent =
+      current === 'auto'
+        ? `跟随系统：操作系统现在是${systemIsDark() ? '深色' : '浅色'}。系统切换时会自动跟着变。`
+        : `已固定为${current === 'dark' ? '深色' : '浅色'}：系统切换不会覆盖它。`;
+  };
+
+  paint();
+
+  return card(
+    { title: '外观', desc: '浅色 / 深色 / 跟随系统；偏好只存这个浏览器，与凭据分开' },
+    // 外层 `stack` 是纵向 flex，直接放 `.tabs` 会被拉成整行宽；包一层 row 让它按内容收窄
+    h('div', { class: 'stack', style: 'gap:10px' }, h('div', { class: 'row' }, tabs), hint),
+  );
+}
+
+/** 系统此刻是不是深色；读不到时按浅色（与 `theme.ts` 的降级一致） */
+function systemIsDark(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    return !!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+  } catch {
+    return false;
+  }
+}
+
 /** 一个分组的卡片；没有可改项时给占位而不是空白卡片 */
 function groupCard(
   group: SettingsGroup,
   fields: SettingsField[],
   context: RowContext,
 ): HTMLElement {
+  // 外观组由前端自己填：服务端只下发组的标题与说明（偏好不进服务端）
+  if (group.id === 'appearance') return appearanceCard();
+
   const body: Child[] =
     fields.length > 0
       ? fields.map((field) => fieldRow(field, context))

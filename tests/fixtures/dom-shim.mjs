@@ -80,6 +80,25 @@ class FakeElement extends FakeNode {
     this.value = '';
     this.disabled = false;
     this.className = '';
+    /**
+     * 主题切换直接用 `classList.toggle('dark', …)`。这里给一个最小实现而不是让
+     * 被测代码改写成 `className`：改被测代码去迁就测试桩，测的就不是线上那份了。
+     */
+    const classes = new Set();
+    this.classList = {
+      add: (name) => classes.add(name),
+      remove: (name) => classes.delete(name),
+      contains: (name) => classes.has(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !classes.has(name) : force;
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+      get value() {
+        return [...classes].join(' ');
+      },
+    };
   }
 
   setAttribute(key, value) {
@@ -118,11 +137,15 @@ class FakeElement extends FakeNode {
  */
 export function installDom() {
   globalThis.Node = FakeNode;
+  // 主题模块会读写 `document.documentElement.classList` 与 `localStorage`；
+  // 页面测试不测主题时也必须让它们存在（否则模块一导入就抛）
+  const root = new FakeElement('html');
   globalThis.document = {
     createElement: (tag) => new FakeElement(tag),
     createTextNode: (text) => new FakeText(String(text)),
     querySelector: () => null,
     getElementById: () => null,
+    documentElement: root,
   };
   return { FakeElement, FakeText, FakeNode };
 }

@@ -354,9 +354,7 @@ button {
    * 与滑块接近，靠一圈 0.5px 的 `--ring` 描边把边界画出来。
    */
   background: var(--primary-foreground);
-  box-shadow:
-    0 0 0 0.5px var(--ring),
-    0 1px 2px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 0 0 0.5px var(--ring), 0 1px 2px rgba(0, 0, 0, 0.2);
   transition: transform 0.15s ease;
   pointer-events: none;
 }

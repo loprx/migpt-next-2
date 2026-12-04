@@ -211,8 +211,74 @@ test('分组按服务端下发的顺序渲染，没有字段的组给占位而�
     );
   }
 
-  // 外观组没有服务端字段：要给「为什么这里是空的」，不能留一张白卡片
-  assert.match(text, /这一组暂时没有可改的项/);
+  // 外观组没有服务端字段，但**不能**是空白卡片：它的内容由前端自己填（6.4 的档位切换）
+  const appearance = findElement(container, (el) => el.className === 'card' && textOf(el).includes('外观'));
+  assert.ok(appearance, '外观组要渲染出来');
+  assert.match(textOf(appearance), /跟随系统/, '外观组里要有三档切换入口');
+  assert.doesNotMatch(
+    textOf(appearance),
+    /这一组暂时没有可改的项/,
+    '外观组已经有内容了，不该再显示「暂时没有」的占位',
+  );
+});
+
+/* ---------- 6.4 外观档位切换 ---------- */
+
+test('外观档位：三档可切、立即生效、只写主题键不碰凭据键', async () => {
+  stubSettings();
+
+  // 主题模块要读写 localStorage 与 matchMedia；这里给最小实现
+  const store = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => store.set(key, String(value)),
+    removeItem: (key) => store.delete(key),
+  };
+  const credentials = new Map([['migpt.apiToken', 'keep-me']]);
+  globalThis.sessionStorage = {
+    getItem: (key) => credentials.get(key) ?? null,
+    setItem: (key, value) => credentials.set(key, value),
+    removeItem: (key) => credentials.delete(key),
+  };
+  globalThis.window = { matchMedia: () => ({ matches: false }) };
+
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+
+  const card = findElement(container, (el) => el.className === 'card' && textOf(el).includes('外观'));
+  assert.ok(card, '外观卡片要渲染');
+
+  const darkTab = findElement(
+    card,
+    (el) => el.tagName === 'BUTTON' && el.textContent === '深色',
+  );
+  assert.ok(darkTab, '要有「深色」这一档');
+  assert.equal(darkTab.getAttribute('aria-selected'), 'false', '默认跟随系统，深色不是选中态');
+
+  darkTab.click();
+
+  assert.equal(store.get('migpt.theme'), 'dark', '选深色要落在 localStorage 的主题键上');
+  assert.equal(
+    document.documentElement.classList.contains('dark'),
+    true,
+    '点击后要立即生效，不需要刷新',
+  );
+  assert.equal(credentials.get('migpt.apiToken'), 'keep-me', '主题切换不该动凭据');
+
+  const repainted = findElement(
+    container,
+    (el) => el.tagName === 'BUTTON' && el.textContent === '深色',
+  );
+  assert.equal(repainted.getAttribute('aria-selected'), 'true', '选中态要跟着切换');
+
+  // 跟随系统档要写出它此刻落在哪一档，否则用户会以为没生效
+  const autoTab = findElement(
+    container,
+    (el) => el.tagName === 'BUTTON' && el.textContent === '跟随系统',
+  );
+  autoTab.click();
+  assert.match(textOf(container), /跟随系统：操作系统现在是浅色/);
+  assert.equal(document.documentElement.classList.contains('dark'), false);
 });
 
 /* ---------- 3.3 三档生效时机各自出现在正确的项上 ---------- */

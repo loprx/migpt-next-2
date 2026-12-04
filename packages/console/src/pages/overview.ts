@@ -130,7 +130,8 @@ export function runtimeConfigCard(health: Health): HTMLElement {
      * 把这两个值直接显示出来，比让人去猜前缀快得多。
      */
     kv([
-      ['页面前缀', basePath === '/' ? `${code('/')}（站点根）` : code(basePath)],
+      // 不能写成 `${code('/')}（站点根）`：模板字符串会把元素对象变成 "[object HTMLElement]"
+      ['页面前缀', basePath === '/' ? h('span', null, code('/'), '（站点根）') : code(basePath)],
       ['接口前缀', health.apiPrefix ? code(health.apiPrefix) : '—'],
     ]),
   ];

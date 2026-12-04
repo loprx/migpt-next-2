@@ -33,14 +33,19 @@ export const kThemeModes: Array<{ id: ThemeMode; label: string }> = [
  * 可选链以外的现代语法糖、**存储不可用时必须静默降级**（隐私模式下 `localStorage`
  * 会直接抛错，抛出去就是一个白屏）。任何新增逻辑都要保持可重复执行——`applyTheme`
  * 也会调它。
+ *
+ * 三档的判定必须与 `resolveDark` 逐字一致：读过 `localStorage` 的值之后，
+ * `dark` 档直接为深、`light` 档直接为浅、其余（含读不到）都跟随系统。
+ * 存储读不到时不能整个 `try` 一起跳过——那样连系统偏好都不看，会停在浅色。
  */
-export const kThemeScript = `(function(){try{
-var m=localStorage.getItem('${kThemeKey}');
-var d=m==='dark'||(m!=='light'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+export const kThemeScript = `(function(){
+var m=null;try{m=localStorage.getItem('${kThemeKey}');}catch(_){}
+var d;
+try{d=m==='dark'||(m!=='light'&&!!(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches));}catch(_){d=false;}
 var e=document.documentElement;
 if(d){e.classList.add('dark');}else{e.classList.remove('dark');}
 e.style.colorScheme=d?'dark':'light';
-}catch(_){}})();`;
+})();`;
 
 /** 从存储里读档位；读不到或值不认识时按「跟随系统」处理 */
 export function readThemeMode(): ThemeMode {
@@ -55,7 +60,9 @@ export function readThemeMode(): ThemeMode {
 
 function systemPrefersDark(): boolean {
   try {
-    return typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    return (
+      typeof window !== 'undefined' && !!window.matchMedia?.('(prefers-color-scheme: dark)').matches
+    );
   } catch {
     return false;
   }

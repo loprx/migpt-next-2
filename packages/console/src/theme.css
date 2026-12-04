@@ -44,8 +44,8 @@
    * 与 `--card` / `--foreground` 按比例混出来（见 components.css），所以换主题
    * 只需要改这里，不必为浅色深色各写一套。
    *
-   * 控制台不画图（没有 canvas，没有作图的 svg），原 sealos-ui 里的
-   * `--chart-1..5` 因此没有复制过来：留着会让人以为这里有一套需要遵守的图表色。
+   * 控制台不画图（没有 canvas，没有作图的 svg），原 sealos-ui 里那套图表色令牌
+   * 因此没有复制过来：留着会让人以为这里有一套需要遵守的图表色规范。
    */
   --success: #16a34a;
   --warning: #d97706;
@@ -78,7 +78,12 @@
   --accent-foreground: #fafafa;
   --destructive: #ef4444;
   --destructive-foreground: #fafafa;
-  --border: #27272a;
+  /*
+   * 这里与上游色板有意不同：原值 `#27272a` 与 `--card` 完全相同，于是卡片描边与
+   * 表格行分隔线在深色下彻底看不见（浅色下是 `#e4e4e7` 落在白卡上，能看见）。
+   * 提亮到 zinc-700，与 `--secondary` / `--muted` 同值，分隔线与描边才立得住。
+   */
+  --border: #3f3f46;
   --input: rgba(255, 255, 255, 0.15);
   --ring: #71717a;
   /* 深色下这两个要提亮：同一份 #16a34a 落在深底上会糊成一团看不清 */
