@@ -203,6 +203,21 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | unde
   }
 }
 
+/**
+ * 超时 + 兜错：会话实现来自上层注入（米家 HTTP 层），网络栈抛错是可能的。
+ *
+ * 工具层的契约是「读不到就说读不到」，不是把异常抛给问答主流程——那会让整轮
+ * 回答变成报错，用户听到的是「小爱遇到问题了」而不是「这次没取到设备列表」。
+ */
+async function readOrUndefined<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  try {
+    return await withTimeout(promise, ms);
+  } catch (error) {
+    log.warn('米家接口调用失败', { error: error instanceof Error ? error.message : String(error) });
+    return undefined;
+  }
+}
+
 /** 网关「属性不存在」的错误码：跨型号套用编号时就是这个 */
 const kPropNotExist = -704040003;
 
@@ -369,7 +384,7 @@ export async function readDevice(
   }
 
   const props = slots.map((entry) => entry.prop);
-  const rows = await withTimeout(session.readProperties(did, props, 2), config.queryTimeout);
+  const rows = await readOrUndefined(session.readProperties(did, props, 2), config.queryTimeout);
   if (!rows) {
     return {
       name,
@@ -567,7 +582,7 @@ export const homeDeviceTool: AgentTool = {
     }
 
     // 清单是所有分支的共同起点：读数要按名字定位 did，合计要遍历 did
-    const devices = (await withTimeout(session.getDevices(), config.queryTimeout)) as
+    const devices = (await readOrUndefined(session.getDevices(), config.queryTimeout)) as
       | DeviceEntry[]
       | undefined;
     if (!devices) {

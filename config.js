@@ -1,3 +1,5 @@
+import { detectDeviceQuery } from '@mi-gpt/openai';
+
 function isXiaoAIAnswerFailure(text) {
   return /(?:我(?:还|暂时|暂不|也)?(?:不知道|不知道咋说|不太清楚|不支持|不会|回答不上)|不太清楚|无法(?:回答|理解|获取|处理)|没法回答|回答不了|没听懂|不明白.{0,8}(?:说|意思)|换个问题|我还在学习|(?:你|我).{0,4}(?:问住|难住)了|被难住了(?:诶|呢|呀|哦)?|暂不支持(?:该|此)?功能|不知道咋说|还.{0,4}(?:支持.{0,6}功能|学习)|不如换.{0,6}(?:方式|问题|说)|超出.{0,6}(?:能力|范围)|(?:没有|无法)找到.{0,8}(?:答案|结果|内容)|(?:暂时|还)回答不)/i.test(
     text,
@@ -119,6 +121,39 @@ export default {
       timeout: 5000,
     },
     /**
+     * 米家设备问答：又一个**完全独立**的开关，并且**不需要任何 Key**——
+     * 它复用已经登录的米家账号（`speaker.userId/password/passToken`）。
+     *
+     * 开了它能回答「我有哪些设备」「插座现在功耗多少」「空调开着吗」：
+     * 清单、实时功率/电压/电流/开关状态都来自米家接口的本次读取，不经模型改写。
+     * 读不到时说读不到（离线、超时、型号不支持测电），不会给一个编出来的数字。
+     *
+     * 默认开启。想关掉（比如换了米家账号、暂时不想让它查设备），把 enabled 设成
+     * false，或者用环境变量 `HOME_DEVICE_ENABLED=false`——设备类问法就回到
+     * 原来的问答与联网搜索策略，不再发任何米家请求。
+     *
+     * 注意：设成 false 之后，设备类问法会**照常保留小爱的原生回答**
+     * （见下方 onMessage 的强制接管分支）。
+     */
+    homeDevice: {
+      enabled: true,
+      /**
+       * 清单播报上限：设备更多时播报前几台，并说明还有几台没列出。
+       * 不静默截断，否则你会以为家里就这几台。
+       */
+      maxDevices: 6,
+      /**
+       * 单次读取超时（毫秒）。功率这类读数直连设备取最新值，休眠设备会挂到超时，
+       * 所以要短：4 秒没回就当这次没读到，建议稍后再问。
+       */
+      queryTimeout: 4000,
+      /**
+       * 未知型号查规格库的超时（毫秒）。规格库是第三方站点，不能拖住问答；
+       * 常见插座型号内置映射，查表零网络请求。
+       */
+      specTimeout: 8000,
+    },
+    /**
      * 扩展配置
      */
     extra: {
@@ -220,10 +255,32 @@ export default {
    */
   stream: {
     /**
+     * 边生成边播报：模型吐出一个短句就播一句，不必等整段写完。
+     *
+     * 默认 true。关掉后完全回到「等整段生成完再一次性播报」，行为与旧版本一致，
+     * 常用于排查「听起来像抢话」这类问题（`STREAM_PLAYBACK=false` 效果相同）。
+     *
+     * 流式请求报错、或一个分片都没收到时，会自动改用非流式补全并整段播报，
+     * 不会出现沉默。
+     */
+    playback: true,
+    /**
      * 单次响应的最大长度（控制分句大小）
      * 小爱音箱 L05B 对 TTS 文本长度有限制，建议不超过 100
      */
     maxReplyLength: 100,
+    /**
+     * 单个分片的最短长度：不足的「好的。」这类碎句并入下一段一起播。
+     * 首句不受此限——首句等待时间到了就把已有的先播出去，否则首字延迟会变长。
+     */
+    minReplyLength: 8,
+    /**
+     * 每段等它真正播完的上限（毫秒），默认 30000。
+     *
+     * 设备播放状态查不到时按字数估算时长兜底；到点就播下一句，
+     * 绝不永久停在某一句上。调太小会让长句没念完就开始下一句。
+     */
+    playbackTimeoutMs: 30000,
   },
   /**
    * 只回答以下关键词开头的消息：
@@ -242,11 +299,25 @@ export default {
 
     const xiaoAIAnswer =
       typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
-    if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
+    /**
+     * 设备读数类问法必须**绕过**「保留小爱原生回答」这条分支。
+     *
+     * 小爱对「现在功耗多少」这类问法常给一句它自己编的兜底话术（措辞不一定是
+     * 失败话术），保留它就等于设备工具永远轮不到执行，用户听到的是随口一个数字。
+     * 所以先判设备意图：命中就照常往下走模型。
+     *
+     * 关掉 `openai.homeDevice` 时（默认开启）不做接管，设备问法回到原来的策略——
+     * 工具已经不可用，硬接管只会让小爱原本能答的话也被丢掉。
+     */
+    const homeDeviceOn = engine.config?.openai?.homeDevice?.enabled ?? true;
+    const deviceQuery = homeDeviceOn && !!detectDeviceQuery(msg.text);
+    if (deviceQuery) {
+      console.log(`🔈 设备相关问法，跳过小爱原生回答${xiaoAIAnswer ? `：${xiaoAIAnswer}` : ''}`);
+    } else if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
       console.log(`🔈 保留小爱原生回答：${xiaoAIAnswer}`);
       return { handled: true };
     }
-    if (xiaoAIAnswer) {
+    if (!deviceQuery && xiaoAIAnswer) {
       console.log(`🤖 小爱无法回答，切换外接 LLM：${xiaoAIAnswer}`);
     }
 

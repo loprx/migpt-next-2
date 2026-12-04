@@ -6,8 +6,11 @@ import {
   homeDeviceTool,
   resolveHomeDeviceConfig,
 } from '../packages/openai/dist/tools/home-device.js';
+import * as registryModule from '../packages/openai/dist/tools/index.js';
 import {
   clearDeviceSpecCache,
+  peekDeviceSpec,
+  resolveDeviceSpec,
   resolveDeviceSpecFromCatalog,
 } from '../packages/openai/dist/tools/device-spec.js';
 
@@ -73,6 +76,16 @@ const kSession = (overrides = {}) => ({
 
 const ask = (text) => [{ role: 'user', content: text }];
 
+/** 规则层的真实结果：按清单顺序取第一个命中的工具名 */
+function matchRuleOf(text) {
+  const { matchToolByRule } = registryModule;
+  return matchToolByRule(ask(text), {
+    location: '',
+    webSearch: { enabled: true, provider: 'local', strategy: 'hybrid' },
+    homeDevice: { enabled: true, maxDevices: 6, queryTimeout: 4000, specTimeout: 8000 },
+  })?.name;
+}
+
 // ── 1. 问法识别 ────────────────────────────────────────────────────────────
 
 test('问法识别：清单、读数、时间段三种语境，控制与闲聊不接管', () => {
@@ -90,6 +103,17 @@ test('问法识别：清单、读数、时间段三种语境，控制与闲聊�
   assert.equal(detectDeviceQuery('帮我打开插座'), undefined);
   assert.equal(detectDeviceQuery('你有哪些功能'), undefined);
   assert.equal(detectDeviceQuery('金价多少'), undefined);
+
+  // 设计表里的正反例逐条对齐（tasks 4.1 的验证原文）
+  for (const text of ['我有哪些设备', '插座现在功耗多少', '空调开着吗']) {
+    assert.ok(homeDeviceTool.matchRule?.(ask(text), {}), `正例应命中：${text}`);
+    assert.equal(matchRuleOf(text), 'home_device', `正例的规则命中应是设备工具：${text}`);
+  }
+  for (const text of ['你有哪些功能', '现在几点', '帮我打开插座']) {
+    assert.equal(homeDeviceTool.matchRule?.(ask(text), {}), false, `反例不该命中：${text}`);
+    assert.notEqual(matchRuleOf(text), 'home_device', `反例不能交给设备工具：${text}`);
+  }
+  assert.equal(detectDeviceQuery('现在几点'), undefined);
 });
 
 test('规则层只交原话：不替模型挑动作、不抠设备名', () => {
@@ -155,8 +179,8 @@ test('读数：功率、电压、电流、开关状态都来自本次读取，�
 test('读数：换一台型号不同、属性位置不同的设备也能读对', async () => {
   const seen = [];
   const session = kSession({
-    readProperties: async (did, props) => {
-      seen.push({ did, props: props.map((p) => `${p.siid}/${p.piid}`) });
+    readProperties: async (did, props, datasource) => {
+      seen.push({ did, datasource, props: props.map((p) => `${p.siid}/${p.piid}`) });
       return kRows(props);
     },
   });
@@ -167,6 +191,8 @@ test('读数：换一台型号不同、属性位置不同的设备也能读对',
   assert.equal(outcome.reason, 'result');
   // iot.plug.jdls1 的功率在 3/2，不是插座那台的 5/6
   assert.equal(seen[0].did, 'd3');
+  assert.equal(seen[0].datasource, 2, '实时读数必须 datasource=2，不吃服务器缓存');
+  assert.ok(seen[0].props.length > 1, '功率/电压/电流一次批量发出，不串行往返');
   assert.ok(seen[0].props.includes('3/2'));
   assert.match(outcome.text, /当前功率 0.5 瓦/);
   assert.match(outcome.text, /设备累计用电 2 千瓦时/);
@@ -215,6 +241,31 @@ test('读数：属性不存在时说明不支持测电，不把读不到当成 0
   assert.equal(outcome.reason, 'unavailable');
   assert.match(outcome.text, /不支持测电/);
   assert.equal(/\d+\s*瓦/.test(outcome.text), false);
+});
+
+test('读数：真超时（设备不应答）按 queryTimeout 放弃，不给估计值', async () => {
+  // 不 resolve 也不 reject：模拟休眠设备直连，这正是 queryTimeout 存在的场景
+  const session = kSession({ readProperties: () => new Promise(() => {}) });
+  const ctx = kCtx(session, {
+    homeDevice: { enabled: true, maxDevices: 6, queryTimeout: 50, specTimeout: 2000 },
+  });
+  // 工具的等待计时器是 unref 的（不能为了一个超时把进程钉住），这是正确行为；
+  // 但它同时意味着「除了这个计时器什么都没在跑」时事件循环会直接空掉。测试里
+  // 加一个普通计时器让循环活着，模拟真实服务进程（HTTP 服务器一直在跑）。
+  const keepAlive = setTimeout(() => {}, 1000);
+  const started = Date.now();
+  try {
+    const outcome = await homeDeviceTool.run(
+      { action: 'power', device: '插座', query: '插座现在功耗多少' },
+      ctx,
+    );
+    assert.ok(Date.now() - started < 1500, '必须在 queryTimeout 附近放弃，而不是挂住整轮问答');
+    assert.equal(outcome.reason, 'unavailable');
+    assert.match(outcome.text, /没有响应/);
+    assert.equal(/\d+\s*瓦/.test(outcome.text), false);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test('读数：本次读取失败（超时/无响应）不会沿用上一次的数值', async () => {
@@ -307,6 +358,22 @@ test('关闭后工具整体不可用：enabled 为 false，run 也不执行', as
   assert.equal(await homeDeviceTool.run({ action: 'list', query: '我有哪些设备' }, ctx), undefined);
 });
 
+test('清单：接口失败时只说明没取到，播报里不出现任何设备名', async () => {
+  // 失败时把清单接口的异常直接抛出去，工具要自己兜住（否则整轮问答变成报错）
+  const session = kSession({
+    getDevices: async () => {
+      throw new Error('network down');
+    },
+  });
+  const outcome = await homeDeviceTool.run({ action: 'list', query: '我有哪些设备' }, kCtx(session));
+  assert.equal(outcome.kind, 'reply');
+  assert.equal(outcome.reason, 'unavailable');
+  assert.match(outcome.text, /没能取到设备列表/);
+  for (const device of kDevices) {
+    assert.equal(outcome.text.includes(device.name), false, `失败播报里不能出现「${device.name}」`);
+  }
+});
+
 test('米家还没登录时说明情况，不抛错', async () => {
   const outcome = await homeDeviceTool.run(
     { action: 'list', query: '我有哪些设备' },
@@ -376,4 +443,200 @@ test('规格没有 value-range 时不给系数，调用方据此不许说瓦', a
   );
   assert.equal(spec.power.siid, 5);
   assert.equal(spec.power.scale, undefined, '没有步长就必须留空，不能默认 1');
+});
+
+// ── 1.2 按型号解析计量属性 ─────────────────────────────────────────────────
+
+test('内置映射：命中就零网络请求，编号与换算系数逐项一致', async () => {
+  const requests = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requests.push(String(url));
+    return { ok: true, json: async () => ({ instances: [], services: [] }) };
+  };
+  try {
+    const plug = await resolveDeviceSpec('chuangmi.plug.212a01');
+    assert.deepEqual(
+      [plug.power.siid, plug.power.piid, plug.power.scale],
+      [5, 6, 0.01],
+      '功率 5/6，系数 0.01（实测 1087 → 10.87 瓦）',
+    );
+    assert.deepEqual([plug.voltage.siid, plug.voltage.piid], [5, 3]);
+    assert.deepEqual([plug.current.siid, plug.current.piid], [5, 2]);
+    assert.deepEqual([plug.energy.siid, plug.energy.piid], [5, 1]);
+    assert.deepEqual([plug.temperature.siid, plug.temperature.piid], [2, 6]);
+    assert.equal(plug.energyUnit, 'unknown', '这台固件的累计电量单位未经确认');
+
+    const jdls = await resolveDeviceSpec('iot.plug.jdls1');
+    assert.deepEqual(
+      [jdls.power.siid, jdls.power.piid, jdls.power.scale],
+      [3, 2, 1],
+      '另一台系数的位置与换算完全不同，必须各写各的',
+    );
+    assert.deepEqual([jdls.energy.siid, jdls.energy.piid], [3, 1]);
+    assert.deepEqual([jdls.current.siid, jdls.current.piid], [3, 4]);
+    assert.deepEqual([jdls.voltage.siid, jdls.voltage.piid], [3, 5]);
+    assert.equal(jdls.energyUnit, 'kWh');
+
+    assert.deepEqual(requests, [], '内置命中的意义就是零网络开销');
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('未知型号：走规格库；查不到返回 undefined（调用方按「无法确定」降级）', async () => {
+  const requests = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const target = String(url);
+    requests.push(target);
+    // 实例索引里没有这个型号
+    return { ok: true, json: async () => ({ instances: [{ model: 'other.x', type: 'urn:x:1' }] }) };
+  };
+  try {
+    clearDeviceSpecCache();
+    const spec = await resolveDeviceSpec('unknown.model.x', { timeout: 200 });
+    assert.equal(spec, undefined);
+    assert.equal(requests.length, 1, '索引里没有就不该再去取服务树');
+    assert.match(requests[0], /instances/);
+  } finally {
+    globalThis.fetch = original;
+    clearDeviceSpecCache();
+  }
+});
+
+test('规格库请求失败：返回 undefined 而不是抛错', async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error('network down');
+  };
+  try {
+    clearDeviceSpecCache();
+    const spec = await resolveDeviceSpec('unknown.model.y', { timeout: 200 });
+    assert.equal(spec, undefined, '查不到规格是正常结果，不是异常');
+  } finally {
+    globalThis.fetch = original;
+    clearDeviceSpecCache();
+  }
+});
+
+test('同一型号第二次解析不再请求：按型号缓存（包括「查过但不支持」）', async () => {
+  let calls = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls += 1;
+    return String(url).includes('/instances?')
+      ? { ok: true, json: async () => ({ instances: [{ model: 'cached.model', type: 'urn:y:1' }] }) }
+      : {
+          ok: true,
+          json: async () => ({
+            services: [
+              { iid: 3, properties: [{ iid: 2, unit: 'watt', format: 'uint32', access: ['read'] }] },
+            ],
+          }),
+        };
+  };
+  try {
+    clearDeviceSpecCache();
+    const first = await resolveDeviceSpec('cached.model', { timeout: 200 });
+    assert.ok(first?.power, '第一次应当解析出功率');
+    const afterFirst = calls;
+    assert.equal(afterFirst, 2, '一次索引 + 一次服务树');
+
+    const second = await resolveDeviceSpec('cached.model', { timeout: 200 });
+    assert.deepEqual(second, first);
+    assert.equal(calls, afterFirst, '第二次必须命中缓存，不再请求');
+  } finally {
+    globalThis.fetch = original;
+    clearDeviceSpecCache();
+  }
+});
+
+test('peekDeviceSpec 只用零成本来源：内置命中 resolved，没查过 unknown', () => {
+  clearDeviceSpecCache();
+  assert.equal(peekDeviceSpec('chuangmi.plug.212a01').state, 'resolved');
+  assert.equal(peekDeviceSpec('never.seen.model').state, 'unknown', '没查过不等于不支持');
+});
+
+// ── 2.1 这是「关掉后工具集合不含 home_device」的验证 ─────────────────────────
+
+test('HOME_DEVICE_ENABLED=false：可用工具集合不含 home_device（其他工具照旧）', async () => {
+  const { getAvailableTools } = await import('../packages/openai/dist/index.js');
+  const ctx = {
+    location: '合肥',
+    amap: { enabled: true, apiKey: 'k' },
+    webSearch: { enabled: true },
+    homeDevice: { enabled: false, maxDevices: 6, queryTimeout: 4000, specTimeout: 8000 },
+    miDevice: () => kSession(),
+  };
+  const names = getAvailableTools(ctx).map((tool) => tool.name);
+  assert.ok(!names.includes('home_device'), '关掉就不该出现在集合里');
+
+  const on = getAvailableTools({ ...ctx, homeDevice: { ...ctx.homeDevice, enabled: true } });
+  assert.ok(on.map((tool) => tool.name).includes('home_device'), '打开时要在列表里');
+});
+
+test('米家会话 getter 是惰性的：init 时还没登录，之后填上即可用', async () => {
+  const { ChatBot } = await import('../packages/chat/dist/index.js');
+  const { OpenAI } = await import('../packages/openai/dist/index.js');
+
+  ChatBot.history = [];
+  // 模拟 `createConfig` 早于米家登录的时序：init 时 holder 还是空的，登录后再填
+  const holder = { session: undefined };
+  ChatBot.init({
+    openai: {
+      model: 'test-model',
+      homeDevice: { enabled: true },
+      webSearch: { enabled: false, exa: {} },
+      extra: { requestOptions: {} },
+    },
+    miDevice: () => holder.session,
+  });
+
+  // `ChatBot.init` 把**函数**交给 OpenAI，而不是那一刻的取值
+  const stored = OpenAI._miDevice;
+  assert.equal(typeof stored, 'function', '存下来的必须是取法，不是快照');
+  assert.equal(stored(), undefined, '此刻还没登录，取不到是正常的');
+
+  holder.session = kSession();
+  assert.equal(stored(), holder.session, '登录之后同一个取法就能拿到实例');
+  assert.equal((await stored().getDevices()).length, 3);
+});
+
+// ── 3.5 注册表登记与规则优先级 ──────────────────────────────────────────────
+
+test('3.5 清单里 home_device 排在 web_search 之前，「现在功耗多少」规则命中设备工具', async () => {
+  const { kAgentTools, matchToolByRule, getAvailableTools } = await import(
+    '../packages/openai/dist/tools/index.js'
+  );
+
+  const names = kAgentTools.map((tool) => tool.name);
+  const homeAt = names.indexOf('home_device');
+  const webAt = names.indexOf('web_search');
+  assert.ok(homeAt >= 0, 'home_device 必须登记在清单里');
+  assert.ok(webAt >= 0, 'web_search 照旧在清单里');
+  assert.ok(homeAt < webAt, '位置即优先级：设备工具必须排在通用搜索之前');
+
+  // 两个工具都开着的上下文：规则层只能选一个，必须选设备
+  const ctx = {
+    location: '合肥',
+    webSearch: { enabled: true, provider: 'local', strategy: 'hybrid' },
+    homeDevice: { enabled: true, maxDevices: 6, queryTimeout: 4000, specTimeout: 8000 },
+    amap: { enabled: false, apiKey: '' },
+    market: { enabled: false },
+    miDevice: () => kSession(),
+  };
+  const available = getAvailableTools(ctx).map((tool) => tool.name);
+  assert.ok(available.includes('home_device') && available.includes('web_search'));
+
+  assert.equal(
+    matchToolByRule(ask('现在功耗多少'), ctx)?.name,
+    'home_device',
+    '「功耗」也在联网搜索的语义里，但设备读数必须先命中',
+  );
+  assert.equal(matchToolByRule(ask('我有哪些设备'), ctx)?.name, 'home_device');
+
+  // 关掉设备工具后回到通用分发的行为（不残留半开的规则）
+  const off = { ...ctx, homeDevice: { ...ctx.homeDevice, enabled: false } };
+  assert.notEqual(matchToolByRule(ask('现在功耗多少'), off)?.name, 'home_device');
 });

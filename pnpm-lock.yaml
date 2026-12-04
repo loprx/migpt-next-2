@@ -17,6 +17,9 @@ importers:
       '@mi-gpt/config':
         specifier: workspace:*
         version: link:packages/config
+      '@mi-gpt/openai':
+        specifier: workspace:*
+        version: link:packages/openai
       lefthook:
         specifier: ^1.11.5
         version: 1.11.6
