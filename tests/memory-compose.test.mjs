@@ -60,6 +60,21 @@ test('只有一层时另一层整段消失，不留空行', () => {
   assert.equal(onlyEpisodes, `${kEpisodeHeader}\n- 一件往事`);
 });
 
+test('情节片段自带表头时不重复加：整段与不带表头的逐行文本结果一致', () => {
+  // `recall()` 返回的是给人看的一整段（自带表头），而本层也要加表头。
+  // 早先约定「输入不含表头」，实际链路两端各加一次，每轮提示词里都出现两行
+  // 重复表头，配额还被表头白吃一条（episodesUsed 多算 1）。
+  const bare = composeMemoryFragment({ facts: [], episodes: '- 一件往事\n- 又一件' }, kBudget);
+  const withHeader = composeMemoryFragment(
+    { facts: [], episodes: `${kEpisodeHeader}\n- 一件往事\n- 又一件` },
+    kBudget,
+  );
+
+  assert.equal(withHeader.text, bare.text, '带不带表头必须收敛到同一种输出');
+  assert.equal(withHeader.episodesUsed, 2, '表头不算一条情节');
+  assert.equal(withHeader.text.match(new RegExp(kEpisodeHeader, 'g')).length, 1, '表头只能出现一次');
+});
+
 test('事实层配额：超出时整条丢弃，不切半句（半句话比没有更误导）', () => {
   const facts = [
     fact('a', '一'.repeat(30)),

@@ -58,7 +58,14 @@ export interface ComposeOptions extends MemoryBudget {
 export interface ComposeInput {
   /** 已按置信度与新旧排好序的事实；本层不再排序 */
   facts: Fact[];
-  /** 情节召回已拼好的逐行文本（不含表头）；空串表示没召回 */
+  /**
+   * 情节召回已拼好的逐行文本；空串表示没召回。
+   *
+   * **带不带表头都行**：`recall()` 返回的是给人看的一整段（自带表头），而这一层
+   * 自己也要加表头。早先按「不含表头」的约定写死，实际链路两端各加一次，每轮
+   * 提示词里都出现两行重复表头，配额也被表头吃掉一条。所以这里主动剥掉表头，
+   * 两种形态都收敛到同一种。
+   */
   episodes: string;
 }
 
@@ -101,7 +108,17 @@ export function composeMemoryFragment(input: ComposeInput, options: ComposeOptio
   const episodeBudget = Math.max(0, options.episodeChars);
   const totalBudget = Math.max(0, options.totalChars);
 
-  const episodeList = input.episodes
+  /**
+   * 先剥掉可能的表头，再当逐行文本用。
+   *
+   * 只看**首行**是否恰好是表头：情节正文自己不会以这个标题开头，而某条往事里
+   * 恰好提到这几个字（用户复述过）不该被误删。
+   */
+  const episodeBody = input.episodes.replace(/^﻿/, '').replace(/^\s*\n/, '');
+  const withoutHeader = episodeBody.startsWith(kEpisodeHeader)
+    ? episodeBody.slice(kEpisodeHeader.length)
+    : episodeBody;
+  const episodeList = withoutHeader
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
