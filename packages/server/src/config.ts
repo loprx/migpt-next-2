@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { playStream } from '@mi-gpt/engine/playback';
 import { type MiGPTConfig, MiService } from '@mi-gpt/next';
 import { detectDeviceQuery } from '@mi-gpt/openai';
+import type { ToolCallRecord } from '@mi-gpt/openai/tools/types';
 import type { LogSettings } from '@mi-gpt/utils/log';
 import { parse as parseYaml } from 'yaml';
 
@@ -85,6 +86,9 @@ const kEnv = {
   memoryEpisodeMax: 'MEMORY_EPISODE_MAX',
   memoryEpisodeBudget: 'MEMORY_EPISODE_BUDGET',
   memoryCacheEnabled: 'TOOL_CACHE_ENABLED',
+  toolsFile: 'TOOLS_FILE',
+  toolsRecordsEnabled: 'TOOLS_RECORDS_ENABLED',
+  toolsRecordsMaxRows: 'TOOLS_RECORDS_MAX_ROWS',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   heartbeat: 'SPEAKER_HEARTBEAT_MS',
 } as const;
@@ -366,6 +370,17 @@ export interface AppSettings {
    * 默认开启且是纯收益：只缓存成功结果，未命中时行为与没有缓存完全一致。
    */
   toolCache: { enabled: boolean };
+  /**
+   * 工具清单与调用记录。
+   *
+   * `file` 是运行期清单的位置（默认持久卷上的 `/data/tools.yaml`），
+   * `TOOLS_FILE` 可把它指向别处（那种来源是只读的）。
+   * `records` 控制调用记录：关掉之后工具照常执行，只是不留痕。
+   */
+  tools: {
+    file: string;
+    records: { enabled: boolean; maxRows: number };
+  };
   stream: { maxReplyLength: number };
   speaker: { heartbeat: number };
   callAIKeywords: string[];
@@ -618,6 +633,17 @@ export function loadAppSettings(filePath?: string): AppSettings {
     toolCache: {
       enabled: reader.boolean(kEnv.memoryCacheEnabled, 'toolCache.enabled', true),
     },
+    tools: {
+      // 运行期清单的位置。`TOOLS_FILE` 指向的路径按只读处理（见 tools-store.ts）。
+      file: reader.string(kEnv.toolsFile, 'tools.file', '/data/tools.yaml'),
+      records: {
+        enabled: reader.boolean(kEnv.toolsRecordsEnabled, 'tools.records.enabled', true),
+        // 保留上限：一条记录约 200 字节，5000 行约 1 MB，相对 1Gi 持久卷可忽略。
+        // min 传 1：0 在这里没有意义（关掉记录请用 TOOLS_RECORDS_ENABLED），
+        // 写 0 会被记进 invalid 而不是静默变成「永远清空」。
+        maxRows: reader.number(kEnv.toolsRecordsMaxRows, 'tools.records.maxRows', 5000, 1),
+      },
+    },
     stream: {
       maxReplyLength: reader.number(kEnv.maxReplyLength, 'stream.maxReplyLength', 100, 1),
     },
@@ -672,7 +698,17 @@ export interface MessageLogger {
  * 非敏感项来自 `settings`（配置文件或环境变量），账号和密钥只读环境变量：
  * 镜像里不含任何凭据，ConfigMap 里也不含。
  */
-export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTConfig {
+export function createConfig(
+  settings: AppSettings,
+  log: MessageLogger,
+  /**
+   * 工具调用记录的写入回调。
+   *
+   * 未传入就等于「不记录」：行为与引入记录之前完全一致。开关、库可用性都在
+   * `index.ts` 里判过——这里只负责把它送进引擎配置，不重复判断。
+   */
+  recordToolCall?: (record: ToolCallRecord) => void,
+): MiGPTConfig {
   const passToken = env('MI_PASS_TOKEN');
   const userId = env('MI_USER_ID');
   const password = env('MI_PASSWORD');
@@ -827,6 +863,15 @@ export function createConfig(settings: AppSettings, log: MessageLogger): MiGPTCo
     toolCache: settings.toolCache.enabled
       ? createToolResultCache({ dir: settings.memory.dir, log })
       : undefined,
+    /**
+     * 工具调用记录。
+     *
+     * 与 `toolCache` 同一条路：给的是**实例**（一个函数），存储细节留在实现里。
+     * `undefined` 就是「不记录」——`ChatBot.init()` 里 `?? undefined` 会把它变成
+     * 引擎侧的「无回调」，工具照常执行。热加载重调 `createConfig` 时只换这一份，
+     * 不影响已经开着的库。
+     */
+    recordToolCall,
     stream: {
       maxReplyLength: settings.stream.maxReplyLength,
     },

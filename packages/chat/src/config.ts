@@ -1,5 +1,5 @@
 import type { OpenAIConfig } from '@mi-gpt/openai/config';
-import type { MiDeviceSession, ToolCache } from '@mi-gpt/openai/tools/types';
+import type { MiDeviceSession, ToolCache, ToolCallRecord } from '@mi-gpt/openai/tools/types';
 import type { StreamResponseConfig } from '@mi-gpt/stream/config';
 import type { DeepPartial } from '@mi-gpt/utils/typing';
 
@@ -28,6 +28,13 @@ export type ChatConfig = DeepPartial<{
    * 不注入就等于「不缓存」，工具照常每次真实请求。
    */
   toolCache: ToolCache | undefined;
+  /**
+   * 惰性取得工具调用记录的写入回调。
+   *
+   * 与 `toolCache` 同一条路：存储细节留在实现里，未注入就等于「不记录」。
+   * 记录是增强项——它写入失败不能影响任何一次工具调用，所以实现必须自己吞异常。
+   */
+  recordToolCall: ((record: ToolCallRecord) => void) | undefined;
   /**
    * 惰性取得米家设备会话，供设备问答工具使用。
    *

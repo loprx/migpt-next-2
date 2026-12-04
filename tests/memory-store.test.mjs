@@ -4,7 +4,13 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { closeAllMemoryDbs, normalizeScope, openDbCount, openMemoryDb } from '../packages/server/dist/memory/db.js';
+import {
+  closeAllMemoryDbs,
+  loadSqlite,
+  normalizeScope,
+  openDbCount,
+  openMemoryDb,
+} from '../packages/server/dist/memory/db.js';
 import { createMemoryPort } from '../packages/server/dist/memory/port.js';
 import { createMemoryStore } from '../packages/server/dist/memory/turns.js';
 
@@ -325,4 +331,68 @@ test('作用域归一化：非法字符不导致异常，缺省有兜底', () =>
   assert.equal(normalizeScope('a\u0000b'), 'ab');
   // 现在是列值不是路径，所以 `../` 不再是安全问题，原样保留即可
   assert.equal(normalizeScope('../../etc/passwd'), '../../etc/passwd');
+});
+
+test('增量迁移：旧库里没有 tool_calls，新代码打开后建表建索引且旧数据还在', () => {
+  withTempDir((dir) => {
+    const sqlite = loadSqlite();
+    assert.ok(sqlite, '本用例需要在有 node:sqlite 的环境里跑');
+
+    // 1) 用**上一个版本**的 schema 造一个库：只有 turns，没有 tool_calls
+    const legacy = new sqlite.DatabaseSync(join(dir, 'memory.db'));
+    legacy.exec(`
+      CREATE TABLE turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        flags INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX turns_scope_ts ON turns(scope, ts);
+    `);
+    legacy
+      .prepare('INSERT INTO turns (scope, ts, role, text, flags) VALUES (?, ?, ?, ?, ?)')
+      .run(kScope, Date.now() - 5000, 'user', '迁移前留下的那句话', 0);
+    // 确认这个库真的「旧」：随便提一句 tool_calls 都得报错
+    assert.throws(
+      () => legacy.prepare('SELECT COUNT(*) FROM tool_calls').all(),
+      /no such table/i,
+      '造数据的前提是旧库里没有 tool_calls',
+    );
+    legacy.close();
+
+    // 2) 新代码打开同一目录：应当补建表与索引，而不是 quarantine 重建
+    const memory = openMemoryDb({ dir });
+    assert.ok(memory, '增量迁移不该让库打不开');
+
+    const tables = memory.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    assert.ok(tables.includes('tool_calls'), 'tool_calls 表应被补建');
+    assert.ok(tables.includes('turns'), '旧表仍在');
+
+    const indexes = memory.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+      .all()
+      .map((row) => row.name);
+    assert.ok(indexes.includes('tool_calls_tool_ts'), '索引应被补建');
+
+    // 3) 旧数据必须原样在：证明这是增量迁移而不是重建
+    const kept = memory.db
+      .prepare('SELECT text FROM turns WHERE scope = ?')
+      .all(kScope)
+      .map((row) => row.text);
+    assert.deepEqual(kept, ['迁移前留下的那句话']);
+
+    // 4) 新表可用
+    memory.db
+      .prepare(
+        'INSERT INTO tool_calls (ts, tool, trigger, ok, cached, duration_ms, args_digest, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(Date.now(), 'search_weather', '规则命中', 1, 0, 42, '{}', null);
+    const counted = memory.db.prepare('SELECT COUNT(*) AS n FROM tool_calls').all()[0];
+    assert.equal(Number(counted.n), 1);
+  });
 });

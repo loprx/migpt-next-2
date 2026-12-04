@@ -3,11 +3,15 @@ import { type IncomingMessage, type ServerResponse, createServer } from 'node:ht
 
 import type { IMessage } from '@mi-gpt/chat';
 import { MiGPT } from '@mi-gpt/next';
-import { describeWordlists } from '@mi-gpt/openai';
+import { describeToolStates, describeWordlists } from '@mi-gpt/openai';
 import { applyLogSettings, createLogger, logConfig } from '@mi-gpt/utils/log';
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
 import { type AppSettings, createConfig, missingEnv } from './config.js';
+import { handleConsole } from './console.js';
+import { createToolCallStore } from './memory/toolcalls.js';
 import { ConfigStore, ensureSeeded } from './runtime.js';
+import { ToolsStore } from './tools-store.js';
 
 const log = createLogger('server');
 
@@ -107,11 +111,127 @@ function authorized(req: IncomingMessage, settings: AppSettings) {
   return token === settings.apiToken;
 }
 
-async function handler(req: IncomingMessage, res: ServerResponse, store: ConfigStore) {
+/**
+ * 工具状态卡用的最小上下文。
+ *
+ * 只拼工具真正会读的那几个字段（开关 + 凭据名 + 地区），刻意不复用 `createConfig`：
+ * 那个函数要求小米与模型凭据齐备，凭据没配时它直接抛错——而「看一眼工具有没有
+ * 配好」恰恰是凭据没配好时最需要的能力。
+ */
+function toolStateContext(settings: AppSettings) {
+  const { openai, profile } = settings;
+  return {
+    webSearch: {
+      enabled: openai.webSearch.enabled,
+      provider: openai.webSearch.provider,
+      location: profile.location,
+    },
+    amap: openai.amap,
+    market: openai.market,
+    homeDevice: openai.homeDevice,
+    location: profile.location,
+  } as Parameters<typeof describeToolStates>[0];
+}
+
+/** 清单条目里的工具名（字符串条目或声明对象两种形状都要认） */
+function entryName(entry: unknown): string {
+  if (typeof entry === 'string') return entry.trim();
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const record = entry as Record<string, unknown>;
+    if (typeof record.name === 'string' && record.name.trim()) return record.name.trim();
+    const keys = Object.keys(record);
+    if (keys.length === 1) return String(keys[0] ?? '').trim();
+  }
+  return '';
+}
+
+/**
+ * 在现有清单结构上应用一组启停/排序操作，再序列化回去。
+ *
+ * 为什么不让前端自己拼 YAML：控制台没有 YAML 解析能力，也不该有——让浏览器
+ * 去理解和重写一份带声明对象的清单，等于把校验逻辑复制一份到前端，两边迟早分叉。
+ * 这里只做结构操作，校验仍然由 `parseToolRegistry` 在写入前统一把关。
+ */
+function applyToolOps(content: string, ops: Array<Record<string, unknown>>): string {
+  let doc: unknown;
+  try {
+    doc = parseYaml(content);
+  } catch (error) {
+    throw Object.assign(new Error(`当前清单无法解析：${(error as Error).message}`), {
+      status: 500,
+    });
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+    throw Object.assign(new Error('当前清单的根节点不是 YAML 映射'), { status: 500 });
+  }
+
+  const root = doc as Record<string, unknown>;
+  const tools = Array.isArray(root.tools) ? [...root.tools] : [];
+  const disabled = Array.isArray(root.disabled) ? [...root.disabled].map(String) : [];
+
+  for (const [index, op] of ops.entries()) {
+    const at = `ops 第 ${index + 1} 项`;
+    const kind = String(op?.op ?? '').trim();
+    const name = String(op?.name ?? '').trim();
+    if (!name) throw Object.assign(new Error(`${at} 缺少 name`), { status: 400 });
+
+    const known = tools.some((entry) => entryName(entry) === name);
+    if (!known) {
+      throw Object.assign(new Error(`${at}：清单里没有名为「${name}」的工具`), { status: 400 });
+    }
+
+    if (kind === 'enable') {
+      const next = disabled.filter((item) => item !== name);
+      disabled.length = 0;
+      disabled.push(...next);
+      continue;
+    }
+    if (kind === 'disable') {
+      if (!disabled.includes(name)) disabled.push(name);
+      continue;
+    }
+    if (kind === 'move') {
+      const to = Math.floor(Number(op?.to));
+      if (!Number.isFinite(to) || to < 1 || to > tools.length) {
+        throw Object.assign(new Error(`${at}：to 必须是 1 到 ${tools.length} 之间的位置`), {
+          status: 400,
+        });
+      }
+      const from = tools.findIndex((entry) => entryName(entry) === name);
+      const [moved] = tools.splice(from, 1);
+      tools.splice(to - 1, 0, moved);
+      continue;
+    }
+
+    throw Object.assign(new Error(`${at}：op 只支持 enable / disable / move`), { status: 400 });
+  }
+
+  const next: Record<string, unknown> = { ...root, tools };
+  if (disabled.length > 0) next.disabled = disabled;
+  // 用 undefined 而不是 delete：实测 `yaml.stringify` 对值为 undefined 的键
+  // 与「键根本不存在」输出逐字相同（都是不打印这一行），所以语义等价，
+  // 而 delete 会破坏对象的隐藏类、让后续序列化变慢。
+  else next.disabled = undefined;
+
+  return stringifyYaml(next);
+}
+
+async function handler(
+  req: IncomingMessage,
+  res: ServerResponse,
+  store: ConfigStore,
+  tools: ToolsStore,
+  calls: ReturnType<typeof createToolCallStore>,
+) {
   // 每个请求现取一次：热加载之后，新请求立刻按新配置执行
   const settings = store.current;
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
   const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  // 控制台必须在鉴权判断**之前**：它要能先把登录页本身发出去，否则浏览器首次打开
+  // 拿到的就是 401 JSON，用户永远没有输入凭据的机会（design D3）。页面与产物不含
+  // 任何服务端数据，所有数据仍由页面带着凭据去请求下面这些受保护接口。
+  if (handleConsole(req, res, path)) return;
 
   // 探活不需要鉴权，其余接口都要
   if (path === '/health' || path === '/livez') {
@@ -144,6 +264,23 @@ async function handler(req: IncomingMessage, res: ServerResponse, store: ConfigS
       // 词表来源与实际条数：只改挂载点没改环境变量（或反过来）时，这里会
       // 立刻显示 source=builtin，不用去翻启动日志
       wordlists: describeWordlists(),
+      // 工具清单：来源、能不能热更新、改过几次、有几条可用。
+      // 只加这一段，上面的键一个都不动（spec: 既有字段逐字不变）。
+      tools: (() => {
+        const described = tools.describe();
+        const states = describeToolStates(toolStateContext(settings));
+        return {
+          source: described.source,
+          path: described.path,
+          hotReload: described.hotReload,
+          reloads: described.reloads,
+          // 没有错误时显式给 null，不要靠「键缺失」表达：控制台判 `lastError`
+          // 是否存在来决定显不显示告警，键时有时无会让两个接口的行为对不上
+          lastError: described.error ?? null,
+          count: states.filter((item) => item.available).length,
+          records: { enabled: settings.tools.records.enabled && calls.available },
+        };
+      })(),
       uptimeSeconds: Math.round((Date.now() - state.startedAt) / 1000),
       speaker: { ready: speakerReady, error: state.speaker.error },
       messagesHandled: state.messagesHandled,
@@ -241,6 +378,151 @@ async function handler(req: IncomingMessage, res: ServerResponse, store: ConfigS
     return json(res, 405, { ok: false, error: '支持 GET / POST / DELETE' });
   }
 
+  /**
+   * 工具清单：读、整份替换、重置，以及调用记录。
+   *
+   * 与 `/config` 共用同一套鉴权（`Authorization: Bearer <API_TOKEN>`）：能改这份
+   * 清单的人本来就等同管理员——声明式工具可以发起任意公网请求（design D3/D4）。
+   */
+  if (path === '/tools') {
+    if (req.method === 'GET') {
+      const described = tools.describe();
+      const states = describeToolStates(toolStateContext(settings));
+      return json(res, 200, {
+        ok: !described.error,
+        source: described.source,
+        path: described.path,
+        hotReload: described.hotReload,
+        mtime: described.mtime,
+        reloads: described.reloads,
+        lastReloadAt: described.lastReloadAt,
+        // 同上：`null` 是「没有错误」，键缺失不是
+        lastError: described.error ?? null,
+        // 启动时就退回内置：页面要能说清「你改的那份从未生效过」，
+        // 而不是只显示一句「最近一次改动未被采纳」
+        fallback: described.fallback,
+        // 当前清单原文：编辑抽屉要它，否则前端得自己再请求一次
+        content: described.content,
+        tools: states,
+        records: {
+          enabled: settings.tools.records.enabled && calls.available,
+          maxRows: settings.tools.records.maxRows,
+        },
+      });
+    }
+
+    if (req.method === 'POST') {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJson(req);
+      } catch (error) {
+        return json(res, 400, { ok: false, error: (error as Error).message });
+      }
+      const reason =
+        typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'api';
+
+      /**
+       * 两条提交路径共用同一套顺序（design D7）：先编译校验 → 再写文件 → 再生效。
+       * `ops` 那条只是先在**服务端**把操作应用到现有结构上，再走同一条写路径——
+       * 前端因此不需要具备 YAML 解析能力。
+       */
+      let content: string;
+      if (typeof body.content === 'string') {
+        content = body.content;
+      } else if (Array.isArray(body.ops)) {
+        try {
+          content = applyToolOps(
+            tools.describe().content,
+            body.ops as Array<Record<string, unknown>>,
+          );
+        } catch (error) {
+          const status = (error as { status?: number }).status ?? 400;
+          return json(res, status, { ok: false, error: (error as Error).message });
+        }
+      } else {
+        return json(res, 400, {
+          ok: false,
+          error: '缺少 content（清单原文）或 ops（启停/排序操作）',
+        });
+      }
+
+      if (!content.trim()) {
+        return json(res, 400, { ok: false, error: '清单内容为空' });
+      }
+
+      try {
+        const result = tools.write(content, reason);
+        log.info('通过接口写入工具清单', {
+          applied: result.applied,
+          changed: result.changed,
+          reason,
+        });
+        const described = tools.describe();
+        return json(res, 200, {
+          ok: true,
+          changed: result.changed,
+          applied: result.applied,
+          source: described.source,
+          reloads: described.reloads,
+          tools: describeToolStates(toolStateContext(settings)),
+        });
+      } catch (error) {
+        const status = (error as { status?: number }).status ?? 400;
+        return json(res, status, { ok: false, error: (error as Error).message });
+      }
+    }
+
+    if (req.method === 'DELETE') {
+      try {
+        const result = tools.reset();
+        log.warn('工具清单已重置为内置版本', { applied: result.applied });
+        const described = tools.describe();
+        return json(res, 200, {
+          ok: true,
+          changed: result.changed,
+          applied: result.applied,
+          source: described.source,
+          tools: describeToolStates(toolStateContext(settings)),
+        });
+      } catch (error) {
+        const status = (error as { status?: number }).status ?? 500;
+        return json(res, status, { ok: false, error: (error as Error).message });
+      }
+    }
+
+    return json(res, 405, { ok: false, error: '支持 GET / POST / DELETE' });
+  }
+
+  if (path === '/tools/calls') {
+    if (req.method !== 'GET') return json(res, 405, { ok: false, error: '请使用 GET' });
+
+    // 关闭时明确报告「关了」而不是返回空列表：空列表看起来像「没人调用过」
+    if (!settings.tools.records.enabled || !calls.available) {
+      return json(res, 200, {
+        ok: true,
+        disabled: true,
+        reason: !settings.tools.records.enabled
+          ? 'TOOLS_RECORDS_ENABLED=0'
+          : '调用记录存储不可用（记忆库打不开或目录不可写）',
+      });
+    }
+
+    const page = calls.list({
+      tool: url.searchParams.get('tool') ?? undefined,
+      limit: url.searchParams.get('limit') ?? undefined,
+      offset: url.searchParams.get('offset') ?? undefined,
+    } as Parameters<typeof calls.list>[0]);
+
+    return json(res, 200, {
+      ok: true,
+      limit: page.limit,
+      offset: page.offset,
+      total: page.total,
+      calls: page.calls,
+      ...(page.error ? { error: page.error } : {}),
+    });
+  }
+
   if (path === '/say') {
     if (req.method !== 'POST') return json(res, 405, { ok: false, error: '请使用 POST' });
     assertConfigured();
@@ -324,6 +606,53 @@ async function main() {
   applyLogSettings(settings.log);
   state.invalid = settings.invalid;
 
+  /**
+   * 工具清单：按「`TOOLS_FILE` → `/data/tools.yaml` → 内置」取值，首启播种一次。
+   *
+   * 坏清单只告警、不让服务起不来——普通问答不依赖工具（spec: 写坏了不影响服务）。
+   */
+  const tools = new ToolsStore({
+    file: settings.tools.file,
+    log,
+  });
+  tools.startWatching();
+
+  const toolDescription = tools.describe();
+  const toolNames = describeToolStates(toolStateContext(settings)).map((item) => item.name);
+  log.info('工具清单已就绪', {
+    source: toolDescription.source,
+    path: toolDescription.path,
+    hotReload: toolDescription.hotReload,
+    tools: toolNames,
+  });
+  if (toolDescription.error) {
+    log.error('工具清单有问题，本次按内置清单提供工具', {
+      path: toolDescription.path,
+      error: toolDescription.error,
+    });
+  }
+
+  /**
+   * 调用记录：与记忆共用 `memory.db`（design D5）。
+   *
+   * 三种情况会关掉记录，都不影响工具本身：配置显式关闭、库打不开、目录不可写。
+   * `createToolCallStore` 总是返回对象，所以下面不必判空。
+   */
+  const calls = createToolCallStore({
+    dir: settings.memory.dir,
+    maxRows: settings.tools.records.maxRows,
+    log,
+  });
+  const recordToolCall =
+    settings.tools.records.enabled && calls.available
+      ? (entry: Parameters<typeof calls.record>[0]) => calls.record(entry)
+      : undefined;
+  if (!recordToolCall) {
+    log.warn('工具调用记录已关闭，工具照常执行', {
+      reason: !settings.tools.records.enabled ? 'TOOLS_RECORDS_ENABLED=0' : '存储不可用',
+    });
+  }
+
   if (seed.seeded) {
     log.info('已把配置种子复制到持久卷，之后改这份即可热更新', {
       from: seed.from,
@@ -381,7 +710,9 @@ async function main() {
 
     if (!state.engineReady) return;
     try {
-      MiGPT.applyConfig(createConfig(next, log));
+      // 热加载时把「当前这份」回调也送进去：Windows 换成新库、或用开关关掉记录时
+      // 只有这一处会重新组装配置，漏传的话记录会继续往旧库写。
+      MiGPT.applyConfig(createConfig(next, log, recordToolCall));
       log.info('音箱通道已按新配置生效（轮询未中断）');
     } catch (error) {
       // 组装失败（比如模型名被清空）不能把在跑的引擎弄坏：留着旧配置继续跑
@@ -391,7 +722,7 @@ async function main() {
   store.startWatching();
 
   const server = createServer((req, res) => {
-    handler(req, res, store).catch((error) => {
+    handler(req, res, store, tools, calls).catch((error) => {
       const message = (error as Error)?.message ?? String(error);
       const status = (error as { status?: number })?.status ?? 500;
       log.error('请求处理失败', { method: req.method, url: req.url, status, err: error });
@@ -418,7 +749,7 @@ async function main() {
 
   let config: ReturnType<typeof createConfig>;
   try {
-    config = createConfig(settings, log);
+    config = createConfig(settings, log, recordToolCall);
   } catch (error) {
     const message = (error as Error).message;
     state.missing = ['<config>'];

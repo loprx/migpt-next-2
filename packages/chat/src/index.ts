@@ -36,6 +36,8 @@ export class _ChatBot {
     OpenAI.setMiDevice(config?.miDevice);
     // 工具结果缓存：未注入等于「不缓存」，工具照常每次真实请求。
     OpenAI.setToolCache(config?.toolCache ?? undefined);
+    // 调用记录：未注入等于「不记录」，工具行为完全不受影响。
+    OpenAI.setRecordToolCall(config?.recordToolCall ?? undefined);
     StreamResponse.init(config?.stream);
     this._memory = config?.memory?.();
     this._restoreHistory();

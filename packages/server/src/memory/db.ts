@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS tool_cache (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tool_cache_expires ON tool_cache(expires_at);
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts INTEGER NOT NULL,
+  tool TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  cached INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER NOT NULL,
+  args_digest TEXT NOT NULL DEFAULT '',
+  error TEXT
+);
+CREATE INDEX IF NOT EXISTS tool_calls_tool_ts ON tool_calls(tool, ts);
 `;
 
 /**
