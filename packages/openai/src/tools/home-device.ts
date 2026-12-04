@@ -515,6 +515,10 @@ export const homeDeviceTool: AgentTool = {
 
   enabled: (ctx) => resolveHomeDeviceConfig(ctx).enabled,
 
+  // 设备问答复用已有的米家登录态，不需要额外凭据——所以不可用只有「被关掉」
+  unavailableReason: (ctx) =>
+    resolveHomeDeviceConfig(ctx).enabled ? undefined : '已关闭（openai.homeDevice.enabled=false）',
+
   /**
    * 规则层只做一件事：**标识「这句是设备类问法」**，供跳过小爱的原生回答。
    *

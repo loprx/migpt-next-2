@@ -805,6 +805,17 @@ export const placeSearchTool: AgentTool = {
     return !!config.enabled && !!config.apiKey;
   },
 
+  /**
+   * 不可用原因要具体到「缺哪一项」，因为两件事的修法完全不同：
+   * 关着就去开开关，开着但没 Key 就去补环境变量。
+   */
+  unavailableReason: (ctx) => {
+    const config = resolveConfig(ctx);
+    if (!config.enabled) return '已关闭（amap.enabled=false）';
+    if (!config.apiKey) return '缺少环境变量 AMAP_API_KEY';
+    return undefined;
+  },
+
   matchRule: (messages) => !!detectPlaceQuery(latestUserText(messages)),
 
   ruleArgs: (messages) => {

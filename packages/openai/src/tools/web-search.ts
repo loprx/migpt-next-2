@@ -37,6 +37,11 @@ export const webSearchTool: AgentTool = {
   // 联网搜索是否可用只看配置：关掉之后规则、模型工具列表和按名执行都不该再碰它。
   enabled: (ctx) => !!ctx.webSearch?.enabled,
 
+  // 联网搜索不需要单独的凭据（Exa Key 走环境变量、必应不需要），
+  // 所以不可用就只有「开关关掉了」这一种
+  unavailableReason: (ctx) =>
+    ctx.webSearch?.enabled ? undefined : '已关闭（openai.webSearch.enabled=false）',
+
   matchRule: (messages) => shouldUseWebSearch(messages),
 
   ruleArgs: (messages) => ({ query: latestUserText(messages) }),

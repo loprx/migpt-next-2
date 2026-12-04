@@ -788,6 +788,10 @@ export const marketQuoteTool: AgentTool = {
 
   enabled: (ctx) => !!resolveMarketConfig(ctx).enabled,
 
+  // 行情不需要任何凭据，所以不可用只有一种原因：被关掉了
+  unavailableReason: (ctx) =>
+    resolveMarketConfig(ctx).enabled ? undefined : '已关闭（market.enabled=false）',
+
   matchRule: (messages) => kMarketIntent.test(latestUserText(messages)),
 
   ruleArgs: (messages) => {

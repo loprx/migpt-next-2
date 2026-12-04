@@ -9,9 +9,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as ToolsModule from '../packages/openai/dist/tools/index.js';
 
 const {
+  HttpToolError,
   ToolRegistryError,
   applyToolRegistry,
   describeTools,
+  describeToolStates,
   findTool,
   getAgentTools,
   getAvailableTools,
@@ -59,14 +61,21 @@ function fakeTool(name, { matches = true, enabled } = {}) {
   };
 }
 
-/** 断言解析会以清单错误失败，并且消息点明文件与条目位置 */
+/**
+ * 断言解析会以清单错误失败，并且消息点明文件与条目位置。
+ *
+ * 两种错误类型都算「清单错误」：内置条目的问题抛 `ToolRegistryError`，
+ * 声明对象内部的问题由声明校验抛 `HttpToolError`。对调用方而言两者都是
+ * 「这份清单不能用」，区别只是谁先发现——所以这里一并收下，但类型名仍要
+ * 在上面的注释里写清，避免以后误以为只有一种。
+ */
 function assertRegistryError(raw, implementations, expected) {
   assert.throws(
     () => parseToolRegistry(raw, implementations),
     (error) => {
       assert.ok(
-        error instanceof ToolRegistryError,
-        `应该抛 ToolRegistryError，实际是 ${error?.name}`,
+        error instanceof ToolRegistryError || error instanceof HttpToolError,
+        `应该抛 ToolRegistryError 或 HttpToolError，实际是 ${error?.name}`,
       );
       for (const fragment of expected) {
         assert.match(
@@ -339,6 +348,130 @@ test('禁用：清单留着它，但实现说不可用就不参与任何一层',
     // 不实现 enabled 就等于恒定可用
     assert.equal(off.enabled?.({ location: '' }), false);
     assert.equal(on.enabled, undefined);
+  } finally {
+    resetToolRegistry();
+  }
+});
+
+// ── 3.1 声明式条目：在解析期编译 ──────────────────────────────────────
+
+/** 一份最小可用的声明（不含凭据引用，所以恒定可用） */
+function declaration(name) {
+  return {
+    name,
+    description: `${name} 的测试描述，说清什么时候该用它`,
+    params: { q: { type: 'string', required: true, description: '查询词' } },
+    request: { method: 'GET', url: `https://example.com/${name}?q={{q}}` },
+  };
+}
+
+test('混排：声明与内置同处一份清单，位置决定顺序，来源各自标对', () => {
+  const alpha = fakeTool('alpha');
+  const beta = fakeTool('beta');
+  const implementations = [alpha, beta];
+
+  // 声明写在最前面：它排第一，两个内置依次后移
+  const raw = [
+    'tools:',
+    '  - name: remote_lookup',
+    '    description: remote_lookup 的测试描述，说清什么时候该用它',
+    '    params:',
+    '      q: { type: string, required: true, description: 查询词 }',
+    '    request:',
+    '      method: GET',
+    '      url: https://example.com/remote?q={{q}}',
+    '  - alpha',
+    '  - beta',
+    '',
+  ].join('\n');
+
+  try {
+    applyToolRegistry(raw, implementations);
+    assert.deepEqual(
+      getAgentTools().map((tool) => tool.name),
+      ['remote_lookup', 'alpha', 'beta'],
+      '位置即优先级：声明排在最前面就排第一',
+    );
+    assert.deepEqual(
+      describeToolStates(ctx(), implementations).map((item) => [item.name, item.source, item.order]),
+      [
+        ['remote_lookup', 'declarative', 1],
+        ['alpha', 'builtin', 2],
+        ['beta', 'builtin', 3],
+      ],
+      '控制台要能分开「声明式」与「内置」',
+    );
+
+    // 换成内置在前：顺序跟着清单走，不是「声明永远优先」
+    const alphaFirst = [
+      'tools:',
+      '  - alpha',
+      '  - name: remote_lookup',
+      '    description: remote_lookup 的测试描述，说清什么时候该用它',
+      '    params:',
+      '      q: { type: string, required: true, description: 查询词 }',
+      '    request:',
+      '      method: GET',
+      '      url: https://example.com/remote?q={{q}}',
+      '  - beta',
+      '',
+    ].join('\n');
+    applyToolRegistry(alphaFirst, implementations);
+    assert.deepEqual(
+      getAgentTools().map((tool) => tool.name),
+      ['alpha', 'remote_lookup', 'beta'],
+      '把内置挪到声明之前，它就回到第一位',
+    );
+  } finally {
+    resetToolRegistry();
+  }
+});
+
+test('声明式工具用了内置工具已占用的名字：整份拒绝', () => {
+  const implementations = [fakeTool('alpha')];
+  // 两份声明同名同形，只有名字冲突这一处差异
+  assertRegistryError(
+    `tools:\n  - name: alpha\n    description: 说清什么时候该用它\n    params: {}\n    request: { method: GET, url: https://example.com/a }\n`,
+    implementations,
+    [/tools 第 1 项/, /声明式工具使用了内置工具已占用的名字「alpha」/],
+  );
+});
+
+test('声明与声明重名：报出第二次出现的位置', () => {
+  const body = (name) =>
+    `  - name: ${name}\n    description: 说清什么时候该用它\n    params: {}\n    request: { method: GET, url: https://example.com/${name} }\n`;
+  assertRegistryError(`tools:\n${body('dup_remote')}${body('dup_remote')}`, [], [
+    /tools 第 2 项/,
+    /重复登记了「dup_remote」/,
+  ]);
+});
+
+test('坏声明：整体报错，不产生部分结果，当前清单也不动', () => {
+  const alpha = fakeTool('alpha');
+  const implementations = [alpha];
+
+  try {
+    applyToolRegistry('tools:\n  - alpha\n', implementations);
+
+    // 第一条合法、第二条是坏声明：必须整份失败，而不是「先收下第一条」
+    assertRegistryError(
+      [
+        'tools:',
+        '  - alpha',
+        '  - name: broken_remote',
+        '    description: 说清什么时候该用它',
+        '    request: { method: GET, url: https://example.com/x }',
+        '',
+      ].join('\n'),
+      implementations,
+      [/tools 第 2 项/, /params/],
+    );
+
+    assert.deepEqual(
+      getAgentTools().map((tool) => tool.name),
+      ['alpha'],
+      '失败后清单仍是上一次成功的那份，没有半份生效',
+    );
   } finally {
     resetToolRegistry();
   }

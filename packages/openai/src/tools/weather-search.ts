@@ -470,6 +470,13 @@ export const weatherSearchTool: AgentTool = {
     return !!config.enabled && !!config.apiKey;
   },
 
+  unavailableReason: (ctx) => {
+    const config = resolveConfig(ctx);
+    if (!config.enabled) return '已关闭（amap.enabled=false）';
+    if (!config.apiKey) return '缺少环境变量 AMAP_API_KEY';
+    return undefined;
+  },
+
   matchRule: (messages) => !!detectWeatherQuery(latestUserText(messages)),
 
   ruleArgs: (messages) => {

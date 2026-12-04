@@ -1,18 +1,39 @@
 export {
   applyToolRegistry,
   describeRegistry,
+  describeToolStates,
   describeTools,
   findTool,
   getAgentTools,
   getAvailableTools,
   kAgentTools,
+  kRegistryYaml,
   kToolImplementations,
   matchToolByRule,
   parseToolRegistry,
+  parseToolRegistryFull,
   resetToolRegistry,
   ToolRegistryError,
 } from './registry.js';
+export type { ParsedToolRegistry, ToolState } from './registry.js';
 export { formatHitsForLog, webSearchTool } from './web-search.js';
+export {
+  HttpToolError,
+  createHttpTool,
+  describeHttpTool,
+  envRefsOf,
+  isBlockedHost,
+  isBlockedIp,
+  parseHttpDeclaration,
+  parseHttpToolArgs,
+  pickPath,
+} from './http-tool.js';
+export type {
+  HttpParam,
+  HttpParamType,
+  HttpToolDeclaration,
+  HttpToolDeps,
+} from './http-tool.js';
 export {
   MarketError,
   aliasCodesOf,
@@ -105,6 +126,7 @@ export type {
   AgentTool,
   MiDeviceSession,
   ToolCache,
+  ToolCallRecord,
   ToolContext,
   ToolContextOutcome,
   ToolOutcome,

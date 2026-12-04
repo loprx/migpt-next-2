@@ -77,12 +77,15 @@ export type {
 export {
   applyToolRegistry,
   describeRegistry,
+  describeToolStates,
   getAgentTools,
   getAvailableTools,
   getFacilityWords,
   kDefaultFacilityWords,
+  kRegistryYaml,
   kToolImplementations,
   parseToolRegistry,
+  parseToolRegistryFull,
   resetToolRegistry,
   setFacilityWords,
   ToolRegistryError,
@@ -186,6 +189,13 @@ class _OpenAI {
    * `@mi-gpt/openai` 不依赖任何存储，未注入就等于「不缓存」。
    */
   private _toolCache?: ToolCache;
+  /**
+   * 调用记录的写入回调，由上层注入。
+   *
+   * 与 `_toolCache` 同一条路：`@mi-gpt/openai` 不依赖任何存储，未注入就等于
+   * 「不记录」。区别在于这一项是**可选**的增强：它坏了不影响任何调用结果。
+   */
+  private _recordToolCall?: (record: import('./tools/types.js').ToolCallRecord) => void;
 
   config: OpenAIConfig = {};
 
@@ -202,6 +212,11 @@ class _OpenAI {
   /** 注入（或清除）工具结果缓存 */
   setToolCache(cache?: ToolCache) {
     this._toolCache = cache;
+  }
+
+  /** 注入（或清除）工具调用记录的写入回调 */
+  setRecordToolCall(record?: (entry: import('./tools/types.js').ToolCallRecord) => void) {
+    this._recordToolCall = record;
   }
 
   init(config?: OpenAIConfig) {
@@ -367,6 +382,8 @@ class _OpenAI {
       miDevice: this._miDevice,
       location: webSearch?.location ?? '',
       onStart: onSearchStart,
+      // 未注入就等于「不记录」：行为与引入记录之前完全一致
+      ...(this._recordToolCall ? { recordToolCall: this._recordToolCall } : {}),
     };
 
     /**
@@ -467,6 +484,50 @@ class _OpenAI {
       reason: string,
     ): Promise<ToolRunResult> => {
       /**
+       * 计时从进入这里开始：缓存命中、直接答复、注入资料、空结果、抛异常
+       * 这五条出口都要记一次，耗时才可比。
+       */
+      const startedAt = Date.now();
+      /**
+       * 记一次调用。**永不抛错**：记录是增强项，写入方（SQLite）自己会吞异常，
+       * 这里再包一层是因为实现是别人写的，而一次记录失败绝不能让一轮问答变成 502。
+       *
+       * `argsDigest` 取入参 JSON 的前 200 字符：留摘要，不留正文。凭据不会出现在
+       * 这里——凭据在请求头里，且只能是环境变量引用。
+       */
+      const recordCall = (entry: {
+        ok: boolean;
+        cached?: boolean;
+        error?: string;
+      }) => {
+        const sink = toolCtx.recordToolCall;
+        if (!sink) return;
+        try {
+          const digest = (() => {
+            try {
+              return JSON.stringify(args ?? {}).slice(0, 200);
+            } catch {
+              return '';
+            }
+          })();
+          sink({
+            tool: tool.name,
+            trigger: reason,
+            ok: entry.ok,
+            cached: entry.cached === true,
+            durationMs: Date.now() - startedAt,
+            argsDigest: digest,
+            ...(entry.error ? { error: entry.error.slice(0, 200) } : {}),
+          });
+        } catch (error) {
+          log.warn('写入工具调用记录失败，本次不留痕（工具结果不受影响）', {
+            tool: tool.name,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
+
+      /**
        * 缓存键 = 工具名 + 归一化后的参数。
        *
        * 参数按键名排序再序列化：`{a:1,b:2}` 与 `{b:2,a:1}` 是同一次调用，
@@ -496,17 +557,32 @@ class _OpenAI {
            */
           const decoded = decodeCacheEntry(hit);
           if (decoded.kind === 'reply') {
+            recordCall({ ok: true, cached: true });
             return { status: 'reply', text: decoded.text };
           }
           requestParams = {
             ...params,
             messages: injectContextText(params.messages as any[], decoded.text) as any,
           };
+          recordCall({ ok: true, cached: true });
           return { status: 'injected' };
         }
       }
 
-      const outcome = await tool.run(args, toolCtx);
+      /**
+       * 工具抛异常也要留痕，然后把原错误重新抛出去——行为与改动前完全一致，
+       * 上层那条 catch 继续负责回落普通回答。
+       */
+      let outcome: Awaited<ReturnType<AgentTool['run']>>;
+      try {
+        outcome = await tool.run(args, toolCtx);
+      } catch (error) {
+        recordCall({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
 
       // 直接答复：缺位置、查无结果、服务不可用。这类话不能交给模型，
       // 它会把「没找到」说成「附近有三家药店」。
@@ -523,11 +599,22 @@ class _OpenAI {
         if (cacheKey && outcome.reason === 'result') {
           writeCache(cacheKey, encodeCacheEntry('reply', outcome.text), tool.cacheSeconds!);
         }
+        /**
+         * 直接答复的成败要看 `reason`：`result` 是查到了并逐字播报（成功）；
+         * `unavailable` / `no_matches` / `clarify` 都是「这一轮没拿到可用资料」，
+         * 记成失败才能让人在记录里一眼看出「为什么这句话没被工具答上来」。
+         */
+        const delivered = outcome.reason === 'result';
+        recordCall({
+          ok: delivered,
+          ...(delivered ? {} : { error: `直接答复：${outcome.reason}` }),
+        });
         return { status: 'reply', text: outcome.text };
       }
 
       if (!outcome?.context) {
         log.info('工具没有返回可用结果，改用普通回答', { tool: tool.name, reason, provider });
+        recordCall({ ok: false, error: '没有返回可用内容' });
         return { status: 'empty' };
       }
 
@@ -535,6 +622,7 @@ class _OpenAI {
         writeCache(cacheKey, encodeCacheEntry('context', outcome.context), tool.cacheSeconds!);
       }
       log.info('已注入工具结果', { tool: tool.name, reason, ...outcome.summary });
+      recordCall({ ok: true });
       requestParams = {
         ...params,
         messages: injectContextText(params.messages as any[], outcome.context) as any,

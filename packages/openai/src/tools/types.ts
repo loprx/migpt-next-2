@@ -45,6 +45,34 @@ export interface ToolCache {
   set(key: string, value: string, ttlSeconds: number): void;
 }
 
+/**
+ * 一次工具调用的记录。
+ *
+ * 字段名与 `tool_calls` 表的列一一对应（见 `packages/server/src/memory/toolcalls.ts`）。
+ * 刻意只放**摘要**：`argsDigest` 是入参 JSON 的前若干字符，`error` 是错误消息的前
+ * 若干字符。凭据不会出现在这两处——凭据在请求头里，且只能是环境变量引用。
+ */
+export interface ToolCallRecord {
+  /** 工具名 */
+  tool: string;
+  /**
+   * 触发方式：`规则命中` 或 `模型判定需要`。
+   *
+   * 直接用 `runTool` 已有的那个 `reason` 参数，不为记录单独采集一次。
+   */
+  trigger: string;
+  /** 是否拿到了可用结果 */
+  ok: boolean;
+  /** 是否命中缓存（命中时没有发出外部请求） */
+  cached: boolean;
+  /** 从进入 `runTool` 到这一次出结果的总耗时（毫秒） */
+  durationMs: number;
+  /** 入参摘要 */
+  argsDigest: string;
+  /** 失败原因摘要；成功时不传 */
+  error?: string;
+}
+
 export interface ToolContext {
   /** `webSearch` 配置段（可能与默认值合并过，字段仍可能为空） */
   webSearch?: OpenAIConfig['webSearch'];
@@ -83,6 +111,17 @@ export interface ToolContext {
    * 未注入表示不缓存——行为与引入缓存之前完全一致，工具照常每次真实请求。
    */
   cache?: ToolCache;
+  /**
+   * 调用记录的写入回调。
+   *
+   * 与 `cache` 同一条路：存储细节（SQLite、文件、远端）留在实现里，
+   * `@mi-gpt/openai` 不依赖任何存储，未注入就等于「不记录」。
+   *
+   * **实现不得抛错**：记录是增强项，它坏了最多是「这次没留痕」。调用方
+   * （`runTool`）也会再包一层 try/catch，双保险——因为一次记录失败绝不能让
+   * 一轮正常问答变成 502。
+   */
+  recordToolCall?: (record: ToolCallRecord) => void;
   /** 用户所在地区，例如「合肥」；空串表示没配 */
   location: string;
   /**
@@ -160,6 +199,17 @@ export interface AgentTool {
    * 不实现就等于「恒定可用」。
    */
   enabled?: (ctx: ToolContext) => boolean;
+  /**
+   * 不可用的**具体原因**，给控制台直接显示。
+   *
+   * 为什么单独立一个方法而不是让界面自己猜：一个工具「不可用」有两种完全不同的
+   * 处境——清单里关掉了，或者开着但缺凭据。这两件事的修法完全不同（去改清单 /
+   * 去补环境变量），混成一句「不可用」就等于让人从头排查。所以由实现自己说出
+   * 缺的是哪个变量名、哪个开关名，且**只说名字，不说取值**。
+   *
+   * 返回 undefined 表示可用；未实现时上层按「已在清单中关闭」兜底。
+   */
+  unavailableReason?: (ctx: ToolContext) => string | undefined;
   /**
    * 规则层：这次提问是否**一定**要用这个工具。
    *
