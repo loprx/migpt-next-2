@@ -9,6 +9,8 @@ const { kAgentTools, describeTools, findTool, matchToolByRule, webSearchTool } =
 function ctx(overrides = {}) {
   return {
     webSearch: { enabled: true, provider: 'local' },
+    // 默认关掉行情：这些用例只关心搜索/地点工具，行情混进来会让断言莫名多一项
+    market: { enabled: false },
     location: '',
     ...overrides,
   };

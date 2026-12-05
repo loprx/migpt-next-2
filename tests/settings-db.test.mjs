@@ -7,9 +7,12 @@ import test from 'node:test';
 import {
   closeAllSettingsDbs,
   closeSettingsDb,
+  configRevision,
   openSettingsDb,
   openSettingsDbCount,
+  readConfigRows,
   settingsDbPathIn,
+  writeConfigValues,
 } from '../packages/server/dist/settings/db.js';
 
 /**
@@ -143,4 +146,85 @@ test('建库不会留下多余文件', () => {
   for (const name of names) {
     assert.match(name, /^settings\.db(-wal|-shm)?$/, `意外文件：${name}`);
   }
+});
+
+/* ---------- config 表：行为配置 ---------- */
+
+
+test('config 表按 JSON 存取值，数组与布尔读回类型不变', () => {
+  const dir = tempDir();
+  const handle = openSettingsDb({ file: settingsDbPathIn(dir) });
+  assert.ok(handle);
+
+  assert.equal(
+    writeConfigValues(handle, [
+      { path: 'prompt.system', value: '你好' },
+      { path: 'callAIKeywords', value: ['小爱', '小艺'] },
+      { path: 'openai.webSearch.enabled', value: true },
+      { path: 'openai.timeoutMs', value: 45000 },
+      { path: 'wordlists.facilities', value: [] },
+    ]),
+    true,
+    '写入应当成功',
+  );
+
+  const rows = readConfigRows(handle);
+  assert.equal(rows.get('prompt.system'), '你好');
+  assert.deepEqual(rows.get('callAIKeywords'), ['小爱', '小艺']);
+  assert.equal(rows.get('openai.webSearch.enabled'), true);
+  assert.equal(rows.get('openai.timeoutMs'), 45000);
+  // 空数组必须与「没配过」区分开：前者是显式关闭，后者沿用默认
+  assert.deepEqual(rows.get('wordlists.facilities'), []);
+  assert.equal(rows.has('wordlists.fresh'), false, '没写过的键不该出现');
+});
+
+test('写入 undefined 等于删除，且删完回到「没配过」', () => {
+  const dir = tempDir();
+  const handle = openSettingsDb({ file: settingsDbPathIn(dir) });
+  assert.ok(handle);
+
+  writeConfigValues(handle, [{ path: 'profile.location', value: '合肥' }]);
+  assert.equal(readConfigRows(handle).get('profile.location'), '合肥');
+
+  writeConfigValues(handle, [{ path: 'profile.location', value: undefined }]);
+  assert.equal(readConfigRows(handle).has('profile.location'), false);
+});
+
+test('configRevision 随写入变化，空表为 0', () => {
+  const dir = tempDir();
+  const handle = openSettingsDb({ file: settingsDbPathIn(dir) });
+  assert.ok(handle);
+
+  assert.equal(configRevision(handle), 0, '空表的版本是 0');
+
+  writeConfigValues(handle, [{ path: 'log.level', value: 'debug' }]);
+  const first = configRevision(handle);
+  assert.ok(first > 0, '写入后版本应当大于 0');
+
+  // 同一毫秒内的两次写入可能得到同一版本——这是设计接受的（两边改动都在库里）
+  writeConfigValues(handle, [{ path: 'log.format', value: 'json' }]);
+  assert.ok(configRevision(handle) >= first, '版本不能倒退');
+});
+
+test('写入是事务：一项失败时全不落盘', () => {
+  const dir = tempDir();
+  const handle = openSettingsDb({ file: settingsDbPathIn(dir) });
+  assert.ok(handle);
+
+  // 让第二项无法序列化，模拟「写到一半失败」
+  const circular = {};
+  circular.self = circular;
+  const ok = writeConfigValues(handle, [
+    { path: 'log.level', value: 'debug' },
+    { path: 'prompt.system', value: circular },
+  ]);
+
+  assert.equal(ok, false, '序列化失败应当整批失败');
+  assert.equal(readConfigRows(handle).has('log.level'), false, '前一项也不能落盘');
+});
+
+test('库不可用时读写都不抛错，读返回空、写返回 false', () => {
+  assert.deepEqual([...readConfigRows(undefined)], []);
+  assert.equal(writeConfigValues(undefined, [{ path: 'log.level', value: 'debug' }]), false);
+  assert.equal(configRevision(undefined), 0);
 });

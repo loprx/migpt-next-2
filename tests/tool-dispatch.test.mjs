@@ -51,6 +51,8 @@ function useFakeClient({ queue = [plainAnswer('普通回答')], webSearch = {} }
 
   OpenAI.config = {
     model: 'test-model',
+    // 本文件只关心搜索工具；行情默认开着，关掉它免得混进工具清单
+    market: { enabled: false },
     webSearch: {
       enabled: true,
       strategy: 'hybrid',

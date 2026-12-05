@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { loadAppSettings } from '../packages/server/dist/config.js';
@@ -20,38 +17,16 @@ import {
  * 页面才给控件。所以它错了不会报错，只会让页面说谎。四组断言分别对应四种会说谎的方式：
  *
  * 1. **漏登记**：`AppSettings` 加了字段、清单没加 → 那一项在页面上根本不存在，
- *    用户只能回去编辑 YAML，而这正是本变更要消除的。反射式遍历，加字段就失败。
- * 2. **路径写错**：清单按 `AppSettings` 的路径登记，但 `app.yaml` 里的键名有 11 处
- *    不一样（`port` → `server.port`）。路径错了的后果是**写入静默失效**——写到
- *    `config.ts` 从不读的键上，页面显示保存成功、行为不变。这里用「真写一份 YAML，
- *    再真读一次配置」的黑盒方式逐项验证，而不是比对源码文本。
+ *    用户只能回去手改库，而这正是本变更要消除的。反射式遍历，加字段就失败。
+ * 2. **路径写错**：清单按 `AppSettings` 的路径登记，但库里的键名有 11 处不一样
+ *    （`port` → `server.port`）。路径错了的后果是**写入静默失效**——写到 `config.ts`
+ *    从不读的键上，页面显示保存成功、行为不变。这里用「真构造一份覆盖 Map，再真读
+ *    一次配置」的黑盒方式逐项验证，而不是比对源码文本。
  * 3. **生效时机错标**：`basePath` / `apiToken` 是每请求现取的，标成 `restart` 会让
  *    用户白重启一次；反过来把真需要重启的项标成 `instant`，用户会以为改了没用。
  * 4. **不可编辑却不给理由**：只禁用不解释，用户只会认为页面坏了。
  */
 
-/** 造一个临时目录跑一次；`run` 里可以安全地用 `filePath` 读配置 */
-function withTempDir(run) {
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-settings-schema-'));
-  try {
-    return run(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-/** 把点分路径写成嵌套对象，供生成 YAML 用 */
-function nest(path, value) {
-  const keys = path.split('.');
-  const root = {};
-  let cursor = root;
-  for (const key of keys.slice(0, -1)) {
-    cursor[key] = {};
-    cursor = cursor[key];
-  }
-  cursor[keys.at(-1)] = value;
-  return root;
-}
 
 /** 递归列出配置对象里的叶子路径（只读状态字段不算行为项） */
 function leaves(value, prefix = '', out = []) {
@@ -116,9 +91,11 @@ test('清单覆盖 AppSettings 里所有可调项：加一个字段漏登记就�
     `这些字段在 AppSettings 里存在、但设置页清单没登记：${missing.join(', ')}`,
   );
 
-  // 反向也要查：清单里写了一项 AppSettings 没有的路径，页面会渲染出一个永远读不到值的框
+  // 反向也要查：清单里写了一项 AppSettings 没有的路径，页面会渲染出一个永远读不到值的框。
+  // 词表类是例外：它们存在 `@mi-gpt/openai` 的运行时状态里（design 决策 5），
+  // 由 `applyWordlistOverrides` 装配，本来就不在 `AppSettings` 里。
   const notInSettings = kSettingFields
-    .filter((field) => field.type !== 'secret')
+    .filter((field) => field.type !== 'secret' && field.type !== 'wordlist')
     .filter((field) => !all.includes(field.path))
     .map((field) => field.path);
   assert.deepEqual(
@@ -129,38 +106,37 @@ test('清单覆盖 AppSettings 里所有可调项：加一个字段漏登记就�
 });
 
 test('每个配置项的路径都真的被 config.ts 读到（防写入静默失效）', () => {
-  const configFields = kSettingFields.filter((field) => field.storage === 'config');
+  // 词表类同样落 `config` 表，但不经 `createReader`（见上），不在这个回环里
+  const configFields = kSettingFields.filter(
+    (field) => field.storage === 'config' && field.type !== 'wordlist',
+  );
   assert.ok(configFields.length > 40, '配置项数量明显不符，清单可能被截断了');
 
   const failures = [];
-  withTempDir((dir) => {
-    const filePath = join(dir, 'app.yaml');
 
-    for (const field of configFields) {
-      withoutEnv(field.env, () => {
-        // 先读一次当前值（用来构造「不同的」取值），再写一份只含这一项的 YAML 重读
-        const baseline = loadAppSettings();
-        const current = readAtPath(baseline, field.path);
-        const written = distinctValue(field, current);
-        const configPath = field.configPath ?? field.path;
+  for (const field of configFields) {
+    withoutEnv(field.env, () => {
+      // 先读一次当前值（用来构造「不同的」取值），再构造一份只含这一项的覆盖 Map 重读
+      const baseline = loadAppSettings();
+      const current = readAtPath(baseline, field.path);
+      const written = distinctValue(field, current);
+      const configPath = field.configPath ?? field.path;
 
-        writeFileSync(filePath, JSON.stringify(nest(configPath, written), null, 2), 'utf8');
-        const loaded = loadAppSettings(filePath);
-        const actual = readAtPath(loaded, field.path);
+      const loaded = loadAppSettings(new Map([[configPath, written]]));
+      const actual = readAtPath(loaded, field.path);
 
-        if (JSON.stringify(actual) !== JSON.stringify(written)) {
-          failures.push(
-            `${field.path}（文件键 ${configPath}）：写 ${JSON.stringify(written)} 读到 ${JSON.stringify(actual)}`,
-          );
-        }
-      });
-    }
-  });
+      if (JSON.stringify(actual) !== JSON.stringify(written)) {
+        failures.push(
+          `${field.path}（库键 ${configPath}）：写 ${JSON.stringify(written)} 读到 ${JSON.stringify(actual)}`,
+        );
+      }
+    });
+  }
 
   assert.deepEqual(
     failures,
     [],
-    `这些项写进配置文件后读不出来，页面保存会静默失效：\n${failures.join('\n')}`,
+    `这些项写进设置库后读不出来，页面保存会静默失效：\n${failures.join('\n')}`,
   );
 });
 

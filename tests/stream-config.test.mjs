@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { createConfig, loadAppSettings } from '../packages/server/dist/config.js';
 import { kDefaultStreamResponseConfig } from '../packages/stream/dist/config.js';
+
+import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
 
 /**
  * 分句与播报的配置（tasks 2.2）。
@@ -23,7 +22,6 @@ import { kDefaultStreamResponseConfig } from '../packages/stream/dist/config.js'
  */
 
 const kTouched = [
-  'CONFIG_FILE',
   'STREAM_PLAYBACK',
   'MIN_REPLY_LENGTH',
   'STREAM_PLAYBACK_TIMEOUT_MS',
@@ -50,20 +48,13 @@ function withEnv(vars, run) {
   }
 }
 
-function withConfigFile(yaml, run) {
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-stream-cfg-'));
-  try {
-    const path = join(dir, 'app.yaml');
-    writeFileSync(path, yaml, 'utf8');
-    return withEnv({}, () => run(loadAppSettings(path)));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+function withOverrides(yaml, run) {
+  return withEnv({}, () => run(loadAppSettings(overridesFromYaml(yaml))));
 }
 
 test('默认值：边生成边播开启，最短分片 8 字，等待上限 30 秒', () => {
   withEnv({}, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.playback, true);
     assert.equal(settings.stream.minReplyLength, 8);
     assert.equal(settings.stream.playbackTimeoutMs, 30000);
@@ -73,33 +64,33 @@ test('默认值：边生成边播开启，最短分片 8 字，等待上限 30 �
 
 test('最短分片与 @mi-gpt/stream 的默认值一致（否则页面显示与实际分句对不上）', () => {
   withEnv({}, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.minReplyLength, kDefaultStreamResponseConfig.minReplyLength);
   });
 });
 
 test('关掉开关：STREAM_PLAYBACK=false 回退整段播报', () => {
   withEnv({ STREAM_PLAYBACK: 'false' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.playback, false);
     assert.equal(settings.invalid.length, 0, '关闭是合法取值，不该进 invalid');
   });
 
   withEnv({ STREAM_PLAYBACK: '0' }, () => {
-    assert.equal(loadAppSettings('/nonexistent/app.yaml').stream.playback, false);
+    assert.equal(loadAppSettings().stream.playback, false);
   });
 });
 
 test('环境变量覆盖最短分片与等待上限', () => {
   withEnv({ MIN_REPLY_LENGTH: '2', STREAM_PLAYBACK_TIMEOUT_MS: '5000' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.minReplyLength, 2);
     assert.equal(settings.stream.playbackTimeoutMs, 5000);
   });
 });
 
-test('配置文件这一层生效，环境变量优先级更高', () => {
-  withConfigFile(
+test('设置库这一层生效，环境变量优先级更高', () => {
+  withOverrides(
     'stream:\n  playback: false\n  minReplyLength: 12\n  playbackTimeoutMs: 8000\n',
     (settings) => {
       assert.equal(settings.stream.playback, false);
@@ -108,24 +99,18 @@ test('配置文件这一层生效，环境变量优先级更高', () => {
     },
   );
 
-  // 先写到文件、再设环境变量：顺序反过来会被 `withConfigFile` 里的清空逻辑抹掉
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-stream-cfg-'));
-  try {
-    const path = join(dir, 'app.yaml');
-    writeFileSync(path, 'stream:\n  playback: false\n  minReplyLength: 12\n', 'utf8');
-    withEnv({ STREAM_PLAYBACK: '1', MIN_REPLY_LENGTH: '4' }, () => {
-      const settings = loadAppSettings(path);
-      assert.equal(settings.stream.playback, true);
-      assert.equal(settings.stream.minReplyLength, 4);
-    });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  // 环境变量必须盖过同一项在设置库里的值
+  const overrides = overridesFromYaml('stream:\n  playback: false\n  minReplyLength: 12\n');
+  withEnv({ STREAM_PLAYBACK: '1', MIN_REPLY_LENGTH: '4' }, () => {
+    const settings = loadAppSettings(overrides);
+    assert.equal(settings.stream.playback, true);
+    assert.equal(settings.stream.minReplyLength, 4);
+  });
 });
 
 test('非法值回落默认并记进 invalid', () => {
   withEnv({ STREAM_PLAYBACK: 'maybe' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.playback, true, '写错时保持默认开启，不猜');
     assert.ok(
       settings.invalid.some((item) => item.includes('STREAM_PLAYBACK')),
@@ -134,20 +119,20 @@ test('非法值回落默认并记进 invalid', () => {
   });
 
   withEnv({ MIN_REPLY_LENGTH: '0' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.minReplyLength, 8);
     assert.ok(settings.invalid.some((item) => item.includes('MIN_REPLY_LENGTH')));
   });
 
   withEnv({ STREAM_PLAYBACK_TIMEOUT_MS: '-1' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.stream.playbackTimeoutMs, 30000);
     assert.ok(settings.invalid.some((item) => item.includes('STREAM_PLAYBACK_TIMEOUT_MS')));
   });
 });
 
 test('配置文件里写错类型：回落默认并记进 invalid', () => {
-  withConfigFile('stream:\n  playback: "yes"\n', (settings) => {
+  withOverrides('stream:\n  playback: "yes"\n', (settings) => {
     assert.equal(settings.stream.playback, true);
     assert.ok(
       settings.invalid.some((item) => item.includes('stream.playback')),
@@ -168,7 +153,7 @@ test('createConfig 把最短分片送进 ChatBot.init（改一边两处都要生
       OPENAI_MODEL: 'test-model',
     },
     () => {
-      const settings = loadAppSettings('/nonexistent/app.yaml');
+      const settings = loadAppSettings();
       const config = createConfig(settings, {
         info() {},
         warn() {},

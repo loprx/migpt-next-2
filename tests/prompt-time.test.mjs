@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { ChatBot } from '../packages/chat/dist/index.js';
 import { loadAppSettings } from '../packages/server/dist/config.js';
+
+import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
 
 /**
  * 系统提示词里的时间上下文。
@@ -14,7 +13,7 @@ import { loadAppSettings } from '../packages/server/dist/config.js';
  * 对话发生的日期漂移。这里盯三件事：
  *
  * 1. 默认提示词确实带 `{time}`，且真的被替换成东八区时间（含星期）；
- * 2. 部署者自定义的提示词被**原样**发送，不额外追加时间（优先级在配置文件那边）；
+ * 2. 部署者自定义的提示词被**原样**发送，不额外追加时间（优先级在设置页那边）；
  * 3. 引用了不存在的变量名不会把服务搞挂，占位符原样保留。
  */
 
@@ -34,16 +33,9 @@ function withEnv(vars, run) {
   }
 }
 
-/** 让 loadAppSettings 读一份临时配置，避免碰 /etc/migpt 下的真实文件 */
+/** 用一份覆盖 Map 装载，避免环境变量干扰 */
 function withConfig(yaml, run) {
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-prompt-'));
-  const path = join(dir, 'app.yaml');
-  writeFileSync(path, yaml, 'utf8');
-  try {
-    return withEnv({ CONFIG_FILE: path, LOCATION: undefined }, () => run(loadAppSettings()));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  return withEnv({ LOCATION: undefined }, () => run(loadAppSettings(overridesFromYaml(yaml))));
 }
 
 /**

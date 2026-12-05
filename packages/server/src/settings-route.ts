@@ -10,7 +10,7 @@
  * # 每项要回答的四个问题
  *
  * 1. **现在是什么值**：`value`（密钥类不给，只给 `masked`）。
- * 2. **这个值从哪来**：`source` = `env` / `store` / `file` / `default` / `missing`。
+ * 2. **这个值从哪来**：`source` = `env` / `store` / `default` / `missing`。
  *    只报「当前值」是不够的：页面里改过、却被环境变量压住时，用户需要看到究竟是谁
  *    说了算，否则会一直以为自己的保存没生效。
  * 3. **现在能不能改**：`editable` 是结构性判断（这个项设计上归不归页面），
@@ -19,24 +19,23 @@
  * 4. **写坏了没有**：`invalid` + `invalidReason`，这就是 `config.ts` 里 `invalid`
  *    数组的逐项映射——用户能在分组里看到「这一项写错了、已回落默认值」。
  *
- * # 写入：定向更新，绝不整份重写
+ * # 写入：按键更新，不存默认值副本
  *
- * `app.yaml` 是用户也会直接编辑的文件，里面有注释、有顺序、有页面没覆盖的键。整份
- * 重写会把这些抹掉，而且抹得没有提示。所以写入走「读原文 → `parseDocument` → 只改
- * 提交的那几个点分路径 → `toString`」：`yaml` 的 `parseDocument` 保留注释（实测确认），
- * 未提交的键原样留着，设置页与直编因此不会各持一份。
+ * 所有非密钥项都落在设置库的 `config` 表（与密钥同库不同表）。**只写用户提交的那
+ * 几个键**；恢复默认就是删行——不把代码里的默认值复制一份进库，否则以后改代码里的
+ * 默认值，老用户永远停在旧值上。
  *
  * 两个写入目标分开走：
  *
- * - **密钥**落 `settings.db`（`SecretResolver`），**绝不进 `app.yaml`**——配置文件会被
- *   挂成 ConfigMap，谁都能看；
- * - **其余项**落 `app.yaml`，经 `ConfigStore.write()`，于是共用既有那条热加载链路。
+ * - **密钥**落 `settings.db` 的 `secrets` 表（`SecretResolver`）；
+ * - **其余项**落 `settings.db` 的 `config` 表，经 `ConfigStore.writeEntries()`，
+ *   于是共用既有那条热加载链路。
  *
  * # 并发
  *
- * 「读-改-写」会丢别人的改动：用户在直编里改了几行、同时又在页面上点了保存，后写的
- * 那份会把前一份覆盖掉。所以写入前比对 `mtime`，与客户端传来的不一致就返回 409 让
- * 用户刷新。
+ * 「读-改-写」会丢别人的改动：两个页面同时保存，后写的那份会把前一份覆盖掉。所以
+ * 写入前比对配置版本（`config` 表的最大 `updated_at`），与客户端传来的不一致就返回
+ * 409 让用户刷新。
  *
  * # 为什么不在这里做鉴权
  *
@@ -46,10 +45,17 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-import { parseDocument, parse as parseYaml } from 'yaml';
+import {
+  type WordlistClass,
+  builtinWordlist,
+  kMaxWordlistItemLength,
+  kMaxWordlistItems,
+  kWordlistLabels,
+} from '@mi-gpt/openai';
 
 import { normalizeBasePath } from './base-path.js';
 import type { AppSettings } from './config.js';
+import type { ConfigWriteEntry } from './settings/db.js';
 import {
   type SettingField,
   kAllSettingFields,
@@ -86,19 +92,21 @@ function readBody(req: IncomingMessage, limit = 1024 * 256): Promise<string> {
 }
 
 /** 一项当前取值的来源 */
-type ValueSource = 'env' | 'store' | 'file' | 'default' | 'missing';
+type ValueSource = 'env' | 'store' | 'default' | 'missing';
 
 /** 一次「现读」的结果：GET 拿它渲染，POST 写完再读一次拿它回显 */
 export interface SettingsSnapshot {
   /** 当前生效配置（`store.current`） */
   settings: AppSettings;
-  /** 配置文件原文；用来判断「文件里到底有没有这个键」。读不到给空串 */
-  fileContent: string;
+  /** 库里实际存着的覆盖值（点分路径 → 值）；用来判断「这一项配过没有」 */
+  overrides: ReadonlyMap<string, unknown>;
   config: {
-    path: string;
-    source: string;
-    hotReload: boolean;
-    mtime?: string;
+    /** 配置存在哪；本版本恒为 `settings.db` */
+    storage: string;
+    /** 库可用吗；不可用时页面只能读默认值、写不进去 */
+    available: boolean;
+    /** 配置版本，客户端保存时原样带回，用来判「期间被别人改过没有」 */
+    revision: number;
     invalid: string[];
     loaded: boolean;
     error?: string;
@@ -168,8 +176,8 @@ export interface SettingsRouteOptions {
   read(): SettingsSnapshot;
   /** 密钥解析器：掩码与「配没配」只能从这里拿 */
   secrets: SettingsSecretPort;
-  /** 写入配置文本并热加载；不传表示本进程不支持写配置 */
-  writeConfig?(content: string, reason?: string): Promise<SettingsWriteResult>;
+  /** 写入配置键值并热加载；不传表示本进程不支持写配置 */
+  writeConfig?(entries: ConfigWriteEntry[], reason?: string): Promise<SettingsWriteResult>;
   /** 密钥落库之后让引擎用上新凭据；不传表示没有引擎在跑 */
   onSecretsChanged?(): void | Promise<void>;
   /** 鉴权是否通过（生产路径恒为 true，见文件头） */
@@ -183,29 +191,16 @@ function isSecretLike(field: SettingField): boolean {
   return field.type === 'secret' || field.type === 'credential';
 }
 
-/** 把 `app.yaml` 解析成对象；解析不了就当空文件（来源一律显示为默认值） */
-function parseFile(content: string): Record<string, unknown> {
-  if (!content.trim()) return {};
-  try {
-    const parsed: unknown = parseYaml(content);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    return {};
-  }
+/** 词表类：值不在 `AppSettings` 里，由 `@mi-gpt/openai` 的运行时状态承载 */
+function isWordlist(field: SettingField): boolean {
+  return field.type === 'wordlist';
 }
 
-/** 按点分路径判断文件里有没有这个键（`undefined` 与「显式 null」都算没写） */
-function hasAtPath(file: Record<string, unknown>, path: string): boolean {
-  let cursor: unknown = file;
-  for (const key of path.split('.')) {
-    if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) return false;
-    const record = cursor as Record<string, unknown>;
-    if (!(key in record)) return false;
-    cursor = record[key];
-  }
-  return cursor !== undefined && cursor !== null;
+/** 按点分路径判断库里有没有这个键（`undefined` 与「显式 null」都算没写） */
+function hasAtPath(overrides: ReadonlyMap<string, unknown>, path: string): boolean {
+  if (!overrides.has(path)) return false;
+  const value = overrides.get(path);
+  return value !== undefined && value !== null;
 }
 
 /**
@@ -273,6 +268,36 @@ function validateValue(
       }
       return { ok: true, value: raw };
 
+    /**
+     * 词表：逐类校验数量与单条长度，**整项拒绝**而不是截断。
+     *
+     * 报错必须说清「哪一类、实际多少条」：四条列表长得一样，只说「超限了」用户
+     * 不知道该改哪条；静默截断则更糟——他会以为全部保存成功。
+     */
+    case 'wordlist': {
+      if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+        return { ok: false, error: '应为词条列表' };
+      }
+      const words = [...new Set(raw.map((item: string) => item.trim()).filter(Boolean))];
+      const label = kWordlistKeys[field.path]
+        ? kWordlistLabels[kWordlistKeys[field.path] as WordlistClass]
+        : field.label;
+
+      if (words.length > kMaxWordlistItems) {
+        return {
+          ok: false,
+          error: `${label}有 ${words.length} 条，超过上限 ${kMaxWordlistItems} 条：请先删减再保存（不会替你截断）`,
+        };
+      }
+      const tooLong = words.find((item) => item.length > kMaxWordlistItemLength);
+      if (tooLong) {
+        return {
+          ok: false,
+          error: `${label}里「${tooLong.slice(0, 12)}…」有 ${tooLong.length} 字，超过单条上限 ${kMaxWordlistItemLength} 字`,
+        };
+      }
+      return { ok: true, value: words };
+    }
     case 'secret':
     case 'credential':
       if (typeof raw !== 'string') return { ok: false, error: '应为字符串' };
@@ -330,13 +355,44 @@ function lockedReasonOf(
 }
 
 /**
+ * 把库里的一类词表行规整成页面可渲染的值。
+ *
+ * - 没有这个键 → `null`（沿用内置，页面显示默认清单并标注来源为默认）；
+ * - 是数组 → 该数组（`[]` 就是「关闭该类」，前端据此要求显式确认）；
+ * - 是别的东西 → `null` 并把坏值交给 `invalid`（读侧已经会记一条，这里不重复）。
+ *
+ * 绝不把「非数组」当成空数组：那会把一类功能悄悄关掉，而这正是最该避免的失效。
+ */
+function normalizeWordlistPayload(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+/**
+ * 某一类词表的代码内置清单。
+ *
+ * 从 `@mi-gpt/openai` 取，而不是在服务端再抄一份：两份清单迟早会分叉，而症状是
+ * 「页面显示恢复默认、实际生效的却是另一批词」。
+ */
+function wordlistDefaults(path: string): readonly string[] | undefined {
+  const key = kWordlistKeys[path];
+  return key ? builtinWordlist(key) : undefined;
+}
+
+const kWordlistKeys: Record<string, WordlistClass | undefined> = {
+  'wordlists.fresh': 'fresh',
+  'wordlists.local': 'local',
+  'wordlists.location': 'location',
+  'wordlists.facilities': 'facilities',
+};
+
+/**
  * 把快照渲染成页面要的形状。
  *
  * GET 直接回它，POST 写完再算一次回它——于是「保存后页面显示的就是刚写进去的」
  * 不需要前端自己拼，也不需要它猜来源变成了什么。
  */
 function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot) {
-  const file = parseFile(snapshot.fileContent);
   const invalid = snapshot.config.invalid ?? [];
   const gateOpen = !!snapshot.settings.apiToken;
 
@@ -349,8 +405,8 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
       source = described?.source ?? 'missing';
     } else if (fromEnv) {
       source = 'env';
-    } else if (hasAtPath(file, field.configPath ?? field.path)) {
-      source = 'file';
+    } else if (hasAtPath(snapshot.overrides, field.configPath ?? field.path)) {
+      source = 'store';
     } else {
       source = 'default';
     }
@@ -358,10 +414,28 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
     const lockedReason = lockedReasonOf(field, { fromEnv, gateOpen });
     const invalidReason = matchInvalid(field, invalid);
 
+    /**
+     * 词表的值从库里的原始行取，不走 `readAtPath(settings, …)`：
+     * 词表不是 `AppSettings` 字段，`readAtPath` 读到的永远是 `undefined`，
+     * 页面会显示成「一条都没有」，与真正生效的内置清单对不上。
+     *
+     * `value: null` 表示「库里没有这一类」（= 沿用内置）；`[]` 表示显式关闭。
+     * 这两种状态前端要分开渲染，所以不能用「空数组」兼表两者。
+     */
+    const wordlistValue = isWordlist(field)
+      ? normalizeWordlistPayload(snapshot.overrides.get(field.path))
+      : undefined;
+
     return {
       ...field,
       // 密钥类不回当前值：能登录控制台不等于能拿走所有 Key
-      value: isSecretLike(field) ? null : (readAtPath(snapshot.settings, field.path) ?? null),
+      value: isSecretLike(field)
+        ? null
+        : isWordlist(field)
+          ? wordlistValue
+          : (readAtPath(snapshot.settings, field.path) ?? null),
+      /** 词表类：代码内置清单，页面用它回填与「改为默认」 */
+      defaults: isWordlist(field) ? wordlistDefaults(field.path) : undefined,
       masked: field.type === 'secret' ? described?.masked : undefined,
       configured: described?.configured,
       inStore: described?.inStore,
@@ -383,11 +457,11 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
     /** 全局无效项：也包含无法归到任何字段上的那些（例如根节点写坏） */
     invalid,
     config: {
-      path: snapshot.config.path,
-      source: snapshot.config.source,
-      hotReload: snapshot.config.hotReload,
+      storage: snapshot.config.storage,
+      /** 库不可用时页面必须说明「改不了，只能改环境变量」 */
+      available: snapshot.config.available,
       /** 客户端保存时要原样带回来，用来判断「期间被别人改过没有」 */
-      mtime: snapshot.config.mtime,
+      revision: snapshot.config.revision,
       loaded: snapshot.config.loaded,
       error: snapshot.config.error ?? null,
     },
@@ -413,16 +487,16 @@ interface ItemResult {
   error?: string;
 }
 
-/** 一项要写入的东西：改文件 / 改库 */
+/** 一项要写入的东西：改库里的 config 表 / 改密钥表 */
 interface PlannedWrite {
   field: SettingField;
   /** 密钥：环境变量名 */
   secretName?: string;
   /** 密钥值（空串表示删除库内值） */
   secretValue?: string;
-  /** 配置：文件键路径 */
+  /** 配置：库里 `config` 表的键（与 `config.ts` reader 取值的路径逐字一致） */
   configPath?: string;
-  /** 配置值；`undefined` 且 `remove` 为真表示删键 */
+  /** 配置值；`undefined` 表示删键 */
   value?: unknown;
   remove?: boolean;
 }
@@ -532,54 +606,39 @@ async function applyWrite(
   let reloaded: SettingsWriteResult | undefined;
 
   if (configWrites.length > 0) {
-    if (!options.writeConfig || !snapshot.config.hotReload) {
+    if (!options.writeConfig) {
       return {
         status: 409,
         body: {
           ok: false,
           results,
-          error: `当前配置来自 ${snapshot.config.source}，不支持通过接口改写；请设 CONFIG_FILE 指向持久卷上的文件`,
+          error: '当前进程不支持通过接口写配置（设置库不可用）；请改用环境变量。',
         },
       };
     }
-    // 并发保护：客户端看到的 mtime 与现在不一致，说明别人（多半是直编）改过了
-    const clientMtime = typeof body.mtime === 'string' ? body.mtime : undefined;
-    if (clientMtime !== snapshot.config.mtime) {
+    // 并发保护：客户端看到的版本与库里现在的不一致，说明期间有别人写过
+    const clientRevision = typeof body.revision === 'number' ? body.revision : undefined;
+    if (clientRevision !== snapshot.config.revision) {
       return {
         status: 409,
         body: {
           ok: false,
           results,
           conflict: true,
-          mtime: snapshot.config.mtime,
-          error:
-            '配置文件在此期间被改动过（可能是直接编辑）：请刷新确认最新值后再保存，否则会覆盖掉别人的改动。',
+          revision: snapshot.config.revision,
+          error: '设置在此期间被改动过（可能来自另一个页面或密钥改动）：请刷新确认最新值后再保存。',
         },
       };
     }
 
-    const doc = parseDocument(snapshot.fileContent || '');
-    // 原文语法坏时不往上叠写入：会拿一份半懂的树覆盖掉用户手里那份还能跑的配置
-    if (doc.errors.length > 0) {
-      const first = doc.errors[0];
-      return {
-        status: 409,
-        body: {
-          ok: false,
-          results,
-          error: `配置文件当前无法解析（${first?.message ?? '未知错误'}），先从直编入口修好再改设置。`,
-        },
-      };
-    }
-
-    for (const item of configWrites) {
-      const keys = (item.configPath as string).split('.');
-      if (item.remove) doc.deleteIn(keys);
-      else doc.setIn(keys, item.value);
-    }
+    const entries: ConfigWriteEntry[] = configWrites.map((item) =>
+      item.remove
+        ? { path: item.configPath as string, value: undefined }
+        : { path: item.configPath as string, value: item.value },
+    );
 
     try {
-      reloaded = await options.writeConfig(doc.toString(), 'settings');
+      reloaded = await options.writeConfig(entries, 'settings');
     } catch (error) {
       const status = (error as { status?: number }).status ?? 500;
       return {
@@ -589,15 +648,15 @@ async function applyWrite(
     }
 
     /**
-     * 三种结局要分开（与 `POST /config` 同一套判据）：
+     * 两种结局要分开：
      *
-     * - 内容没变（`changed === false`）：200。用户提交了与现有值相同的值不是错误，
-     *   报错只会让他以为保存失败、反复重试。注意此时 `applied` 也是 false——
-     *   `reload()` 在内容没变时提前返回，所以**不能**只看 `applied`。
      * - 写进去并被采纳（`applied === true`）：200。
      * - 写进去了但没被采纳（解析失败）：422，保留的是上一份好的配置。
+     *
+     * `changed === false` 不再可能触发这里：写接口一律 `force: true` 重载，
+     * 提交与现有值相同的值也算一次成功保存（不是错误）。
      */
-    if (!reloaded.applied && (reloaded.changed || reloaded.error)) {
+    if (!reloaded.applied) {
       return {
         status: 422,
         body: {

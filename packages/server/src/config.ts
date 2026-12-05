@@ -1,13 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 
 import { playStream } from '@mi-gpt/engine/playback';
 import { type MiGPTConfig, MiService } from '@mi-gpt/next';
 import { OpenAI, detectDeviceQuery } from '@mi-gpt/openai';
 import type { ToolCallRecord } from '@mi-gpt/openai/tools/types';
 import type { LogSettings } from '@mi-gpt/utils/log';
-import { parse as parseYaml } from 'yaml';
 
 import { normalizeBasePath } from './base-path.js';
 import { type ComposedMemoryPort, createMemoryPort } from './memory/port.js';
@@ -32,14 +29,15 @@ export function isXiaoAIAnswerFailure(text: string) {
  *
  * 1. 环境变量 —— 仍然压过一切，是**逃生口**：库文件坏了、页面进不去时改环境变量
  *    重启就能把服务拉回来；
- * 2. 配置文件 `CONFIG_FILE`（默认 `/etc/migpt/app.yaml`，由 ConfigMap 挂载）；
+ * 2. 设置库 `/data/settings.db` 的 `config` 表（设置页写入）；
  * 3. 本文件的默认值。
  *
- * 密钥不在这三层里：它们走 `SecretResolver`（环境变量 > `/data/settings.db`），
- * 所以 `AppSettings` 里能出现的密钥字段只有一个「解析后的当前值」，而配置文件
- * 里永远不含凭据——ConfigMap 因此仍可公开查看、随手编辑。
+ * 不再有任何配置文件：这一层在 `move-config-into-settings-store` 里整体删除。
+ * 默认值仍然全部写在下面 `reader.*` 的第三个参数上，页面回退与降级取的是同一份。
+ *
+ * 密钥不在这三层里：它们走 `SecretResolver`（环境变量 > `settings.db` 的 `secrets`
+ * 表）。与配置同库不同表，所以备份一个文件就够，代价是配置也要按密钥对待。
  */
-export const kDefaultConfigFile = '/etc/migpt/app.yaml';
 
 /** 环境变量名（空字符串表示这一项不允许用环境变量覆盖） */
 const kEnv = {
@@ -58,7 +56,6 @@ const kEnv = {
   webSearchStrategy: 'WEB_SEARCH_STRATEGY',
   webSearchProvider: 'WEB_SEARCH_PROVIDER',
   webSearchNotice: 'WEB_SEARCH_NOTICE',
-  webSearchRules: 'WEB_SEARCH_RULES_FILE',
   webSearchEndpoint: 'WEB_SEARCH_ENDPOINT',
   webSearchLimit: 'WEB_SEARCH_LIMIT',
   webSearchTimeout: 'WEB_SEARCH_TIMEOUT_MS',
@@ -139,40 +136,23 @@ function envBool(name: string, fallback: boolean, invalid?: (message: string) =>
 }
 
 /**
- * 配置文件的读取状态。
+ * 配置的装载状态。
  *
- * `error` 只用来告诉用户「你挂了这个文件但读不出来」，不阻止启动：
- * 服务照常用默认值跑起来、/health 里能看到问题，比反复崩重启好排查。
+ * `error` 只用来告诉用户「存储里有东西读不出来」，不阻止启动：服务照常用默认值
+ * 跑起来、/health 里能看到问题，比反复崩重启好排查。
  */
 export interface ConfigFileState {
+  /** 配置存在哪；不再有文件路径，保留字段是为了页面与 `/health` 有统一的形状 */
   path?: string;
   loaded: boolean;
   error?: string;
   /**
-   * 只用于提示：默认路径读不到、但同目录还躺着一份旧的 `app.json`。
+   * 只用于提示：持久卷上还躺着旧版本的 `/data/app.yaml`。
    *
-   * 本版本只认 YAML，绝不读它；记下来只是为了让「升级后配置静默失效」变成一条
-   * 看得见的告警——否则用户只会看到 loaded=false，不知道是文件名没跟着改。
+   * 本版本绝不读它；记下来只是为了让「升级后配置静默失效」变成一条看得见的告警
+   * ——否则用户只会看到页面上一片默认值，不知道旧文件已经不起作用了。
    */
   legacyFile?: string;
-}
-
-type PlainObject = Record<string, unknown>;
-
-function isPlainObject(value: unknown): value is PlainObject {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-/**
- * 默认路径读不到时，看一眼同目录是否还留着旧的 JSON 配置文件。
- *
- * 只做存在性判断，**绝不读取内容**：本版本只认 YAML。返回值仅用于打一条告警，
- * 让「升级后忘了改 ConfigMap 键名」这种静默失效变成看得见的问题。
- */
-function findLegacyJson(configPath: string): string | undefined {
-  const legacy = join(dirname(configPath), 'app.json');
-  if (legacy === configPath) return undefined;
-  return existsSync(legacy) ? legacy : undefined;
 }
 
 /**
@@ -199,22 +179,15 @@ function clampRequestsMaxRows(value: number, reader: { invalid: string[] }): num
 }
 
 /**
- * 按点分路径读配置文件里的值，同时把类型/取值不对的项记进 `invalid`。
+ * 按点分路径读设置库里的覆盖值，同时把类型/取值不对的项记进 `invalid`。
  *
  * 用显式读取而不是「深合并整个对象」，是为了每个字段都有类型校验和明确的环境
- * 变量覆盖点；未知键会被忽略，ConfigMap 里留 `_comment` 之类的注释键不会报错。
+ * 变量覆盖点；库里没有的键就取默认值，未知键被忽略。
  */
-function createReader(file: PlainObject) {
+function createReader(overrides: ReadonlyMap<string, unknown>) {
   const invalid: string[] = [];
 
-  const at = (path: string): unknown => {
-    let cursor: unknown = file;
-    for (const key of path.split('.')) {
-      if (!isPlainObject(cursor)) return undefined;
-      cursor = cursor[key];
-    }
-    return cursor;
-  };
+  const at = (path: string): unknown => overrides.get(path);
 
   const fail = (label: string, expected: string, actual: unknown) => {
     invalid.push(`${label} 应为${expected}，实际是 ${JSON.stringify(actual)}`);
@@ -341,7 +314,6 @@ export interface AppSettings {
       strategy: 'auto' | 'hybrid' | 'rule' | 'tools';
       provider: 'exa' | 'local' | 'responses';
       notice: string;
-      rulesFile: string;
       exa: { limit: number; timeout: number; maxSnippetLength: number };
       localSearch: { endpoint: string; limit: number; timeout: number };
     };
@@ -559,7 +531,13 @@ export interface AppSettings {
  */
 const kDefaultPromptSystem =
   '你是一个智能助手，请用简洁的语言回答用户的问题，每次回答控制在150字以内。当前的日期、星期与时间是：{time}。';
-const kDefaultSearchNotice = '我去搜索一下，请稍等。';
+/**
+ * 联网搜索前的提示语。
+ *
+ * 取值照抄线上种子文件里的那句（不是更长的「我去搜索一下，请稍等。」）：配置默认值
+ * 变成「新装实例实际听到的那句」，升级时用户的听感才不变。
+ */
+const kDefaultSearchNotice = '我搜索一下';
 /** 查地图前的提示语；和搜索分开，因为两件事的等待时长和预期不同 */
 const kDefaultAmapNotice = '我查一下地图，请稍等。';
 /**
@@ -583,18 +561,6 @@ const kDefaultMarketSuggestEndpoint = 'https://suggest3.sinajs.cn/suggest/';
  */
 const kDefaultMarketReferer = 'https://finance.sina.com.cn';
 /**
- * 意图判定声明文件的默认路径。
- *
- * 默认是**空字符串**：规则本来就写在代码里（`@mi-gpt/openai` 的
- * `src/intent.yaml`，构建时内联进产物），不需要运行时再去磁盘上找一个
- * 不存在的文件，也就不会每次启动都刷一条「文件读不到」的告警。
- *
- * 只有想「不改镜像就调词表」时才需要外部文件：设 `WEB_SEARCH_RULES_FILE`
- * 或在配置文件里写 `openai.webSearch.rulesFile`，它优先于内置规则。
- */
-const kDefaultRulesFile = '';
-
-/**
  * 把「用户在哪个地区」拼进系统提示词。
  *
  * 搜索能拿到本地资料，但一次搜索回来常常混着好几个城市的结果（实测搜「今天
@@ -606,47 +572,21 @@ function kLocationPrompt(location: string) {
 }
 
 /**
- * 读配置文件并和环境变量合成最终设置。
+ * 用设置库里的覆盖值与环境变量合成最终设置。
  *
- * 配置文件不存在不算错误（本地开发就没有这个文件，直接走默认值 + 环境变量）；
- * 显式给了 `CONFIG_FILE` 却读不到、或 YAML 写坏了，才算配置问题。
+ * 三层，优先级从高到低：环境变量 → 设置库 → 本文件里的默认值。
  *
- * `filePath` 用于读运行期配置（持久卷上那份）：传了就按它读，且读不到算错误——
- * 调用方明确要求读这个文件，静默回落默认值会让「配置没生效」变得无从查起。
- * 不传时行为与从前完全一致：`CONFIG_FILE` > 默认路径，路径不存在不算错。
+ * `overrides` 由调用方从设置库读出（`settings/db.ts` 的 `readConfigRows`）；
+ * 不传就是「一项都没改过」，全部取默认值——空卷、无任何环境变量的首次启动走的
+ * 就是这条路，必须能完整跑起来。
  */
-export function loadAppSettings(filePath?: string): AppSettings {
-  const explicitPath = env('CONFIG_FILE');
-  const path = filePath ?? explicitPath ?? kDefaultConfigFile;
-  // 运行期配置是「点名要读的文件」，读不到必须报错；默认路径读不到是正常情况
-  const mustExist = filePath !== undefined || explicitPath !== undefined;
+export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Map()): AppSettings {
+  const configFile: ConfigFileState = {
+    path: 'settings.db',
+    loaded: true,
+  };
 
-  let file: PlainObject = {};
-  const configFile: ConfigFileState = { path, loaded: false };
-
-  try {
-    const raw = readFileSync(path, 'utf8');
-    const parsed: unknown = parseYaml(raw);
-    if (!isPlainObject(parsed)) {
-      configFile.error = '根节点必须是 YAML 映射';
-    } else {
-      file = parsed;
-      configFile.loaded = true;
-    }
-  } catch (error) {
-    const { code, message } = error as NodeJS.ErrnoException;
-    if (code === 'ENOENT') {
-      // 没挂配置文件是正常情况（本地开发就是这样），只有当用户显式指定了路径才算错
-      if (mustExist) configFile.error = `CONFIG_FILE 指向的文件不存在：${path}`;
-      // 不管是默认路径还是显式指定，都看一眼同目录是否还留着旧的 app.json：
-      // 硬切换最常见的故障就是文件名没跟着改，只提示、绝不读取
-      configFile.legacyFile = findLegacyJson(path);
-    } else {
-      configFile.error = `无法解析配置文件 ${path}：${message}`;
-    }
-  }
-
-  const reader = createReader(file);
+  const reader = createReader(overrides);
   /**
    * 密钥一律经解析器取：环境变量 > `/data/settings.db` > 空串。
    *
@@ -691,7 +631,7 @@ export function loadAppSettings(filePath?: string): AppSettings {
       enableProxy: reader.boolean(kEnv.openaiProxy, 'openai.enableProxy', false),
       timeoutMs: reader.number(kEnv.openaiTimeout, 'openai.timeoutMs', 60000, 1),
       webSearch: {
-        enabled: reader.boolean(kEnv.webSearchEnabled, 'openai.webSearch.enabled', false),
+        enabled: reader.boolean(kEnv.webSearchEnabled, 'openai.webSearch.enabled', true),
         strategy: reader.oneOf<'auto' | 'hybrid' | 'rule' | 'tools'>(
           kEnv.webSearchStrategy,
           'openai.webSearch.strategy',
@@ -710,7 +650,6 @@ export function loadAppSettings(filePath?: string): AppSettings {
           'openai.webSearch.notice',
           kDefaultSearchNotice,
         ),
-        rulesFile: reader.string('', 'openai.webSearch.rulesFile', kDefaultRulesFile),
         exa: {
           limit: reader.number(kEnv.exaLimit, 'openai.webSearch.exa.limit', 4, 1),
           timeout: reader.number(kEnv.exaTimeout, 'openai.webSearch.exa.timeoutMs', 10000, 1),
@@ -738,7 +677,7 @@ export function loadAppSettings(filePath?: string): AppSettings {
       },
       // 高德地点搜索：默认关闭；Key 走解析链（环境变量 > 密钥库），绝不进配置文件
       amap: {
-        enabled: reader.boolean(kEnv.amapEnabled, 'openai.amap.enabled', false),
+        enabled: reader.boolean(kEnv.amapEnabled, 'openai.amap.enabled', true),
         apiKey: secrets.get(kEnv.amapApiKey),
         // 高德坐标系（GCJ-02）的 `经度,纬度`；没配就让工具追问，不拿模型坐标兜底
         deviceLocation: reader.string(kEnv.amapDeviceLocation, 'openai.amap.deviceLocation', ''),
@@ -754,7 +693,7 @@ export function loadAppSettings(filePath?: string): AppSettings {
       },
       // 实时行情：默认关闭，不需要任何 Key（接口公开），所以全部字段都能进配置文件
       market: {
-        enabled: reader.boolean(kEnv.marketEnabled, 'openai.market.enabled', false),
+        enabled: reader.boolean(kEnv.marketEnabled, 'openai.market.enabled', true),
         quoteEndpoint: reader.string(
           kEnv.marketQuoteEndpoint,
           'openai.market.quoteEndpoint',
@@ -924,13 +863,6 @@ export function loadAppSettings(filePath?: string): AppSettings {
     configFile,
     invalid: reader.invalid,
   };
-
-  // `WEB_SEARCH_RULES_FILE` 要允许「显式关掉」：设成空字符串表示不读外部规则文件，
-  // 这与「没设置、用默认路径」是两件事，所以单独处理。
-  const rulesFromEnv = process.env[kEnv.webSearchRules];
-  if (rulesFromEnv !== undefined) {
-    settings.openai.webSearch.rulesFile = rulesFromEnv.trim();
-  }
 
   return settings;
 }
@@ -1176,8 +1108,6 @@ export function createConfig(
         // 联网方式：exa（Exa 搜索 API，最稳）/ local（抓必应页面）/ responses（服务商自带）
         // 默认 local；配置了 EXA_API_KEY 就自动优先用 exa。
         provider: webSearch.provider,
-        // 外部规则文件：挂载一份 JSON 到容器里并指向它，改关键词就不用重建镜像。
-        rulesFile: webSearch.rulesFile,
         // 本地型问题（天气、限行、油价…）的搜索词会补上这个地名，
         // 否则「今天天气」搜回来的是随机某个城市的结果。
         location,

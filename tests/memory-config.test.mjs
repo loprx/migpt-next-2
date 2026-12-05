@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { loadAppSettings } from '../packages/server/dist/config.js';
+
+import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
 
 /**
  * 记忆层的配置项（tasks 1.6）。
@@ -16,26 +15,18 @@ import { loadAppSettings } from '../packages/server/dist/config.js';
 
 const kMemoryEnv = ['MEMORY_ENABLED', 'MEMORY_DIR', 'MEMORY_TTL_SECONDS', 'MEMORY_MAX_TURNS'];
 
-/** 在临时目录里放一份 YAML 并清掉干扰判定的环境变量 */
+/** 把一段 YAML 当作设置库覆盖装载，并清掉干扰判定的环境变量 */
 function withConfig(yaml, run) {
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-memcfg-'));
-  const path = join(dir, 'app.yaml');
-  writeFileSync(path, yaml, 'utf8');
-
-  const touched = ['CONFIG_FILE', ...kMemoryEnv];
-  const saved = new Map(touched.map((name) => [name, process.env[name]]));
-  process.env.CONFIG_FILE = path;
+  const saved = new Map(kMemoryEnv.map((name) => [name, process.env[name]]));
   for (const name of kMemoryEnv) delete process.env[name];
-
+  const overrides = overridesFromYaml(yaml);
   try {
-    return run(loadAppSettings(), path);
+    return run(loadAppSettings(overrides), overrides);
   } finally {
-    for (const name of kMemoryEnv) delete process.env[name];
     for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -104,7 +95,7 @@ test('环境变量覆盖：MEMORY_* 全部生效', () => {
   );
 });
 
-test('配置文件也能改，且环境变量优先级更高', () => {
+test('设置库也能改，且环境变量优先级更高', () => {
   withConfig(
     `memory:
   enabled: false

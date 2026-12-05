@@ -1,7 +1,4 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { loadAppSettings } from '../packages/server/dist/config.js';
@@ -21,7 +18,6 @@ import { StreamResponse } from '../packages/stream/dist/index.js';
  */
 
 const kTouched = [
-  'CONFIG_FILE',
   'MI_USER_ID',
   'MI_PASSWORD',
   'MI_DID',
@@ -58,7 +54,7 @@ const kLogger = { info() {}, warn() {}, error() {}, debug() {} };
 
 function withMessageEnv(vars, run) {
   return withEnv(vars, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     const config = createConfig(settings, kLogger);
     return run(config, settings);
   });

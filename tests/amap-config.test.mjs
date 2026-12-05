@@ -42,13 +42,14 @@ function withEnv(vars, run) {
   }
 }
 
-// ── 1.1 默认关闭、Key 只从环境变量来 ─────────────────────────────────────
+// ── 1.1 默认开启、Key 只从环境变量来 ─────────────────────────────────────
 
-test('旧配置：没写 amap 时默认关闭，也没有 Key', () => {
+test('新装实例：amap 默认开启，但没有 Key', () => {
   clearAmapEnv();
   const settings = loadAppSettings();
 
-  assert.equal(settings.openai.amap.enabled, false, '默认必须关闭，老部署行为不变');
+  // 默认值照抄线上种子文件：配置搬进设置库后，新装实例的听感应与升级前一致
+  assert.equal(settings.openai.amap.enabled, true, '默认开启，与线上种子一致');
   assert.equal(settings.openai.amap.apiKey, '', '没配 Key 就是空串');
   assert.equal(settings.openai.amap.deviceLocation, '');
   assert.equal(settings.openai.amap.timeout, 8000);
@@ -100,6 +101,8 @@ function availableNames({ webSearch, amap }) {
   const ctx = {
     webSearch: { enabled: webSearch },
     amap: { enabled: amap, apiKey: amap ? 'test-key' : '' },
+    // 本文件只关心搜索与地点两类工具；行情默认开着，关掉它免得混进断言
+    market: { enabled: false },
     location: '合肥',
   };
   return getAvailableTools(ctx).map((tool) => tool.name);
@@ -138,6 +141,7 @@ test('可用集合：写了 enabled 但没有 Key，地点工具仍然不可用'
   const ctx = {
     webSearch: { enabled: false },
     amap: { enabled: true, apiKey: '' },
+    market: { enabled: false },
     location: '合肥',
   };
   assert.deepEqual(

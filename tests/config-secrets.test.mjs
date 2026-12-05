@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -37,7 +37,6 @@ const kTouched = [
   'AMAP_API_KEY',
   'API_TOKEN',
   'SETTINGS_DB_FILE',
-  'CONFIG_FILE',
   'MI_PASS_TOKEN',
   'MI_USER_ID',
   'MI_PASSWORD',
@@ -77,7 +76,7 @@ function withStore(vars, run) {
 
 test('1.3 只在密钥库里设值时，apiToken 与 amap.apiKey 能被读到', () => {
   withStore({ API_TOKEN: 'store-token-1234', AMAP_API_KEY: 'store-amap-5678' }, () => {
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.apiToken, 'store-token-1234', '库里的登录凭据要生效');
     assert.equal(settings.openai.amap.apiKey, 'store-amap-5678', '库里的高德 Key 要生效');
   });
@@ -87,23 +86,23 @@ test('1.3 两边都有时环境变量赢', () => {
   withStore({ API_TOKEN: 'store-token-1234', AMAP_API_KEY: 'store-amap-5678' }, () => {
     process.env.API_TOKEN = 'env-token-abcd';
     process.env.AMAP_API_KEY = 'env-amap-efgh';
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     assert.equal(settings.apiToken, 'env-token-abcd');
     assert.equal(settings.openai.amap.apiKey, 'env-amap-efgh');
   });
 });
 
-test('1.3 配置文件里写 Key 仍然不生效（凭据不进 ConfigMap）', () => {
-  withStore({}, ({ dir }) => {
-    const path = join(dir, 'app.yaml');
-    writeFileSync(
-      path,
-      'openai:\n  amap:\n    enabled: true\n    apiKey: should-not-be-used\n',
-      'utf8',
+test('1.3 设置库里写 Key 仍然不生效（凭据只认密钥表与环境变量）', () => {
+  withStore({}, () => {
+    // 行为配置表里塞一个 Key：读取器只按登记过的键取值，凭据类不走覆盖层
+    const settings = loadAppSettings(
+      new Map([
+        ['openai.amap.enabled', true],
+        ['openai.amap.apiKey', 'should-not-be-used'],
+      ]),
     );
-    const settings = loadAppSettings(path);
     assert.equal(settings.openai.amap.enabled, true, '开关是配置项');
-    assert.equal(settings.openai.amap.apiKey, '', 'Key 不认配置文件');
+    assert.equal(settings.openai.amap.apiKey, '', 'Key 不认行为配置');
   });
 });
 
@@ -121,7 +120,7 @@ test('1.3 createConfig 认库里的模型三件套', () => {
       // 模型名不是密钥，不进密钥库——它是行为配置项
       process.env.OPENAI_MODEL = 'store-model';
 
-      const settings = loadAppSettings('/nonexistent/app.yaml');
+      const settings = loadAppSettings();
       const config = createConfig(settings, { info: () => {}, warn: () => {} });
       assert.equal(config.openai.apiKey, 'sk-store-key-0001');
       assert.equal(config.openai.baseURL, 'https://store.example.com/v1');
@@ -143,7 +142,7 @@ test('1.3 createConfig 认库里的 EXA_API_KEY，并据此默认优先 exa', ()
       process.env.MI_DID = 'did-1';
       process.env.OPENAI_MODEL = 'store-model';
 
-      const settings = loadAppSettings('/nonexistent/app.yaml');
+      const settings = loadAppSettings();
       // 只配了 Exa 的 Key、没显式指定 provider：应当自动选 exa
       assert.equal(settings.openai.webSearch.provider, 'exa');
 
@@ -202,7 +201,7 @@ test('1.4 来源标注：env / store / 缺失 三种都要标对', () => {
   );
 });
 
-test('1.5 密钥不外泄：/health 的凭据段、磁盘配置与日志都不含明文', () => {
+test('1.5 密钥不外泄：/health 的凭据段、设置页的掩码与日志都不含明文', () => {
   withStore(
     {
       OPENAI_API_KEY: 'sk-super-secret-0001',
@@ -211,13 +210,8 @@ test('1.5 密钥不外泄：/health 的凭据段、磁盘配置与日志都不�
       EXA_API_KEY: 'exa-super-secret-0003',
       API_TOKEN: 'token-super-secret-0004',
     },
-    ({ dir }) => {
-      // 配置文件的内容也是可以被 /config 读出去的，确认它不含任何明文
-      const path = join(dir, 'app.yaml');
-      writeFileSync(path, 'prompt:\n  system: 你好\n', 'utf8');
-      process.env.CONFIG_FILE = path;
-
-      loadAppSettings(path);
+    () => {
+      loadAppSettings();
 
       // /health 的那一段只含来源，不含掩码更不含明文
       const health = JSON.stringify(describeSecretSources());
@@ -228,9 +222,6 @@ test('1.5 密钥不外泄：/health 的凭据段、磁盘配置与日志都不�
       const described = JSON.stringify(describeSecrets());
       assert.equal(described.includes('super-secret'), false, '掩码列表里出现了明文');
       assert.ok(described.includes('••••'), '设置页那段应当带掩码');
-
-      // 磁盘上的配置文件本身绝不含密钥
-      assert.equal(readFileSync(path, 'utf8').includes('super-secret'), false);
     },
   );
 });
@@ -245,14 +236,14 @@ test('1.5 日志桩捕获的输出里不含明文', () => {
 
     // 缺小米凭据时 createConfig 会抛错：错误消息里绝不能拼进 Key
     try {
-      createConfig(loadAppSettings('/nonexistent/app.yaml'), log);
+      createConfig(loadAppSettings(), log);
       assert.fail('缺凭据时应当抛错');
     } catch (error) {
       assert.equal(String(error.message).includes('super-secret'), false);
     }
 
     // 读设置的过程本身打日志也不能带上取值
-    loadAppSettings('/nonexistent/app.yaml');
+    loadAppSettings();
     describeSecrets();
     assert.equal(lines.join('\n').includes('super-secret'), false);
   });

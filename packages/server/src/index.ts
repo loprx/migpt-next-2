@@ -4,8 +4,9 @@ import { type IncomingMessage, type ServerResponse, createServer } from 'node:ht
 import type { IMessage } from '@mi-gpt/chat';
 import { MiGPT, MiService } from '@mi-gpt/next';
 import {
+  type WordlistsDescription,
+  applyWordlistOverrides,
   describeToolStates,
-  describeWordlists,
   findRegisteredTool,
   isToolDisabled,
   setToolEnvView,
@@ -34,7 +35,7 @@ import {
   createRequestStore,
   createRequestTrace,
 } from './requests.js';
-import { ConfigStore, ensureSeeded } from './runtime.js';
+import { ConfigStore } from './runtime.js';
 import { handleSessions } from './sessions-route.js';
 import { type Sessions, createSessions } from './sessions.js';
 import { handleSettings } from './settings-route.js';
@@ -64,9 +65,64 @@ const state = {
    * `clientCredentialFingerprint`。
    */
   credentialsFingerprint: '',
+  /**
+   * 当前生效的四类词表来源与条数。
+   *
+   * 由 `syncWordlists` 维护，`/health` 直接读它。不每次现调 `describeWordlists()`：
+   * 那个函数只看得到模块状态，而「词表到底有没有被应用过」取决于回调是否跑过，
+   * 用状态字段能把「还没装配」与「装配后是默认」区分开。
+   */
+  wordlists: undefined as WordlistsDescription | undefined,
   startedAt: Date.now(),
   messagesHandled: 0,
 };
+
+/**
+ * 从设置库覆盖值里取一类词表。
+ *
+ * 只做类型收窄，**不做默认值**：缺键返回 `undefined`（= 沿用内置），空数组
+ * 原样返回（= 关闭该类）。这两种状态在 `applyWordlistOverrides` 里分得很开，
+ * 在这里合并掉就等于把「关闭」又变回「默认」。
+ */
+function readWordlist(overrides: ReadonlyMap<string, unknown>, path: string) {
+  const value = overrides.get(path);
+  if (value === undefined) return undefined;
+  // 非数组原样透传：`applyWordlistOverrides` 会记一条「应为字符串数组」并按内置处理。
+  // 在这里静默丢掉，库被别的东西写坏时就没有任何声音了。
+  return value as readonly string[];
+}
+
+/**
+ * 把设置库里的四类词表覆盖应用到运行中。
+ *
+ * 启动与每次热加载共用一个函数：两条路径的装配方式若不同，「页面保存后重启
+ * 变回默认」这类故障迟早出现。词表不在 `AppSettings` 里（design 决策 5），
+ * 唯一来源是库里的原始行，所以入参是 `overrides` 而不是 `settings`。
+ *
+ * 不抛错：配置坏了最坏是某类回到内置清单，不能让问答整体不可用。
+ */
+function syncWordlists(overrides: ReadonlyMap<string, unknown>) {
+  try {
+    const { description, errors } = applyWordlistOverrides({
+      fresh: readWordlist(overrides, 'wordlists.fresh'),
+      local: readWordlist(overrides, 'wordlists.local'),
+      location: readWordlist(overrides, 'wordlists.location'),
+      facilities: readWordlist(overrides, 'wordlists.facilities'),
+    });
+    log.info('意图判定词表已应用', {
+      source: description.source === 'settings' ? 'settings.db（页面配置）' : 'intent.yaml（内置）',
+      fresh: `${description.fresh.count}(${description.fresh.source})`,
+      local: `${description.local.count}(${description.local.source})`,
+      location: `${description.location.count}(${description.location.source})`,
+      facilities: `${description.facilities.count}(${description.facilities.source})`,
+    });
+    for (const error of errors) log.warn('词表覆盖值无效，该类已按内置处理', { error });
+    state.wordlists = description;
+  } catch (error) {
+    // 装配失败不能把在跑的问答弄坏：保留上一份生效词表，把原因打出来
+    log.error('词表覆盖无法应用，继续用上一份生效值', { err: error });
+  }
+}
 
 function json(res: ServerResponse, status: number, body: unknown) {
   const payload = JSON.stringify(body);
@@ -325,26 +381,25 @@ async function handler(
        * 需要掩码的地方是设置接口，那里过一次鉴权。
        */
       credentialSources: describeSecretSources(),
-      // 配置文件的状态：没挂是正常的，写错了要能看见
+      // 配置存储的状态：库可用吗、改过几次、有没有旧版本遗留文件
       configFile: settings.configFile,
-      // 运行期配置：在哪份文件上、能不能热更新、改过几次
       runtimeConfig: {
-        path: described.path,
-        source: described.source,
-        hotReload: described.hotReload,
-        mtime: described.mtime,
+        storage: described.storage,
+        available: described.available,
+        revision: described.revision,
         reloads: described.reloads,
         lastReloadAt: described.lastReloadAt,
         lastReason: described.lastReason,
         error: described.error,
+        legacyFiles: described.legacyFiles,
       },
       invalidConfig: state.invalid,
       log: logConfig(),
       // 地区影响提示词和搜索词，配错了不容易发现，直接列出来
       location: settings.profile.location || '(未配置)',
-      // 词表来源与实际条数：只改挂载点没改环境变量（或反过来）时，这里会
-      // 立刻显示 source=builtin，不用去翻启动日志
-      wordlists: describeWordlists(),
+      // 词表来源与实际条数：按类给出「默认 / 页面配置」，只改了一类时另外三类
+      // 仍然显示默认——这正是「保存成功但没生效」要一眼看出来的地方
+      wordlists: state.wordlists ?? { source: 'builtin', total: 0 },
       // 工具清单：来源、能不能热更新、改过几次、有几条可用。
       // 只加这一段，上面的键一个都不动（spec: 既有字段逐字不变）。
       tools: (() => {
@@ -448,12 +503,11 @@ async function handler(
         const d = store.describe();
         return {
           settings: store.current,
-          fileContent: d.content ?? '',
+          overrides: store.overrides,
           config: {
-            path: d.path,
-            source: d.source,
-            hotReload: d.hotReload,
-            mtime: d.mtime,
+            storage: d.storage,
+            available: d.available,
+            revision: d.revision,
             invalid: d.invalid,
             loaded: d.loaded,
             error: d.error,
@@ -461,12 +515,12 @@ async function handler(
         };
       },
       secrets: getSecretResolver(),
-      writeConfig: (content, reason) => store.write(content, reason),
+      writeConfig: (entries, reason) => store.writeEntries(entries, reason),
       /**
        * 密钥写进 `settings.db` 之后必须强制重算一次配置。
        *
        * 原因：`apiToken`、`openai.amap.apiKey` 是**加载期**从解析器取的，而密钥不在
-       * `app.yaml` 里——文件一个字节都没变，`reload()` 会以「内容没变」提前返回，
+       * `config` 表里——配置版本不变，`reload()` 会以「内容没变」提前返回，
        * 于是这些字段停在旧值。表现是「页面里设了登录凭据，刷新后门还是关的」
        * 「换了 Key，下一次请求还带旧的」，正是本变更要消灭的那类静默失效。
        *
@@ -488,93 +542,6 @@ async function handler(
     })
   ) {
     return;
-  }
-
-  // 运行期配置：读、写、重置。有了它，改配置不必进容器、也不必重建 Pod。
-  if (rel === '/config') {
-    if (req.method === 'GET') {
-      const described = store.describe();
-      return json(res, 200, {
-        ok: !described.error,
-        ...described,
-      });
-    }
-
-    if (req.method === 'POST') {
-      if (!store.hotReload) {
-        return json(res, 409, {
-          ok: false,
-          error: `当前配置来自 ${store.source}，不支持通过接口改写；请设 CONFIG_FILE 指向持久卷上的文件`,
-        });
-      }
-
-      const raw = await readBody(req, 1024 * 256);
-      const contentType = String(req.headers['content-type'] ?? '');
-      let content = raw;
-      let reason = 'api';
-
-      if (contentType.includes('json')) {
-        // 流只能读一次：这里直接用已读到的原文解析，不能再去 readBody
-        let body: Record<string, unknown>;
-        try {
-          body = raw.trim() ? JSON.parse(raw) : {};
-        } catch {
-          return json(res, 400, { ok: false, error: '请求体不是合法 JSON' });
-        }
-        if (!body || typeof body !== 'object' || Array.isArray(body)) {
-          return json(res, 400, { ok: false, error: '请求体必须是 JSON 对象' });
-        }
-        const value = (body as Record<string, unknown>).content;
-        if (typeof value !== 'string') {
-          return json(res, 400, { ok: false, error: '缺少 content 字段（完整 YAML 文本）' });
-        }
-        content = value;
-        const reasonValue = (body as Record<string, unknown>).reason;
-        if (typeof reasonValue === 'string' && reasonValue.trim()) reason = reasonValue.trim();
-      }
-
-      if (!content.trim()) {
-        return json(res, 400, { ok: false, error: '配置内容为空' });
-      }
-
-      const result = await store.write(content, reason);
-      log.info('通过接口写入配置', {
-        applied: result.applied,
-        changed: result.changed,
-        error: result.error,
-      });
-
-      // 三种结局要分开：
-      // - 内容没变（changed=false）：200，重复提交同一份不是错误；
-      // - 写进去并被采纳（applied=true）：200；
-      // - 写进去了但没被采纳（解析失败）：422，保留的是上一份好的配置。
-      const ok = result.applied || (result.changed === false && !result.error);
-      return json(res, ok ? 200 : 422, {
-        ok,
-        changed: result.changed,
-        applied: result.applied,
-        error: result.error,
-        invalid: result.invalid,
-        runtimeConfig: (() => {
-          const d = store.describe();
-          return {
-            path: d.path,
-            source: d.source,
-            reloads: d.reloads,
-            lastReloadAt: d.lastReloadAt,
-            lastReason: d.lastReason,
-          };
-        })(),
-      });
-    }
-
-    if (req.method === 'DELETE') {
-      const result = await store.reset();
-      log.warn('配置已重置为 ConfigMap 种子', { applied: result.applied });
-      return json(res, 200, { ok: true, changed: result.changed, invalid: result.invalid });
-    }
-
-    return json(res, 405, { ok: false, error: '支持 GET / POST / DELETE' });
   }
 
   /**
@@ -991,14 +958,20 @@ async function handler(
  * 是为了凭据没配好时也能通过 /health 看到缺什么，而不是崩溃重启。
  */
 async function main() {
-  // 首次启动把 ConfigMap 里的种子拷到持久卷：之后持久卷上那份才是真相，
-  // 重新部署不会把用户改过的内容盖回去。
-  const seed = ensureSeeded();
-  const store = new ConfigStore();
+  // 配置来自设置库（`settings.db` 的 `config` 表）；库里没有的键取代码默认值。
+  const store = new ConfigStore({ log });
   const settings = store.current;
 
   applyLogSettings(settings.log);
   state.invalid = settings.invalid;
+
+  /**
+   * 词表要在引擎启动前装配好。
+   *
+   * `MiGPT.start` 之后规则判定已经可能被触发（第一条消息随时会到），那时再换词表
+   * 会让第一批回答按旧清单判断。与工具清单同理：先就绪，再开闸。
+   */
+  syncWordlists(store.overrides);
 
   /**
    * 工具清单：按「`TOOLS_FILE` → `/data/tools.yaml` → 内置」取值，首启播种一次。
@@ -1126,32 +1099,32 @@ async function main() {
     });
   }
 
-  if (seed.seeded) {
-    log.info('已把配置种子复制到持久卷，之后改这份即可热更新', {
-      from: seed.from,
-      to: seed.to,
-    });
-  } else if (seed.error) {
-    log.warn('复制配置种子失败，本次直接用 ConfigMap 里的那份', { error: seed.error });
-  }
-
   const described = store.describe();
   if (settings.configFile.error) {
-    log.error('配置文件有问题，本次按默认值启动', {
-      path: settings.configFile.path,
+    log.error('设置库里的配置有问题，本次按默认值启动', {
+      storage: described.storage,
       error: settings.configFile.error,
     });
-  } else if (settings.configFile.loaded) {
-    log.info('已加载配置文件', { path: settings.configFile.path, source: described.source });
+  } else {
+    log.info('配置已就绪', {
+      storage: described.storage,
+      available: described.available,
+      overrides: store.overrides.size,
+    });
+  }
+  if (!described.available) {
+    log.warn('设置库不可用，配置只能来自代码默认值与环境变量，页面保存会被拒绝');
   }
 
-  // 硬切换的典型故障：文件名没跟着改。独立于上面的报错分支，因为它和
-  // 「CONFIG_FILE 指向的路径不存在」是同一件事的两面，两条都该看见。
-  if (settings.configFile.legacyFile) {
-    log.warn('检测到旧的 JSON 配置文件，但本版本只读 YAML，配置未生效', {
-      expected: settings.configFile.path,
-      found: settings.configFile.legacyFile,
-      hint: '把 ConfigMap 的键名、挂载点和 CONFIG_FILE 一起改成 app.yaml',
+  /**
+   * 旧版本把运行期配置写在 `/data/app.yaml`；本版本只从设置库读，那份从此成为孤儿。
+   * 删用户的数据是危险动作、读它会让真相重新分裂，所以只探测并告警——否则升级后
+   * 用户只会看到页面一片默认值，却不知道为什么原先的配置不生效了。
+   */
+  for (const file of described.legacyFiles) {
+    log.warn('检测到旧版本的配置文件，本版本不再读取，页面显示的是设置库/defaults', {
+      found: file,
+      hint: '确认页面上的配置无误后可以删除这个文件；改配置请到控制台设置页',
     });
   }
 
@@ -1160,26 +1133,32 @@ async function main() {
     for (const item of settings.invalid) log.warn('配置文件项无效，已使用默认值', { item });
   }
 
-  // 热加载：文件一变就重新读，把日志级别与新配置应用到正在运行的引擎上。
+  // 热加载：库里的配置一变就重新读，把日志级别与新配置应用到正在运行的引擎上。
   // 不重启 Pod、也不重启消息轮询——轮询是死循环，再调 start() 会多出一条线程。
   store.onReload((next) => {
     applyLogSettings(next.log);
     state.invalid = next.invalid;
 
     if (next.configFile.error) {
-      log.error('配置文件有问题，继续沿用上一份好的配置', {
-        path: next.configFile.path,
+      log.error('设置库里的配置有问题，继续沿用上一份好的配置', {
         error: next.configFile.error,
       });
       return;
     }
 
     log.info('配置已热更新', {
-      path: next.configFile.path,
+      storage: 'settings.db',
       location: next.profile.location || '(未配置)',
       invalid: next.invalid.length,
     });
     for (const item of next.invalid) log.warn('配置文件项无效，已使用默认值', { item });
+
+    /**
+     * 四类词表与 `AppSettings` 分开生效：它们在 `@mi-gpt/openai` 的模块状态里，
+     * 不走读取器。放在同一个回调里是为了「保存一次 = 全部生效」——写库成功后
+     * `reload` 才通知到这里，词表这一侧的问题会先于下面那一步暴露出来。
+     */
+    syncWordlists(store.overrides);
 
     if (!state.engineReady) return;
     try {
@@ -1207,7 +1186,6 @@ async function main() {
       log.error('新配置无法应用到音箱通道，继续用旧配置', { err: error });
     }
   });
-  store.startWatching();
 
   const server = createServer((req, res) => {
     /**
@@ -1236,8 +1214,8 @@ async function main() {
     log.info('HTTP API 已启动', {
       address: `0.0.0.0:${settings.port}`,
       auth: settings.apiToken ? 'token' : 'none',
-      configPath: described.path,
-      hotReload: described.hotReload,
+      configStorage: described.storage,
+      configAvailable: described.available,
     });
   });
 
@@ -1278,7 +1256,6 @@ async function main() {
 
   const shutdown = (signal: string) => {
     log.info('收到退出信号，正在关闭…', { signal });
-    store.stopWatching();
     server.close(() => process.exit(0));
     MiGPT.stop().finally(() => process.exit(0));
   };

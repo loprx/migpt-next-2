@@ -75,6 +75,8 @@ function useFakeClient({
   OpenAI.config = {
     model: 'test-model',
     amap,
+    // 本文件只关心搜索与地点；行情默认开着，关掉它免得混进工具清单
+    market: { enabled: false },
     webSearch: {
       enabled: false,
       strategy: 'hybrid',

@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 
 import { loadAppSettings } from '../packages/server/dist/config.js';
 import { kDefaultOpenAIConfig } from '../packages/openai/dist/config.js';
+
+import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
 
 /**
  * 行情配置段（`openai.market`）。
@@ -41,37 +40,29 @@ function withEnv(vars, run) {
   }
 }
 
-/** 写一份临时配置并让 loadAppSettings 去读它 */
+/** 把一段 YAML 当作设置库覆盖装载，并清掉行情相关环境变量 */
 function withConfig(yaml, run) {
-  const dir = mkdtempSync(join(tmpdir(), 'migpt-market-'));
-  const path = join(dir, 'app.yaml');
-  writeFileSync(path, yaml, 'utf8');
-
   const saved = new Map(kMarketEnv.map((name) => [name, process.env[name]]));
-  const savedFile = process.env.CONFIG_FILE;
-  process.env.CONFIG_FILE = path;
   clearMarketEnv();
+  const overrides = overridesFromYaml(yaml);
 
   try {
-    return run(loadAppSettings(), path);
+    return run(loadAppSettings(overrides), overrides);
   } finally {
     for (const [name, value] of saved) {
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
-    if (savedFile === undefined) delete process.env.CONFIG_FILE;
-    else process.env.CONFIG_FILE = savedFile;
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
 // ── 1.1 默认值与「不含凭据」 ────────────────────────────────────────────
 
-test('旧配置：没写 market 时默认关闭，五项默认值与代码里的默认配置一致', () => {
+test('新装实例：market 默认开启，五项默认值与代码里的默认配置一致', () => {
   clearMarketEnv();
   const { market } = loadAppSettings().openai;
 
-  assert.equal(market.enabled, false, '默认必须关闭，老部署升级后行为不变');
+  assert.equal(market.enabled, true, '默认开启，与线上种子一致');
   assert.equal(market.quoteEndpoint, 'https://hq.sinajs.cn/list');
   assert.equal(market.suggestEndpoint, 'https://suggest3.sinajs.cn/suggest/');
   assert.equal(market.referer, 'https://finance.sina.com.cn');
@@ -132,7 +123,7 @@ test('环境变量覆盖全部五项', () => {
   clearMarketEnv();
 });
 
-test('配置文件覆盖默认值，且不算配置错误', () => {
+test('设置库覆盖默认值，且不算配置错误', () => {
   withConfig(
     `openai:
   market:
@@ -153,7 +144,7 @@ test('配置文件覆盖默认值，且不算配置错误', () => {
   );
 });
 
-test('环境变量压过配置文件', () => {
+test('环境变量压过设置库', () => {
   withConfig(
     `openai:
   market:
@@ -180,7 +171,7 @@ test('类型写错：该项回落默认值，并记进 invalid', () => {
     timeoutMs: 'soon'
 `,
     (settings) => {
-      assert.equal(settings.openai.market.enabled, false, '写错就用默认值');
+      assert.equal(settings.openai.market.enabled, true, '写错就用默认值（现在是开启）');
       assert.equal(settings.openai.market.timeout, 5000);
       assert.equal(settings.invalid.length, 2);
       assert.ok(settings.invalid.some((item) => /openai\.market\.enabled/.test(item)));

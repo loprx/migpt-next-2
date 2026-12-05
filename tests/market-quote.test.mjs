@@ -589,7 +589,8 @@ test('行情关闭时工具不可用，且 run 不抛错', async () => {
     marketQuoteTool.enabled({ market: { ...kConfig, enabled: false }, location: '' }),
     false,
   );
-  assert.equal(marketQuoteTool.enabled({ location: '' }), false, '没配置时默认关闭');
+  // 默认开启：线上种子文件一直是 true，配置搬进设置库后默认值必须一致
+  assert.equal(marketQuoteTool.enabled({ location: '' }), true, '没配置时取默认值（开启）');
 
   const outcome = await marketQuoteTool.run(
     { names: ['金价'] },
@@ -622,7 +623,7 @@ test('工具 schema 精简，且函数名与登记名一致', () => {
 
 test('配置合并：工具上下文优先，缺项回落默认值', () => {
   const merged = resolveMarketConfig({ location: '' });
-  assert.equal(merged.enabled, false);
+  assert.equal(merged.enabled, true, '默认开启，与线上种子一致');
   assert.equal(merged.quoteEndpoint, 'https://hq.sinajs.cn/list');
   assert.equal(merged.suggestEndpoint, 'https://suggest3.sinajs.cn/suggest/');
   assert.equal(merged.referer, 'https://finance.sina.com.cn');

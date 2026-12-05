@@ -47,6 +47,8 @@ export type SettingType =
   | 'text'
   | 'enum'
   | 'stringArray'
+  /** 词表：页面上是一组可增删的条目，语义见 `wordlists.*` 的字段说明 */
+  | 'wordlist'
   /** 密钥：页面只回掩码 */
   | 'secret'
   /** 只从环境变量来的凭据：只回「配没配」，连掩码都不回 */
@@ -294,17 +296,6 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'WEB_SEARCH_NOTICE',
-  },
-  {
-    path: 'openai.webSearch.rulesFile',
-    group: 'services',
-    label: '外部意图规则文件',
-    desc: '留空用内置规则；填了就读那个文件（只认 YAML）。',
-    type: 'string',
-    level: 'instant',
-    editable: true,
-    storage: 'config',
-    env: 'WEB_SEARCH_RULES_FILE',
   },
   {
     path: 'openai.webSearch.exa.apiKey',
@@ -1023,6 +1014,58 @@ export const kSettingFields: SettingField[] = [
     label: '唤醒词',
     desc: '逗号分隔；命中就交给大模型接管。',
     type: 'stringArray',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+  },
+
+  // ── 意图判定词表 ───────────────────────────────────────────────────────────
+  /**
+   * 四类词表各一条。
+   *
+   * 语义只有一处在讲，其余三处照抄：**键不存在 = 沿用内置；空数组 = 关闭该类**。
+   * 页面把「关闭」做成一个需要确认的动作，因为清空列表与沿用默认在表面上都是
+   * 「一条都没有」，行为却相反——用户以为自己恢复默认，实际把天气识别关掉了。
+   *
+   * `storage: 'config'` 指落点（`config` 表），但**不经 `createReader`**：
+   * `@mi-gpt/openai` 的模块状态由 `applyWordlistOverrides` 直接装配。
+   */
+  {
+    path: 'wordlists.fresh',
+    group: 'services',
+    label: '联网触发词',
+    desc: '命中就联网取最新资料。留空表示沿用内置清单；清空并确认则关闭按关键词触发联网。',
+    type: 'wordlist',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+  },
+  {
+    path: 'wordlists.local',
+    group: 'services',
+    label: '本地型问题词',
+    desc: '命中就把所在地区补进搜索词（天气、限行、油价…）。留空沿用内置；清空并确认则不再补地区。',
+    type: 'wordlist',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+  },
+  {
+    path: 'wordlists.location',
+    group: 'services',
+    label: '地区词',
+    desc: '用于判断「用户是否已经说了地点」，说了就不再补默认地区。留空沿用内置省市清单。',
+    type: 'wordlist',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+  },
+  {
+    path: 'wordlists.facilities',
+    group: 'services',
+    label: '地点设施词',
+    desc: '「附近有什么」里的设施类别（药店、医院…）。留空沿用内置；清空并确认则关闭按设施识别地点。',
+    type: 'wordlist',
     level: 'instant',
     editable: true,
     storage: 'config',

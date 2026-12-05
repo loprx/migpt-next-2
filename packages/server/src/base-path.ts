@@ -54,7 +54,6 @@ export function apiBase(basePath: string): string {
 const kLegacyApiPaths = [
   '/health',
   '/livez',
-  '/config',
   '/tools',
   '/tools/calls',
   '/say',

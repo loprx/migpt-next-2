@@ -59,7 +59,7 @@ test('2.3 只改提示词：指纹不变，不重建客户端', async () => {
 
     const before = clientCredentialFingerprint();
     // 提示词、开关这类装配参数改了，但凭据没动
-    const settings = loadAppSettings('/nonexistent/app.yaml');
+    const settings = loadAppSettings();
     settings.prompt.system = '换了个提示词，凭据没动';
     const after = clientCredentialFingerprint();
 
