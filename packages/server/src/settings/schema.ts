@@ -26,7 +26,7 @@
  *
  * # 为什么密钥项借用点分路径
  *
- * `openai.apiKey` 这样的路径在配置文件里并不存在（密钥不进 `app.yaml`），但页面
+ * `openai.apiKey` 这样的路径在设置库里并不存在（密钥进 `secrets` 表，不进 `config` 表），但页面
  * 需要「模型地址、模型、密钥」三项并排显示，用同名路径最不容易让人以为它们存在
  * 两个地方。`storage: 'store'` 明确标出它真正的落点。
  */
@@ -55,18 +55,18 @@ export type SettingType =
   | 'credential';
 
 export interface SettingField {
-  /** 点分路径；配置文件里的项就是它，密钥项是页面上的同名展示路径 */
+  /** 点分路径；设置库里的项就是它，密钥项是页面上的同名展示路径 */
   path: string;
   /**
-   * 在 `app.yaml` 里的真实键路径；与 `path` 不同时才写。
+   * 设置库 `config` 表里的真实键路径；与 `path` 不同时才写。
    *
    * 为什么需要它：`path` 是 `AppSettings` 的字段路径（页面与代码读值都用它），
-   * 而配置文件里的键名有几处并不相同——`AppSettings.port` 在 `app.yaml` 里是
-   * `server.port`，`openai.amap.timeout` 在文件里是 `openai.amap.timeoutMs`，
-   * `requests.enabled` 在文件里是 `requests.records.enabled`。
+   * 而库里的键名有几处并不相同——`AppSettings.port` 在库里是
+   * `server.port`，`openai.amap.timeout` 在库里是 `openai.amap.timeoutMs`，
+   * `requests.enabled` 在库里是 `requests.records.enabled`。
    *
    * 不写这一项的后果不是报错，而是**写入静默失效**：`config.ts` 的 reader 按
-   * 文件路径取值，写到 `port` 这个键上它永远读不到，页面显示保存成功、行为不变。
+   * 库里的键取值，写到 `port` 这个键上它永远读不到，页面显示保存成功、行为不变。
    * 正是本变更最想消灭的那类故障，所以差异必须显式登记、并由测试逐项核对。
    */
   configPath?: string;
@@ -81,7 +81,7 @@ export interface SettingField {
   /** `editable: false` 时必须写清原因，不能只禁用 */
   reason?: string;
   storage: SettingStorage;
-  /** 对应的环境变量名；配置文件项也表示「它可能被谁覆盖」 */
+  /** 对应的环境变量名；库内项也表示「它可能被谁覆盖」 */
   env?: string;
   /** `instant-interrupts` 必须写清后果 */
   interrupt?: string;

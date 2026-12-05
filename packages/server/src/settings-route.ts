@@ -686,8 +686,9 @@ async function applyWrite(
       if (value.trim()) options.secrets.set(name, value);
       else options.secrets.remove(name);
     }
-    // 密钥不在配置文件里，热加载不会因此触发：显式通知一次，否则「页面存了新 Key、
-    // 下一次请求还带旧的」——症状只有 401 或计费落在旧账号，几乎查不出来
+    // 密钥写在 `secrets` 表，不改变 `config` 表的版本，热加载不会因此触发：
+    // 显式通知一次，否则「页面存了新 Key、下一次请求还带旧的」——症状只有 401
+    // 或计费落在旧账号，几乎查不出来
     await options.onSecretsChanged?.();
   }
 

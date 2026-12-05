@@ -7,7 +7,7 @@
  * 变成「点了保存、不知道生效没有」：
  *
  * 1. **现在是什么值**——密钥类只显示掩码：能登录控制台不等于能拿走所有 Key。
- * 2. **这个值从哪来**——环境变量压过配置文件。用户改完发现行为没变，绝大多数情况
+ * 2. **这个值从哪来**——环境变量压过设置库里的值。用户改完发现行为没变，绝大多数情况
  *    是环境变量说了算；不标来源，他只会以为保存坏了。
  * 3. **改完什么时候生效**——三档：立即、立即但会中断（`basePath`、`apiToken`）、
  *    要重启。这是对实现的断言，由服务端下发（`settings/schema.ts`），前端不自己写
@@ -620,7 +620,7 @@ function fieldRow(field: SettingsField, context: RowContext): HTMLElement {
     children.push(h('div', { class: 'small muted' }, `硬上限 ${field.cappedBy}。`));
   }
 
-  // 值写坏了：就地高亮并把读侧的降级行为说清（文件里那份仍然在跑，只是失效了）
+  // 值写坏了：就地高亮并把读侧的降级行为说清（库里的那一行仍然在，只是不生效）
   if (field.invalid) {
     children.push(
       notice(
@@ -876,11 +876,7 @@ function globalNotices(data: SettingsResponse, onGotoGroup?: (group: string) => 
         h(
           'div',
           null,
-          h(
-            'div',
-            null,
-            `配置文件里有 ${data.invalid.length} 处写法有问题，这些项当前用的是默认值：`,
-          ),
+          h('div', null, `设置库里有 ${data.invalid.length} 项取值无效，这些项当前用的是默认值：`),
           h('div', { class: 'small' }, data.invalid.join('；')),
         ),
       ),
@@ -996,7 +992,7 @@ export async function renderSettings(
       h(
         'div',
         null,
-        h('div', null, globalError ?? '配置文件在此期间被改动过。'),
+        h('div', null, globalError ?? '设置在此期间被改动过。'),
         conflict
           ? h('div', { class: 'small' }, '刷新后重新确认值再保存；直接重试会覆盖掉别人的改动。')
           : null,
@@ -1026,7 +1022,7 @@ export async function renderSettings(
 
     // 冲突/全局失败必须跟着 `paint()` 一起重绘：它们只在 `submit()` 之后才有值，而
     // `submit()` 的 `finally` 正好会调 `paint()`——若只在 `boot()` 里插入一次，
-    // 这条提示会被紧接着的那次重绘清掉，用户永远看不到「文件被别人改过」
+    // 这条提示会被紧接着的那次重绘清掉，用户永远看不到「设置被别人改过」
     render(
       noticeSlot,
       globalNotices(data, (group) => {
@@ -1236,7 +1232,7 @@ export async function renderSettings(
       ),
       noticeSlot,
       configSlot,
-      // 页签紧跟在配置文件状态之后：它下面那块就是「当前选中组」的内容，
+      // 页签紧跟在配置存放状态之后：它下面那块就是「当前选中组」的内容，
       // 放在别处会让「点了页签、内容在很远的地方变」这件事看不出因果
       tabsSlot,
       fieldsSlot,
@@ -1288,7 +1284,7 @@ export async function renderSettings(
           h(
             'div',
             null,
-            h('div', null, globalError ?? '配置文件在此期间被改动过。'),
+            h('div', null, globalError ?? '设置在此期间被改动过。'),
             conflict
               ? h('div', { class: 'small' }, '刷新后重新确认值再保存；直接重试会覆盖掉别人的改动。')
               : null,

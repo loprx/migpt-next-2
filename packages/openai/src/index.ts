@@ -210,7 +210,7 @@ class _OpenAI {
    * 注入（或清除）设备会话的取法。
    *
    * 单独一个方法而不是塞进 `init(config)`：它不属于 `OpenAIConfig`——那是
-   * 可序列化、能落进配置文件的配置；这是一个运行时依赖。
+   * 可序列化、能落进设置库的配置；这是一个运行时依赖。
    */
   setMiDevice(getter?: () => MiDeviceSession | undefined) {
     this._miDevice = getter;

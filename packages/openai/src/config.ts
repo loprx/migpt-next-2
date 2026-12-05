@@ -56,18 +56,6 @@ export type OpenAIConfig = DeepPartial<{
      */
     provider: 'exa' | 'local' | 'responses';
     /**
-     * 运行时读取的外部意图规则文件路径。
-     *
-     * 留空则用内置的 `intent.yaml`（编译进产物，随镜像走）。指向一个挂载进
-     * 容器的 **YAML 文件**（`.yaml` / `.yml`）即可在部署后调整关键词与设施词表，
-     * 不用重新构建镜像。
-     *
-     * 只认 YAML：指向 `.json` 时会报告格式不受支持并回落到内置词表，不读其内容。
-     * 这是硬切换，没有「JSON 也能用」的兼容分支——两份配置各写一种格式，
-     * 运维得记两套写法，比不支持更麻烦。
-     */
-    rulesFile: string;
-    /**
      * 用户所在地区，比如「重庆」。
      *
      * 只对本地型问题（天气、限行、油价…）生效：搜索词前会补上这个地名，
@@ -172,7 +160,7 @@ export type OpenAIConfig = DeepPartial<{
    * 和 `webSearch`、`amap` 完全独立：自己的开关、**不需要任何 Key**。
    * 行情有公开结构化接口，让通用搜索去「搜」价格只能搜回陈旧的网页摘要。
    *
-   * 全部字段都不敏感，所以都能落进配置文件，不像 `amap.apiKey` 那样只能走环境变量。
+   * 全部字段都不敏感，所以都能落进设置库，不像 `amap.apiKey` 那样只走密钥表。
    */
   market: {
     enabled: boolean;
@@ -228,7 +216,6 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     enabled: true,
     strategy: 'hybrid',
     provider: 'local',
-    rulesFile: '',
     location: '',
     exa: {
       apiKey: '',

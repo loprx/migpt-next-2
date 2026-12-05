@@ -32,7 +32,7 @@ export function isXiaoAIAnswerFailure(text: string) {
  * 2. 设置库 `/data/settings.db` 的 `config` 表（设置页写入）；
  * 3. 本文件的默认值。
  *
- * 不再有任何配置文件：这一层在 `move-config-into-settings-store` 里整体删除。
+ * 运行期不再从任何文件读取：这一层在 `move-config-into-settings-store` 里整体删除。
  * 默认值仍然全部写在下面 `reader.*` 的第三个参数上，页面回退与降级取的是同一份。
  *
  * 密钥不在这三层里：它们走 `SecretResolver`（环境变量 > `settings.db` 的 `secrets`
@@ -196,7 +196,7 @@ function createReader(overrides: ReadonlyMap<string, unknown>) {
   const reader = {
     invalid,
 
-    /** 环境变量优先，其次配置文件，最后默认值 */
+    /** 环境变量优先，其次设置库里的覆盖值，最后默认值 */
     string(envName: string, path: string, fallback: string): string {
       const fromEnv = envName ? env(envName) : undefined;
       if (fromEnv !== undefined) return fromEnv;
@@ -320,8 +320,8 @@ export interface AppSettings {
     /**
      * 高德地点搜索：和 `webSearch` 完全独立的开关与凭据。
      *
-     * Key 只能来自环境变量 `AMAP_API_KEY`——配置文件会被挂成 ConfigMap，
-     * 谁都能看，凭据不放那儿。
+     * Key 只能来自环境变量或设置库的密钥表——它不进任何随镜像或 ConfigMap
+     * 公开的载体，页面只显示掩码。
      */
     amap: {
       enabled: boolean;
@@ -337,7 +337,7 @@ export interface AppSettings {
     /**
      * 实时行情：和 `webSearch`、`amap` 完全独立的开关，且**不需要任何 Key**。
      *
-     * 全部字段都不敏感，所以都能落进配置文件（不像 `amap.apiKey` 只走环境变量）。
+     * 全部字段都不敏感，所以都能落进设置库（不像 `amap.apiKey` 只走密钥表）。
      */
     market: {
       enabled: boolean;
@@ -351,7 +351,7 @@ export interface AppSettings {
      * 米家设备问答：有哪些设备、开着吗、现在耗多少电。
      *
      * 和上面几段都独立，但**默认开启**——它不需要任何 Key，只复用已有的米家
-     * 登录态。全部字段都不敏感，所以都能落进配置文件。
+     * 登录态。全部字段都不敏感，所以都能落进设置库。
      */
     homeDevice: {
       enabled: boolean;
@@ -513,9 +513,9 @@ export interface AppSettings {
   };
   speaker: { heartbeat: number };
   callAIKeywords: string[];
-  /** 配置文件的状态：挂没挂、读到没有、哪一项写错了 */
+  /** 配置存储的状态：设置库开不开、读到没有、哪一项写错了 */
   configFile: ConfigFileState;
-  /** 配置文件里类型/取值不对的项，供 /health 上报 */
+  /** 库内类型/取值不对的项，供 /health 上报 */
   invalid: string[];
 }
 
@@ -526,7 +526,7 @@ export interface AppSettings {
  * 「今天星期几」「明天几号」这类问题的答案会随对话日期漂移。`{time}`
  * 由 `@mi-gpt/chat` 在装配消息时替换成东八区的当前时间（含星期）。
  *
- * 只写在**默认值**里、不做强制追加：配置文件与环境变量的优先级更高，
+ * 只写在**默认值**里、不做强制追加：设置库与环境变量的优先级更高，
  * 部署者自定义的提示词会被原样发送，不额外拼东西。
  */
 const kDefaultPromptSystem =
@@ -675,7 +675,7 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
           ),
         },
       },
-      // 高德地点搜索：默认关闭；Key 走解析链（环境变量 > 密钥库），绝不进配置文件
+      // 高德地点搜索：默认开启；Key 走解析链（环境变量 > 密钥表），绝不进可公开的载体
       amap: {
         enabled: reader.boolean(kEnv.amapEnabled, 'openai.amap.enabled', true),
         apiKey: secrets.get(kEnv.amapApiKey),
@@ -691,7 +691,7 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
           kDefaultWeatherNotice,
         ),
       },
-      // 实时行情：默认关闭，不需要任何 Key（接口公开），所以全部字段都能进配置文件
+      // 实时行情：默认开启，不需要任何 Key（接口公开），所以全部字段都能进设置库
       market: {
         enabled: reader.boolean(kEnv.marketEnabled, 'openai.market.enabled', true),
         quoteEndpoint: reader.string(
@@ -948,7 +948,7 @@ export function describeSecretSources(): Array<{
  * 存明文等于在内存与日志里多开一处泄漏点。摘要足够判断「一样不一样」，
  * 反推不出原值。
  *
- * `model` 由调用方传入（它来自配置文件或环境变量，不经密钥库）：模型名本身
+ * `model` 由调用方传入（它来自设置库或环境变量，不经密钥表）：模型名本身
  * 每次请求都会传，重建与否都不影响正确性——列进来只是为了让「这五项任一项
  * 变了就重建」这条判断只有一处实现，不必记哪几项在库里、哪几项在配置里。
  */
@@ -973,7 +973,7 @@ export interface MessageLogger {
 /**
  * 从「设置 + 环境变量」组装 MiGPT 配置。
  *
- * 非敏感项来自 `settings`（配置文件或环境变量），账号和密钥只读环境变量：
+ * 非敏感项来自 `settings`（设置库或环境变量），账号和密钥只读环境变量与密钥表：
  * 镜像里不含任何凭据，ConfigMap 里也不含。
  */
 /**

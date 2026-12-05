@@ -120,8 +120,8 @@ function readIntentBlocks(input: Record<string, unknown>): IntentBlocks {
  * 改词表不用碰代码。它是**代码的一部分**：构建时由 tsup 的 `.yaml: text`
  * 内联成字符串，运行时不再读磁盘，所以跟着镜像一起走。
  *
- * 想不改镜像就调整关键词，挂一份外部文件并设 `WEB_SEARCH_RULES_FILE` 即可，
- * 那时这份内置值只是兜底。
+ * 运行时要调关键词不需要改镜像，也不需要文件：走设置库里的词表字段
+ * （`applyWordlistOverrides`），这里只提供「从未改过」时的默认值。
  */
 export const kDefaultIntentRules: WebSearchRules = (() => {
   let raw: unknown;
@@ -165,7 +165,7 @@ function toGroup(words: unknown) {
  * 校验并编译规则。
  *
  * 任何字段缺失或类型不对都不抛错，只是该条判断失效——
- * 外部配置文件写坏了，最坏退化成「不联网」，不能把服务搞挂。
+ * 页面写进来的词表坏了，最坏退化成「该类按内置处理」，不能把服务搞挂。
  */
 export function compileWebSearchRules(rules: WebSearchRules): CompiledRules {
   const explicit = rules?.explicit ?? {};
