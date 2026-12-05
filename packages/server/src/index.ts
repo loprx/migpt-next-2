@@ -26,6 +26,7 @@ import {
 import { handleConsole } from './console.js';
 import { handleDevices } from './devices-route.js';
 import { type Devices, createDevices } from './devices.js';
+import { buildHealth } from './health.js';
 import { handleMemory } from './memory/routes.js';
 import { createToolCallStore } from './memory/toolcalls.js';
 import { handleRequests } from './requests-route.js';
@@ -53,7 +54,7 @@ const state = {
   speaker: { ready: false, error: undefined as string | undefined },
   /** 配置不全时的缺失变量名；有值说明服务在线但还不能真正工作 */
   missing: [] as string[],
-  /** 配置文件里写错的项（环境变量名或 JSON 路径 + 期望类型） */
+  /** 设置库里写错的项（环境变量名或点分路径 + 期望类型） */
   invalid: [] as string[],
   /** 音箱通道是否已按当前配置启动；决定热加载要不要重建引擎配置 */
   engineReady: false,
@@ -362,74 +363,45 @@ async function handler(
 
   // 探活不需要鉴权，其余接口都要
   if (rel === '/health' || rel === '/livez') {
-    const configured = state.missing.length === 0;
     // start() 是常驻轮询循环，永远不会 resolve，所以这里直接看通道是否已初始化
     const speakerReady = !!(MiGPT.MiOT && MiGPT.MiNA);
-    const described = store.describe();
-    return json(res, 200, {
-      ok: configured && speakerReady,
-      configured,
-      // 只返回变量名，不含任何值
-      missingEnv: state.missing,
-      /**
-       * 每项凭据的来源：`env` / `store` / 缺失。
-       *
-       * 为什么带这一段：页面上配好了 Key、`missingEnv` 却还在报缺，或反过来
-       * 「明明部署时设了环境变量、生效的却是别处的旧值」——只有把来源摊开才查得动。
-       *
-       * **不含掩码**：`/health` 免鉴权（探活脚本在打），末四位也不该免费给出去。
-       * 需要掩码的地方是设置接口，那里过一次鉴权。
-       */
-      credentialSources: describeSecretSources(),
-      // 配置存储的状态：库可用吗、改过几次、有没有旧版本遗留文件
-      configFile: settings.configFile,
-      runtimeConfig: {
-        storage: described.storage,
-        available: described.available,
-        revision: described.revision,
-        reloads: described.reloads,
-        lastReloadAt: described.lastReloadAt,
-        lastReason: described.lastReason,
-        error: described.error,
-        legacyFiles: described.legacyFiles,
-      },
-      invalidConfig: state.invalid,
-      log: logConfig(),
-      // 地区影响提示词和搜索词，配错了不容易发现，直接列出来
-      location: settings.profile.location || '(未配置)',
-      // 词表来源与实际条数：按类给出「默认 / 页面配置」，只改了一类时另外三类
-      // 仍然显示默认——这正是「保存成功但没生效」要一眼看出来的地方
-      wordlists: state.wordlists ?? { source: 'builtin', total: 0 },
-      // 工具清单：来源、能不能热更新、改过几次、有几条可用。
-      // 只加这一段，上面的键一个都不动（spec: 既有字段逐字不变）。
-      tools: (() => {
-        const described = tools.describe();
-        const states = describeToolStates(toolStateContext(settings));
-        return {
-          source: described.source,
-          path: described.path,
-          hotReload: described.hotReload,
-          reloads: described.reloads,
-          // 没有错误时显式给 null，不要靠「键缺失」表达：控制台判 `lastError`
-          // 是否存在来决定显不显示告警，键时有时无会让两个接口的行为对不上
-          lastError: described.error ?? null,
-          count: states.filter((item) => item.available).length,
-          records: { enabled: settings.tools.records.enabled && calls.available },
-        };
-      })(),
-      uptimeSeconds: Math.round((Date.now() - state.startedAt) / 1000),
-      speaker: { ready: speakerReady, error: state.speaker.error },
-      messagesHandled: state.messagesHandled,
-      /**
-       * 当前生效的挂载前缀与接口前缀。
-       *
-       * 放在 `/health` 而不是只放在 `/config`：核对反向代理是否配对时，最想看的
-       * 是「服务自己认为自己在哪」，而 `/health` 是唯一免鉴权、探活脚本也在打的
-       * 那个地址。两个值都由配置派生，不额外读盘。
-       */
-      basePath: settings.basePath,
-      apiPrefix: apiBase(settings.basePath),
-    });
+    const toolDescription = tools.describe();
+    /**
+     * 响应体的拼装放在 `health.ts`：那是一个纯函数，测试能构造任意状态直接断言，
+     * 不必真的把服务跑起来（`index.ts` 一被 import 就会 `main()`）。
+     * 这里只负责取「此刻」的实时值。
+     *
+     * `wordlists` 直接给 `state.wordlists`：`undefined` 会被拼装函数换成内置兜底，
+     * 所以「还没装配」与「装配后是默认」在响应里都是后者——两者对运维没有区别，
+     * 而「装配失败」已经由 `syncWordlists` 的 error 日志单独报出。
+     */
+    return json(
+      res,
+      200,
+      buildHealth({
+        settings,
+        described: store.describe(),
+        missing: state.missing,
+        invalid: state.invalid,
+        wordlists: state.wordlists,
+        credentialSources: describeSecretSources(),
+        log: logConfig(),
+        tools: {
+          source: toolDescription.source,
+          path: toolDescription.path,
+          hotReload: toolDescription.hotReload,
+          reloads: toolDescription.reloads,
+          error: toolDescription.error,
+          available: describeToolStates(toolStateContext(settings)).filter((item) => item.available)
+            .length,
+        },
+        recordsAvailable: calls.available,
+        speakerReady,
+        speakerError: state.speaker.error,
+        startedAtMs: state.startedAt,
+        messagesHandled: state.messagesHandled,
+      }),
+    );
   }
 
   if (!authorized(req, settings)) {
@@ -954,7 +926,7 @@ async function handler(
  * 启动流程。
  *
  * 顺序有意为之：**先读配置、再应用日志设置、最后起 HTTP**——
- * 日志级别写在配置文件里，必须赶在第一条日志之前生效；而 HTTP 先起来，
+ * 日志级别来自设置库，必须赶在第一条日志之前生效；而 HTTP 先起来，
  * 是为了凭据没配好时也能通过 /health 看到缺什么，而不是崩溃重启。
  */
 async function main() {
@@ -1130,7 +1102,7 @@ async function main() {
 
   if (settings.invalid.length > 0) {
     // 逐条列出写错的项，用户改配置时不用猜
-    for (const item of settings.invalid) log.warn('配置文件项无效，已使用默认值', { item });
+    for (const item of settings.invalid) log.warn('设置项无效，已使用默认值', { item });
   }
 
   // 热加载：库里的配置一变就重新读，把日志级别与新配置应用到正在运行的引擎上。
@@ -1151,7 +1123,7 @@ async function main() {
       location: next.profile.location || '(未配置)',
       invalid: next.invalid.length,
     });
-    for (const item of next.invalid) log.warn('配置文件项无效，已使用默认值', { item });
+    for (const item of next.invalid) log.warn('设置项无效，已使用默认值', { item });
 
     /**
      * 四类词表与 `AppSettings` 分开生效：它们在 `@mi-gpt/openai` 的模块状态里，

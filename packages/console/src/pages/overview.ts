@@ -116,7 +116,7 @@ export function runtimeConfigCard(health: Health): HTMLElement {
       ['配置版本', `${runtime.revision ?? 0}`],
       ['成功热加载', `${runtime.reloads ?? 0} 次`],
       ['最近热加载', formatTime(runtime.lastReloadAt)],
-      ['触发来源', runtime.lastReason ?? '—'],
+      ['触发来源', runtime.lastReasonLabel ?? runtime.lastReason ?? '—'],
       ['设置库最近改动', formatTime(runtime.lastReloadAt)],
     ]),
     /**

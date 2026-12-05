@@ -247,6 +247,33 @@ test('来源标注：环境变量 > 设置库 > 默认值', async () => {
   );
 });
 
+/**
+ * 「默认值」不能只是来源标签，值本身也要是代码默认值。
+ *
+ * `buildPayload` 从 `AppSettings` 上读生效值，取不到时回落 `null`。如果那一处把
+ * 默认值丢了（比如词表字段误用了 `readAtPath`），页面会渲染成「空着」——正是
+ * settings-console 第一条明令禁止的状态，而只有 `source: 'default'` 的断言查不出来。
+ */
+test('从未改过的项：返回的是代码默认值，不是 null', async () => {
+  await withHarness({}, async (h) => {
+    const { body } = await call('/settings', { ...h });
+
+    const prompt = fieldOf(body, 'prompt.system');
+    assert.equal(prompt.source, 'default');
+    assert.equal(
+      prompt.value,
+      loadAppSettings().prompt.system,
+      '回显的必须是代码里那份默认值，不能是空值或另一份副本',
+    );
+    assert.ok(prompt.value.length > 0, '系统提示词不能是空值');
+    assert.match(prompt.value, /\{time\}/, '默认提示词里有时间占位符，能证明这不是随口给的一个串');
+
+    const maxReply = fieldOf(body, 'stream.maxReplyLength');
+    assert.equal(typeof maxReply.value, 'number', '数值项要返回数字，不是 null');
+    assert.ok(maxReply.value > 0);
+  });
+});
+
 test('被环境变量固定住的项禁用手工编辑，并说明要改哪里', async () => {
   await withHarness({ env: { LOCATION: '成都市' } }, async (h) => {
     const { body } = await call('/settings', { ...h });
@@ -256,6 +283,52 @@ test('被环境变量固定住的项禁用手工编辑，并说明要改哪里',
     assert.equal(location.editable, true, 'editable 表达「归不归页面」，不该被环境改变');
     assert.equal(location.editableNow, false);
     assert.ok(location.lockedReason?.includes('LOCATION'), '要说清是哪个环境变量压着');
+  });
+});
+
+/**
+ * 写侧的同一道门。
+ *
+ * 只读侧把控件置灰还不够：`POST /settings` 是公开的写入面，绕过页面直接提交也必须
+ * 被拒。而「拒绝一项」不能连累同一次提交里的其它项——那正是 spec 要求的
+ * 「其余项的保存结果不受影响」。
+ */
+test('写入被环境变量固定的项：该项被拒，其余项照常保存', async () => {
+  await withHarness({ env: { LOCATION: '成都市' } }, async (h) => {
+    const revision = (await call('/settings', { ...h })).body.config.revision;
+
+    const { res, body } = await call('/settings', {
+      ...h,
+      method: 'POST',
+      body: { set: { 'profile.location': '合肥', 'openai.model': 'new-model' }, revision },
+    });
+
+    assert.equal(res.state.status, 207, '一项成功一项失败 → 207');
+    const blocked = body.results.find((item) => item.path === 'profile.location');
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /LOCATION/, '错误要说出是哪个环境变量');
+    assert.match(blocked.error, /环境变量/, '并且说清页面改不动的原因');
+
+    // 被拒的那一项没落库；另一个合法项照常生效
+    assert.equal(h.store.overrides.has('profile.location'), false, '被拒的项不能落库');
+    assert.equal(h.store.overrides.get('openai.model'), 'new-model');
+  });
+});
+
+test('写入结构上不允许编辑的项（端口）：被拒并原样给出原因', async () => {
+  await withHarness({}, async (h) => {
+    const revision = (await call('/settings', { ...h })).body.config.revision;
+
+    const { body } = await call('/settings', {
+      ...h,
+      method: 'POST',
+      body: { set: { port: 8080 }, revision },
+    });
+
+    const blocked = body.results.find((item) => item.path === 'port');
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /不能在页面里改/, '要用 schema 里写的那句原因，不要另造一句');
+    assert.equal(h.store.overrides.has('server.port'), false);
   });
 });
 

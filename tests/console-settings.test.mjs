@@ -742,3 +742,57 @@ test('地区为空时首屏给常驻提示与入口，填上后消失', async ()
   await renderSettings(filled, { onUnauthorized: () => {} });
   assert.doesNotMatch(textOf(filled), /还没有设置所在地区/);
 });
+
+/* ---------- 库不可用与来源标注 ---------- */
+
+/**
+ * 设置库不可用是「整页的前提坏了」：所有写入口都会失败，页面必须先说明，而不是
+ * 让用户填完再吃一次 409。这条分支以前只有代码没有测试（`mkPayload` 的
+ * `available` 恒为 true），所以「库坏了页面还显示可保存」这类回归查不出来。
+ */
+test('设置库不可用：配置卡说明只能读默认值与环境变量，保存会被拒', async () => {
+  stubSettings(
+    mkPayload({
+      config: {
+        storage: 'settings.db',
+        available: false,
+        revision: 0,
+        loaded: true,
+        error: '设置库文件损坏，无法打开',
+      },
+    }),
+  );
+
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+
+  const text = textOf(container);
+  assert.match(text, /库不可用/, '状态徽标要说清不可写');
+  assert.match(text, /只 .*默认值.*环境变量|只能读默认值与环境变量/, '要给出替代路径');
+  assert.match(text, /保存会被拒绝/);
+  assert.match(text, /设置库文件损坏/, '有具体错误时原样带出来，便于排障');
+});
+
+test('词表来源标注：页面配置与代码默认值要能分开', async () => {
+  const container = await openServices(
+    mkPayload({
+      fields: [
+        mkWordlist({ path: 'wordlists.facilities', label: '地点设施词', value: null, source: 'default' }),
+        mkWordlist({
+          path: 'wordlists.fresh',
+          label: '联网触发词',
+          value: ['股价'],
+          defaults: ['股价', '汇率'],
+          source: 'store',
+        }),
+      ],
+    }),
+  );
+
+  const facilities = wordlistOf(container, '地点设施词');
+  assert.match(textOf(facilities), /代码默认值/);
+
+  const fresh = wordlistOf(container, '联网触发词');
+  assert.match(textOf(fresh), /页面配置/, '改过的那一类要标页面配置');
+  assert.doesNotMatch(textOf(fresh), /代码默认值/);
+});

@@ -144,7 +144,10 @@ export interface HealthRuntimeConfig {
   revision?: number;
   reloads?: number;
   lastReloadAt?: string;
+  /** 内部标识（`settings` / `settings-secrets` / `boot`…），排障检索用 */
   lastReason?: string;
+  /** 与 `lastReason` 同一件事的页面可读名；服务端给的，前端不再自己映射 */
+  lastReasonLabel?: string;
   error?: string;
   /** 检测到的旧版本遗留文件（本版本不读） */
   legacyFiles?: string[];

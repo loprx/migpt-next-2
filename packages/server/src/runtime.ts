@@ -110,11 +110,6 @@ export class ConfigStore {
     return !!this.#db;
   }
 
-  /** 库是否可用时都返回同一个值；保留给调用方做能力判断 */
-  get hotReload(): boolean {
-    return true;
-  }
-
   /** 读取当前库内容并装配设置 */
   #read(): { settings: AppSettings; overrides: Map<string, unknown>; revision: number } {
     const overrides = readConfigRows(this.#db, this.#log);
