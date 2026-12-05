@@ -923,3 +923,43 @@ button {
 .hidden {
   display: none !important;
 }
+
+/* ---------- 词表编辑器 ---------- */
+
+/*
+ * 四类意图词表各是一组可增删的条目。条目逐行排而不是一整段文本：用户在界面上
+ * 看到的每一行就是保存后的一个条目，不必再记「逗号还是换行」。
+ *
+ * 行内用 `space-between`：词条在左、删除在右，长词条也不会把删除按钮挤到换行。
+ */
+.wordlist {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.wordlist__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.wordlist__row:hover {
+  background: var(--muted);
+}
+
+.wordlist__item {
+  /* 词条本身不换行：折行会让「一行 = 一个条目」的对应关系断掉 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

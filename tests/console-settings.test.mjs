@@ -15,8 +15,7 @@ import { findAll, findElement, installDom, makeContainer, textOf } from './fixtu
  * 3. 不能改的项要写明原因：被环境变量固定的与「结构化设计上不归页面」的解法完全不同；
  * 4. 保存的四条路径：成功、单项失败（其余项照样生效）、409 冲突、鉴权门拒绝。
  *
- * 4.7 另有一条：直编保存后，设置页读到的是刚写进去的内容——两个入口改的是同一份
- * `app.yaml`，这条不成立的话「两边各改一半」就会互相抹掉。
+ * 5. 页面上没有直编入口：运行期配置只存在设置库里，字段清单是唯一写入面。
  *
  * 页面与导航清单都在 `dist/test/pages.js` 里（tsup 的测试入口），DOM 用
  * `fixtures/dom-shim.mjs`。
@@ -99,7 +98,7 @@ function mkField(over) {
     editable: true,
     storage: 'config',
     value: '你是小爱同学',
-    source: 'file',
+    source: 'store',
     fromEnv: false,
     editableNow: true,
     invalid: false,
@@ -189,10 +188,9 @@ function mkPayload(over = {}) {
     fields: mkFields(),
     invalid: [],
     config: {
-      path: '/data/app.yaml',
-      source: 'runtime',
-      hotReload: true,
-      mtime: 'mtime-1',
+      storage: 'settings.db',
+      available: true,
+      revision: 1,
       loaded: true,
       error: null,
     },
@@ -390,10 +388,10 @@ test('memory.dir 旁写明「改它会让记忆与请求记录指向两个库」
 
 /* ---------- 4.6 保存成功：按响应回显 ---------- */
 
-test('保存成功：只提交改动项，带上 mtime，并按响应回显新值', async () => {
+test('保存成功：只提交改动项，带上 revision，并按响应回显新值', async () => {
   const saved = mkPayload({
-    fields: mkFields({ 'prompt.system': { value: '新的提示词', source: 'file' } }),
-    config: { ...mkPayload().config, mtime: 'mtime-2' },
+    fields: mkFields({ 'prompt.system': { value: '新的提示词', source: 'store' } }),
+    config: { ...mkPayload().config, revision: 2 },
   });
 
   const calls = stubSettings(mkPayload(), () => ({
@@ -425,7 +423,7 @@ test('保存成功：只提交改动项，带上 mtime，并按响应回显新�
   const body = JSON.parse(post.init.body);
   assert.deepEqual(body.set, { 'prompt.system': '新的提示词' });
   assert.equal(body.unset, undefined, '没有恢复默认值的项时不该发 unset');
-  assert.equal(body.mtime, 'mtime-1', 'mtime 必须原样带回，服务端靠它做并发判据');
+  assert.equal(body.revision, 1, 'revision 必须原样带回，服务端靠它做并发判据');
 
   assert.match(textOf(container), /已保存 1 项/);
   // 回显的是响应里的值，不是页面自己猜的
@@ -488,8 +486,8 @@ test('409 冲突：提示文件被别人改过并给刷新入口，不自动重�
       ok: false,
       results: [],
       conflict: true,
-      mtime: 'mtime-9',
-      error: '配置文件在此期间被改动过（可能是直接编辑）：请刷新确认最新值后再保存，否则会覆盖掉别人的改动。',
+      revision: 9,
+      error: '设置在此期间被改动过（可能来自另一个页面或密钥改动）：请刷新确认最新值后再保存。',
     }),
   }));
 
@@ -564,64 +562,6 @@ test('鉴权门拒绝时的提交：把服务端原因显示在对应项上', as
   assert.match(textOf(rowOf(container, '系统提示词')), /未授权/);
 });
 
-/* ---------- 4.7 直编入口 ---------- */
-
-test('直编入口：进入前说明两边会互相覆盖，保存后设置页读到刚写入的内容', async () => {
-  const before = mkPayload();
-  const after = mkPayload({
-    fields: mkFields({ 'prompt.system': { value: '直编写入的提示词' } }),
-  });
-
-  let settingsHits = 0;
-  const calls = stubFetch((path, init) => {
-    if (path.endsWith('/settings')) {
-      settingsHits += 1;
-      // 第一次是首屏，第二次是直编保存后的重新读取
-      return { body: JSON.stringify(settingsHits === 1 ? before : after) };
-    }
-    if (path.endsWith('/config') && (init.method ?? 'GET') === 'GET') {
-      return { body: JSON.stringify({ ok: true, path: '/data/app.yaml', content: 'prompt:\n  system: 旧的\n' }) };
-    }
-    if (path.endsWith('/config')) {
-      return { body: JSON.stringify({ ok: true, applied: true, changed: true }) };
-    }
-    return { body: JSON.stringify({ ok: true }) };
-  });
-
-  const container = makeContainer();
-  await renderSettings(container, { onUnauthorized: () => {} });
-
-  // 进入之前就要说清「结构化字段与直编改的是同一份文件」
-  assert.match(textOf(container), /改的是同一份 app\.yaml/);
-  assert.match(textOf(container), /同一个键以后保存的那次为准/);
-
-  button(container, '直接编辑配置文件').click();
-  await flush();
-
-  // 页面里还有「系统提示词」这个多行输入框，所以按标记取直编那一份
-  const textarea = findElement(container, (el) => el.dataset?.editor === 'config');
-  assert.ok(textarea, '直编要展示原文');
-  assert.match(textarea.value, /system: 旧的/);
-
-  textarea.value = 'prompt:\n  system: 直编写入的提示词\n';
-  textarea.fire('input');
-  button(container, '保存配置').click();
-  await flush();
-
-  const post = calls.find((call) => call.path.endsWith('/config') && call.init.method === 'POST');
-  assert.ok(post, '要真的写入配置文件');
-  assert.match(JSON.parse(post.init.body).content, /直编写入的提示词/);
-
-  // 4.7 的关键断言：直编保存后，设置页重新读取并显示刚写入的内容
-  assert.ok(settingsHits >= 2, '直编保存后要重新读一次设置，页面不能停在旧快照上');
-  await openGroup(container, '提示词与地区');
-  assert.match(
-    inputOf(rowOf(container, '系统提示词')).value,
-    /直编写入的提示词/,
-    '直编写入的内容必须出现在设置页上，否则两个入口各持一份',
-  );
-});
-
 /* ---------- 3.4 导航注册 ---------- */
 
 test('设置页已接进导航，且排在最后一项', async () => {
@@ -634,4 +574,171 @@ test('设置页已接进导航，且排在最后一项', async () => {
   const settings = plan.find((entry) => entry.id === 'settings');
   assert.equal(settings.label, '设置');
   assert.equal(typeof settings.handler, 'function');
+});
+
+/* ---------- 5.5 词表编辑器 ---------- */
+
+/** 一个词表字段：默认 3 条内置、从没改过 */
+function mkWordlist(over = {}) {
+  return mkField({
+    path: 'wordlists.facilities',
+    group: 'services',
+    label: '地点设施词',
+    type: 'wordlist',
+    value: null,
+    defaults: ['药店', '医院', '超市'],
+    source: 'default',
+    ...over,
+  });
+}
+
+/** 切到「联网与外部服务」组并返回容器 */
+async function openServices(payload) {
+  stubSettings(payload);
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+  await openGroup(container, '联网与外部服务');
+  return container;
+}
+
+/** 定位某个词表编辑块 */
+function wordlistOf(root, label) {
+  return findElement(root, (el) => el.className === 'field' && textOf(el).includes(label));
+}
+
+test('词表：从未改过时回填内置清单并标注来源为默认', async () => {
+  const container = await openServices(mkPayload({ fields: [mkWordlist()] }));
+
+  const block = wordlistOf(container, '地点设施词');
+  assert.ok(block, '词表编辑器要渲染出来');
+  const text = textOf(block);
+  assert.match(text, /代码默认值/, '来源要标成代码默认值');
+  assert.match(text, /3 条/, '要显示当前条数');
+  for (const word of ['药店', '医院', '超市']) {
+    assert.ok(text.includes(word), `内置词「${word}」应当可见`);
+  }
+});
+
+test('词表：新增一个条目后进入草稿，底栏显示未保存', async () => {
+  const container = await openServices(mkPayload({ fields: [mkWordlist()] }));
+
+  const block = wordlistOf(container, '地点设施词');
+  const input = findElement(block, (el) => el.tagName === 'INPUT');
+  input.value = '社区食堂';
+  input.fire('input');
+  button(block, '添加').click();
+  await flush(2);
+
+  const text = textOf(wordlistOf(container, '地点设施词'));
+  assert.ok(text.includes('社区食堂'), '新增的条目要出现');
+  assert.match(text, /4 条/, '条数要跟着变');
+  assert.match(textOf(container), /保存 1 项改动/, '底栏要显示有一项待保存');
+});
+
+test('词表：删除条目后条数减少；删到空不静默关闭而是要求确认', async () => {
+  const container = await openServices(
+    mkPayload({ fields: [mkWordlist({ defaults: ['药店'], value: null })] }),
+  );
+
+  const row = wordlistOf(container, '地点设施词');
+  button(row, '删除').click();
+  await flush(2);
+
+  const text = textOf(wordlistOf(container, '地点设施词'));
+  assert.match(text, /关闭这一类判断/, '删掉最后一条要走确认，不能直接提交空数组');
+  assert.ok(button(container, '取消'), '确认条要能取消');
+});
+
+test('词表：改为默认把该类标记为待恢复默认值', async () => {
+  const container = await openServices(
+    mkPayload({
+      fields: [mkWordlist({ source: 'store', value: ['狗粮'], defaults: ['药店'] })],
+    }),
+  );
+
+  const row = wordlistOf(container, '地点设施词');
+  assert.ok(textOf(row).includes('狗粮'), '库里存的值要显示');
+  button(row, '改为默认').click();
+  await flush(2);
+
+  const after = textOf(wordlistOf(container, '地点设施词'));
+  assert.match(after, /待恢复默认值/);
+  assert.ok(after.includes('药店'), '改为默认后回填内置清单');
+  assert.ok(!after.includes('狗粮'), '覆盖值应当被默认值替换');
+});
+
+test('词表：显式空数组显示为「已关闭该类」而不是「还没配置」', async () => {
+  const container = await openServices(
+    mkPayload({ fields: [mkWordlist({ source: 'store', value: [], defaults: ['药店'] })] }),
+  );
+
+  const text = textOf(wordlistOf(container, '地点设施词'));
+  assert.match(text, /已关闭该类/);
+  assert.match(text, /「关闭」/);
+});
+
+test('词表：清空并关闭需要显式确认，确认后才提交空数组', async () => {
+  const payload = mkPayload({
+    fields: [mkWordlist({ source: 'store', value: ['狗粮'], defaults: ['药店'] })],
+  });
+  const posts = [];
+  stubFetch((path, init) => {
+    if (path.endsWith('/settings') && (init.method ?? 'GET') === 'GET') {
+      return { body: JSON.stringify(payload) };
+    }
+    if (path.endsWith('/settings')) {
+      posts.push(init.body);
+      return { body: JSON.stringify(payload) };
+    }
+    return { body: JSON.stringify({ ok: true }) };
+  });
+
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+  await openGroup(container, '联网与外部服务');
+
+  button(wordlistOf(container, '地点设施词'), '清空并关闭该类').click();
+  await flush(2);
+  assert.ok(button(container, '确认关闭该类'), '要先出现确认按钮');
+
+  button(container, '确认关闭该类').click();
+  await flush(2);
+  button(container, '保存 1 项改动').click();
+  await flush();
+
+  assert.equal(posts.length, 1, '只应提交一次');
+  const sent = JSON.parse(String(posts[0]));
+  assert.deepEqual(sent.set['wordlists.facilities'], [], '清空后提交的是空数组');
+});
+
+/* ---------- 6.2 地区未设置提示 ---------- */
+
+test('地区为空时首屏给常驻提示与入口，填上后消失', async () => {
+  const empty = mkField({
+    path: 'profile.location',
+    group: 'prompt',
+    label: '所在地区',
+    type: 'string',
+    value: '',
+    source: 'default',
+  });
+  stubSettings(mkPayload({ fields: [empty] }));
+
+  const container = makeContainer();
+  await renderSettings(container, { onUnauthorized: () => {} });
+
+  assert.match(textOf(container), /还没有设置所在地区/, '空地区要给提示');
+  const jump = button(container, '去填写地区');
+  assert.ok(jump, '提示里要有入口');
+
+  // 点入口直接切到「提示词与地区」
+  jump.click();
+  await flush(4);
+  assert.equal(selectedTab(container), '提示词与地区');
+
+  // 填上后提示消失
+  stubSettings(mkPayload({ fields: [{ ...empty, value: '合肥', source: 'store' }] }));
+  const filled = makeContainer();
+  await renderSettings(filled, { onUnauthorized: () => {} });
+  assert.doesNotMatch(textOf(filled), /还没有设置所在地区/);
 });

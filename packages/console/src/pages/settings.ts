@@ -22,12 +22,12 @@
  * 并逐项回报（`results`），所以「部分成功」是正常结局——落地的项照常生效，失败的
  * 项带着原因标在原地。因此：
  *
- * - 提交成功后按**响应**回显新值与来源，不自己拼：来源会从 `file` 变成 `store`、
- *   从 `default` 变成 `file`，猜一次就会差一拍；
+ * - 提交成功后按**响应**回显新值与来源，不自己拼：来源会从 `default` 变成 `store`，
+ *   猜一次就会差一拍；
  * - 只有失败的项保留草稿，成功的项清掉。否则用户修好一项重新保存时，会把已经生效
  *   的项再写一遍（对 `basePath`、`apiToken` 这类会中断的项，重复写一次就是又一次
  *   掉线）；
- * - 409 有两种：文件被别人改过（直编入口）与当前配置不支持改写。前者要提示刷新，
+ * - 409 只有一种含义：别人先改过（另一个页面或一次密钥保存）。此时必须提示刷新，
  *   盲目重试只会覆盖掉别人的改动。
  *
  * # 密钥的空输入
@@ -36,11 +36,11 @@
  * 「清掉库里存的值、回落到环境变量或未配置」由显式的「恢复默认值」承担——两者合成
  * 一个动作会出现「点保存就把 Key 清了」这种事故。
  *
- * # 直编入口
+ * # 没有直编入口
  *
- * 结构化字段与直编改的是同一份 `app.yaml`。结构化写入走「读原文 → 只改提交的路径 →
- * 写回」，所以两者不会互相抹掉未涉及的部分；但**同一个键**同时改，后写的赢。进入直编
- * 前必须说清这一点，否则用户会在两边各改一半，然后困惑于结果。
+ * 运行期配置只存在设置库里，不再有 `app.yaml` 之类可整份编辑的文件。页面上的字段
+ * 清单是唯一的写入面：它覆盖了全部可调项，并且**每一项都带默认值**，所以「页面没
+ * 收录的键」这种情况不再存在，也就不需要留一个直编逃生口。
  */
 
 import {
@@ -52,13 +52,10 @@ import {
   type SettingsGroup,
   type SettingsResponse,
   UnauthorizedError,
-  fetchConfig,
   fetchSettings,
-  saveConfig,
   saveSettings,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
-import { formatTime } from '../format.js';
 import { kThemeModes, readThemeMode, setThemeMode } from '../theme.js';
 import { badge, card, code, empty, loading, notice, stateDot } from '../ui.js';
 
@@ -96,8 +93,7 @@ function levelBadge(level: SettingLevel): HTMLElement {
 function sourceDot(field: SettingsField): HTMLElement {
   const map: Record<SettingSource, ['ok' | 'warn' | 'bad' | 'idle', string]> = {
     env: ['warn', field.env ? `环境变量 ${field.env}` : '环境变量'],
-    store: ['ok', '库内保存的密钥'],
-    file: ['ok', '配置文件'],
+    store: ['ok', '页面配置'],
     default: ['idle', '代码默认值'],
     missing: ['idle', '未配置'],
   };
@@ -302,12 +298,282 @@ interface RowContext {
 }
 
 /**
+ * 词表编辑器当前应显示的条目。
+ *
+ * 三态映射很关键：草稿优先（保存失败后要留住用户刚改的）→ 库里的值（含显式
+ * 空数组＝已关闭）→ 代码内置清单（从未改过时也要看得见，否则用户不知道自己在
+ * 「在默认清单上改」还是「从零写」）。
+ *
+ * 「恢复默认」的草稿与「从未改过」显示同一份内置清单，这是刻意的：用户在按下
+ * 保存前看到的就是保存后的样子。
+ */
+function wordlistItems(field: SettingsField, pending: Pending | undefined): string[] {
+  if (pending?.kind === 'set' && Array.isArray(pending.value)) {
+    return pending.value as string[];
+  }
+  if (pending?.kind === 'reset') return [...(field.defaults ?? [])];
+  if (Array.isArray(field.value)) return field.value as string[];
+  return [...(field.defaults ?? [])];
+}
+
+/** 这一类当前是否被显式关闭（库里存着空数组） */
+function wordlistClosed(field: SettingsField, pending: Pending | undefined): boolean {
+  const value = pending?.kind === 'set' ? pending.value : pending ? undefined : field.value;
+  return Array.isArray(value) && value.length === 0;
+}
+
+/**
+ * 一类词表的条目编辑器。
+ *
+ * # 为什么不是一个多行文本框
+ *
+ * 整段文本编辑会把「换行 vs 逗号」「空行算不算一条」这些格式问题丢给用户，还要在
+ * 前端再写一遍拆分规则；条目化之后，保存的永远是干净的字符串数组，服务端报错也能
+ * 精确到「第几条超长」。
+ *
+ * # 为什么清空要二次确认
+ *
+ * 「清空列表」与「沿用默认」在界面上都是「一条都没有」，行为却相反：前者关闭该类
+ * 判断，后者按内置清单匹配。没有确认的话，用户删光条目再保存，会以为自己恢复了
+ * 默认，实际把天气识别关掉了——这是本页最不容易从外部发现的一种误操作。
+ */
+function wordlistRow(field: SettingsField, context: RowContext): HTMLElement {
+  const container = h('div', { class: 'field' });
+  /**
+   * 「清空并关闭该类」的二次确认条是否展开。
+   *
+   * 放在这个函数作用域里、由 `paint()` 读写，而不是随每次重绘新建：确认条要能
+   * 在重绘后继续存在，否则用户点开它、恰好页面刷新一下就自己消失了。
+   */
+  let confirmClear = false;
+
+  const commit = (items: string[]) => context.onEdit(field.path, { kind: 'set', value: items });
+
+  const paint = () => {
+    const pending = context.draft[field.path];
+    const error = context.errors[field.path];
+    const items = wordlistItems(field, pending);
+    const closed = wordlistClosed(field, pending);
+    const disabled = !field.editableNow;
+
+    const header = h(
+      'div',
+      { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
+      h('span', { class: 'field__label' }, field.label),
+      levelBadge(field.level),
+      sourceDot(field),
+      badge('neutral', `${items.length} 条`),
+      closed ? badge('warn', '已关闭该类') : null,
+      pending ? badge('warn', pending.kind === 'reset' ? '待恢复默认值' : '未保存') : null,
+    );
+
+    const children: Child[] = [header];
+    if (field.desc) children.push(h('div', { class: 'field__hint' }, field.desc));
+
+    // 关闭状态必须写成一句话，而不是只留一个空列表：空列表看起来像「还没配置」
+    if (closed) {
+      children.push(
+        notice(
+          'warn',
+          h(
+            'div',
+            { class: 'small' },
+            '这一类当前是「关闭」：命中判定不再使用任何词，直到你点「改为默认」或重新加入条目。',
+          ),
+        ),
+      );
+    }
+
+    if (confirmClear) {
+      children.push(
+        notice(
+          'warn',
+          h(
+            'div',
+            null,
+            h('div', null, '清空会「关闭这一类判断」，而不是沿用默认清单。确定吗？'),
+            h(
+              'div',
+              { class: 'row', style: 'margin-top:8px;gap:8px' },
+              h(
+                'button',
+                {
+                  class: 'btn btn--danger btn--sm',
+                  type: 'button',
+                  onclick: () => {
+                    confirmClear = false;
+                    commit([]);
+                    paint();
+                  },
+                },
+                '确认关闭该类',
+              ),
+              h(
+                'button',
+                {
+                  class: 'btn btn--ghost btn--sm',
+                  type: 'button',
+                  onclick: () => {
+                    confirmClear = false;
+                    paint();
+                  },
+                },
+                '取消',
+              ),
+            ),
+          ),
+        ),
+      );
+    } else {
+      // 条目：每条一行，删除按钮就地；不折叠成整段文本
+      const list =
+        items.length > 0
+          ? h(
+              'div',
+              { class: 'wordlist' },
+              ...items.map((item, index) =>
+                h(
+                  'div',
+                  { class: 'wordlist__row' },
+                  h('span', { class: 'wordlist__item' }, item),
+                  h(
+                    'button',
+                    {
+                      class: 'btn btn--ghost btn--sm',
+                      type: 'button',
+                      disabled,
+                      onclick: () => {
+                        const next = items.slice();
+                        next.splice(index, 1);
+                        // 删掉最后一条等于清空：走确认，不静默关闭
+                        if (next.length === 0) {
+                          confirmClear = true;
+                          paint();
+                          return;
+                        }
+                        commit(next);
+                        paint();
+                      },
+                    },
+                    '删除',
+                  ),
+                ),
+              ),
+            )
+          : h('div', { class: 'small muted' }, '这一类还没有自定义条目。');
+
+      const addInput = h('input', {
+        class: 'input',
+        placeholder: '输入一个词后点添加',
+        disabled,
+      }) as HTMLInputElement;
+
+      /**
+       * 添加时统一 `trim` 并去重：服务端也会做一遍，但这里先做能立刻在界面上
+       * 看到「没加进去」（重复项），而不是等保存后由服务端回一句「已去重」。
+       */
+      const add = () => {
+        const word = addInput.value.trim();
+        if (!word) return;
+        if (items.includes(word)) {
+          addInput.value = '';
+          return;
+        }
+        commit([...items, word]);
+        paint();
+      };
+
+      addInput.addEventListener('keydown', (event: KeyboardEvent) => {
+        if ((event as unknown as { key?: string }).key === 'Enter') add();
+      });
+
+      children.push(
+        list,
+        h(
+          'div',
+          { class: 'row', style: 'gap:8px' },
+          addInput,
+          h(
+            'button',
+            { class: 'btn btn--outline btn--sm', type: 'button', disabled, onclick: add },
+            '添加',
+          ),
+        ),
+      );
+
+      /**
+       * 「改为默认」只在确有关闭/覆盖时才给：从没改过时按它等于白按一次，
+       * 还会产生一条无意义的 unset 请求。
+       */
+      if (field.editableNow && field.storage !== 'env') {
+        children.push(
+          h(
+            'div',
+            { class: 'row', style: 'gap:8px' },
+            field.source === 'store' || pending
+              ? h(
+                  'button',
+                  {
+                    class: 'btn btn--ghost btn--sm',
+                    type: 'button',
+                    onclick: () => context.onReset(field.path),
+                  },
+                  '改为默认',
+                )
+              : null,
+            items.length > 0 && field.source === 'store'
+              ? h(
+                  'button',
+                  {
+                    class: 'btn btn--ghost btn--sm',
+                    type: 'button',
+                    onclick: () => {
+                      confirmClear = true;
+                      paint();
+                    },
+                  },
+                  '清空并关闭该类',
+                )
+              : null,
+          ),
+        );
+      }
+    }
+
+    if (field.invalid) {
+      children.push(
+        notice(
+          'warn',
+          h(
+            'div',
+            { class: 'small' },
+            field.invalidReason ?? '这一类覆盖值无效，当前生效的是内置清单。',
+          ),
+        ),
+      );
+    }
+
+    if (error) {
+      children.push(notice('bad', h('div', { class: 'small' }, `保存失败：${error}`)));
+    }
+
+    render(container, ...children);
+  };
+
+  paint();
+  return container;
+}
+
+/**
  * 一项设置。
  *
  * 顺序固定为「标签 → 说明 → 控件 → 来源/时机 → 原因」。原因放在最后而不是做成
  * tooltip：这一页里「为什么不能改」本身就是答案，藏起来等于没写。
  */
 function fieldRow(field: SettingsField, context: RowContext): HTMLElement {
+  // 词表有自己的整块编辑器（增删、计数、关闭确认），与单值控件不是同一种交互
+  if (field.type === 'wordlist') return wordlistRow(field, context);
+
   const pending = context.draft[field.path];
   const error = context.errors[field.path];
 
@@ -476,10 +742,10 @@ function groupCard(
 /* ---------- 页面 ---------- */
 
 /**
- * 配置文件状态卡。
+ * 配置存放状态卡。
  *
- * 四个信息决定「能不能在页面上保存」：来源（不是持久卷上的文件就不能写）、
- * 能否热更新、`mtime`（并发判据）、以及解析错误（文件坏了时不该往上叠写入）。
+ * 两个信息决定「能不能在页面上保存」：存在哪（本版本只有设置库）、库可用吗
+ * （不可用时写不进去、只能改环境变量），以及配置本身有没有错。
  */
 function configCard(data: SettingsResponse): HTMLElement {
   const config = data.config;
@@ -487,34 +753,30 @@ function configCard(data: SettingsResponse): HTMLElement {
     h(
       'div',
       { class: 'row', style: 'gap:10px;flex-wrap:wrap' },
-      config.path ? code(config.path) : h('span', { class: 'muted' }, '没有配置文件'),
-      stateDot(
-        config.hotReload ? 'ok' : 'warn',
-        config.hotReload ? '可热更新' : '只读来源，页面上改不了',
-      ),
+      code(config.storage),
+      stateDot(config.available ? 'ok' : 'warn', config.available ? '可保存' : '库不可用，改不了'),
       stateDot(config.loaded ? 'ok' : 'idle', config.loaded ? '已加载' : '未加载'),
-      h('span', { class: 'small muted' }, `修改时间 ${formatTime(config.mtime)}`),
     ),
   ];
 
   if (config.error) {
     lines.push(notice('bad', h('div', { class: 'small' }, config.error)));
   }
-  if (!config.hotReload) {
+  if (!config.available) {
     lines.push(
       notice(
         'warn',
         h(
           'div',
           { class: 'small' },
-          `当前配置来自 ${config.source}，接口不能改写它。要在这里保存，请把 CONFIG_FILE 指到持久卷上的文件。`,
+          '设置库不可用（目录不可写或文件损坏），当前只能读默认值与环境变量，保存会被拒绝。',
         ),
       ),
     );
   }
 
   return card(
-    { title: '配置文件', desc: '设置写入的是这一份 app.yaml：定向更新，保留注释与未提交的键' },
+    { title: '配置存放', desc: '设置与密钥同存 /data/settings.db：保存即生效，不产生配置文件' },
     h('div', { class: 'stack' }, ...lines),
   );
 }
@@ -525,8 +787,51 @@ function configCard(data: SettingsResponse): HTMLElement {
  * 三条都属于「整页的前提坏了」，必须放最上面而不是散在各项旁边：密钥库不可用意味着
  * 所有密钥项都改不了；门关着意味着密钥与模型地址都改不了；配置有错意味着保存会被拒。
  */
-function globalNotices(data: SettingsResponse): Child {
+function globalNotices(data: SettingsResponse, onGotoGroup?: (group: string) => void): Child {
   const children: Child[] = [];
+
+  /**
+   * 地区没填：这不是错误，是「会影响天气与本地类问答」的常态提醒。
+   *
+   * 它必须常驻、且给出入口——藏在「提示词与地区」组里的话，用户根本不会去那一页
+   * 看天气为什么不本地。填上之后提示自动消失（判断的是当前生效值，不是草稿）。
+   */
+  const location = data.fields.find((field) => field.path === 'profile.location');
+  const locationEmpty =
+    location && typeof location.value === 'string' && location.value.trim().length === 0;
+
+  if (locationEmpty) {
+    children.push(
+      notice(
+        'info',
+        h(
+          'div',
+          null,
+          h('div', null, '还没有设置所在地区。'),
+          h(
+            'div',
+            { class: 'small' },
+            '不填时「今天天气」「附近限行」这类问题会搜回随机城市的结果。到「提示词与地区」里填上城市名即可，保存后立即生效。',
+          ),
+          h(
+            'div',
+            { class: 'row', style: 'margin-top:8px' },
+            h(
+              'button',
+              {
+                class: 'btn btn--outline btn--sm',
+                type: 'button',
+                // 切页签的动作由 `renderSettings` 注入：这里只声明「去哪个组」，
+                // 免得全局提示与页签各写一套切页逻辑
+                onclick: () => onGotoGroup?.('prompt'),
+              },
+              '去填写地区',
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   if (!data.secrets.available) {
     children.push(
@@ -586,186 +891,6 @@ function globalNotices(data: SettingsResponse): Child {
 }
 
 /**
- * 直编入口（4.7）。
- *
- * 复用既有 `GET/POST /config`，不新增后端能力。进入前把「两边同时改会互相覆盖」写清：
- * 结构化写入只改提交的路径，所以不同键并行编辑是安全的，同一个键后写者赢——差别必须
- * 明说，否则用户会以为其中一边会自动合并。
- */
-function directEditCard(options: {
-  onSaved: () => void;
-  onUnauthorized: () => void;
-}): HTMLElement {
-  const slot = h('div');
-  const panel = h('div');
-
-  let state: 'idle' | 'loading' | 'editing' | 'saving' | 'done' = 'idle';
-  /** 服务端那一份的原文：只在读取成功时更新 */
-  let content = '';
-  /**
-   * 输入框里用户正在写的那份。
-   *
-   * 与 `content` 分开存，是因为保存失败后 `content` 仍是旧值，而用户手里那份仍要留住：
-   * 只从 `content` 回填，等于把刚敲进去的修改清掉——而 422 的典型原因正是「有个键写错了」，
-   * 此时让人重打一遍整份配置是最坏的处置。
-   */
-  let draft = '';
-  let message: string | undefined;
-  let tone: 'ok' | 'bad' = 'ok';
-
-  const paint = () => {
-    if (state === 'idle') {
-      render(
-        slot,
-        h(
-          'div',
-          { class: 'stack' },
-          h(
-            'div',
-            { class: 'small muted' },
-            '直编与上面的结构化字段改的是同一份 app.yaml。不同键可以两边各改一半，同一个键以后保存的那次为准——所以改同一个键之前，先在另一边确认一遍。',
-          ),
-          h(
-            'div',
-            { class: 'row' },
-            h(
-              'button',
-              {
-                class: 'btn btn--outline',
-                type: 'button',
-                onclick: () => void open(),
-              },
-              '直接编辑配置文件',
-            ),
-          ),
-          h('div', { class: 'small muted' }, '点开后会先展示全部内容，改完再单独保存。'),
-        ),
-      );
-      render(panel);
-      return;
-    }
-
-    if (state === 'loading') {
-      render(slot, loading('正在读取配置文件…'));
-      return;
-    }
-
-    const textarea = h('textarea', {
-      class: 'textarea',
-      rows: '16',
-      spellcheck: 'false',
-      disabled: state === 'saving',
-      // 页面里还有别的多行输入框（系统提示词）：给直编编辑器一个稳定标记，
-      // 让「哪个是整份配置」这件事不靠「第几个 textarea」来猜
-      dataset: { editor: 'config' },
-    }) as HTMLTextAreaElement;
-    // 回填的是草稿（用户改到一半的那份），不是服务端原文——见 `draft` 的注释
-    textarea.value = draft;
-    // 每次按键都同步回草稿：重绘（例如保存中、保存失败）时要用它回填
-    textarea.addEventListener('input', () => {
-      draft = textarea.value;
-    });
-
-    render(
-      slot,
-      h(
-        'div',
-        { class: 'stack' },
-        message ? notice(tone, h('div', { class: 'small' }, message)) : null,
-        textarea,
-        h(
-          'div',
-          { class: 'row' },
-          h(
-            'button',
-            {
-              class: 'btn btn--primary',
-              type: 'button',
-              disabled: state === 'saving',
-              onclick: () => void save(textarea.value),
-            },
-            state === 'saving' ? '保存中…' : '保存配置',
-          ),
-          h(
-            'button',
-            {
-              class: 'btn btn--ghost',
-              type: 'button',
-              disabled: state === 'saving',
-              onclick: () => {
-                state = 'idle';
-                message = undefined;
-                paint();
-              },
-            },
-            '收起',
-          ),
-        ),
-      ),
-    );
-  };
-
-  const open = async () => {
-    state = 'loading';
-    paint();
-    try {
-      const remote = await fetchConfig();
-      content = remote.content ?? '';
-      draft = content;
-      state = 'editing';
-      message = remote.path
-        ? `正在编辑 ${remote.path}`
-        : '服务端没有返回配置文件路径；保存可能被拒。';
-      tone = 'ok';
-    } catch (error) {
-      if (error instanceof UnauthorizedError) {
-        options.onUnauthorized();
-        return;
-      }
-      state = 'idle';
-      message = `读取失败：${describeFailure(error)}`;
-      tone = 'bad';
-    }
-    paint();
-  };
-
-  const save = async (text: string) => {
-    state = 'saving';
-    draft = text;
-    paint();
-    try {
-      await saveConfig(text);
-      content = text;
-      draft = text;
-      state = 'done';
-      tone = 'ok';
-      message = '已保存并触发热加载。上面的字段已按最新文件重新读取。';
-      options.onSaved();
-    } catch (error) {
-      if (error instanceof UnauthorizedError) {
-        options.onUnauthorized();
-        return;
-      }
-      // 422 = 写进去了但解析失败：服务端保留上一份好配置，用户手里这份必须留住
-      state = 'editing';
-      tone = 'bad';
-      message = `保存失败：${describeFailure(error)}`;
-    }
-    paint();
-  };
-
-  paint();
-
-  return card(
-    {
-      title: '直接编辑配置文件',
-      desc: '高级入口：整份 YAML 原文。字段式修改优先用它，这里用于覆盖页面未收录的键',
-    },
-    h('div', { class: 'stack' }, slot, panel),
-  );
-}
-
-/**
  * 页面入口。
  *
  * 状态只有三块：`data`（服务端快照）、`draft`（未提交改动）、`errors`（上次保存的
@@ -793,7 +918,6 @@ export async function renderSettings(
   const footerSlot = h('div');
   const noticeSlot = h('div');
   const configSlot = h('div');
-  const directSlot = h('div');
 
   let data: SettingsResponse | undefined;
   let draft: Draft = {};
@@ -903,7 +1027,14 @@ export async function renderSettings(
     // 冲突/全局失败必须跟着 `paint()` 一起重绘：它们只在 `submit()` 之后才有值，而
     // `submit()` 的 `finally` 正好会调 `paint()`——若只在 `boot()` 里插入一次，
     // 这条提示会被紧接着的那次重绘清掉，用户永远看不到「文件被别人改过」
-    render(noticeSlot, globalNotices(data), submitNotice());
+    render(
+      noticeSlot,
+      globalNotices(data, (group) => {
+        activeGroup = group;
+        paint();
+      }),
+      submitNotice(),
+    );
     render(configSlot, configCard(data));
 
     // 选中项可能已经不在清单里（服务端换了分组、或首次进入）：回落到第一个
@@ -1022,8 +1153,8 @@ export async function renderSettings(
       const response: SaveSettingsResponse = await saveSettings({
         set: Object.keys(setMap).length > 0 ? setMap : undefined,
         unset: unset.length > 0 ? unset : undefined,
-        // 原样带回去：服务端据此判断「期间有没有人改过文件」
-        mtime: data.config.mtime,
+        // 原样带回去：服务端据此判断「期间有没有别人改过」
+        revision: data.config.revision,
       });
 
       // 响应里带的是写完之后的实况：直接用它，不必再查一次
@@ -1110,7 +1241,6 @@ export async function renderSettings(
       tabsSlot,
       fieldsSlot,
       footerSlot,
-      directSlot,
     ),
   );
 
@@ -1140,25 +1270,13 @@ export async function renderSettings(
               'div',
               null,
               describeFailure(error),
-              h(
-                'div',
-                { class: 'small', style: 'margin-top:6px' },
-                '可点右上角「刷新」重试；直编入口也读同一份配置，必要时从那里确认文件是否可读。',
-              ),
+              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新」重试。'),
             ),
           ),
         ),
       );
       return;
     }
-
-    render(
-      directSlot,
-      directEditCard({
-        onSaved: () => void boot(),
-        onUnauthorized: options.onUnauthorized,
-      }),
-    );
 
     // 冲突与全局错误放在底部提示区之上，避免与各项旁的失败原因挤在一起
     if (conflict || globalError) {

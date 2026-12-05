@@ -8,7 +8,7 @@ import {
   checkToken,
   clearMemory,
   deleteMemoryFact,
-  fetchConfig,
+  fetchSettings,
   fetchHealth,
   fetchMemoryFacts,
   fetchMemoryStats,
@@ -71,8 +71,8 @@ test('401：抛 UnauthorizedError，并保留服务端说明', async () => {
     body: JSON.stringify({ ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' }),
   }));
 
-  // 用 fetchConfig 而不是 /health：后者免鉴权，401 只可能出现在受保护接口上
-  await assert.rejects(fetchConfig, (error) => {
+  // 用 fetchSettings 而不是 /health：后者免鉴权，401 只可能出现在受保护接口上
+  await assert.rejects(fetchSettings, (error) => {
     assert.ok(error instanceof UnauthorizedError);
     assert.ok(error.message.includes('未授权'), `实际消息：${error.message}`);
     return true;
@@ -86,7 +86,7 @@ test('非 JSON 响应：不假装解析成功，状态码仍如实上报', async
     contentType: 'text/html',
   }));
 
-  await assert.rejects(fetchConfig, (error) => {
+  await assert.rejects(fetchSettings, (error) => {
     // 502 不是 401，不能误判成「凭据失效」把人踢回登录页
     assert.ok(error instanceof ApiError);
     assert.equal(error.status, 502);
@@ -98,7 +98,7 @@ test('非 JSON 响应：不假装解析成功，状态码仍如实上报', async
 test('非 JSON 但 200：返回原文而不是抛错', async () => {
   stubFetch(() => ({ status: 200, body: 'plain text', contentType: 'text/plain' }));
 
-  const data = await fetchConfig();
+  const data = await fetchSettings();
   assert.equal(data.raw, 'plain text');
 });
 

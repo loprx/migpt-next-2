@@ -1,32 +1,27 @@
 /**
  * 概览页。
  *
- * 两个数据源各自独立加载、独立报错（spec: 概览按分区独立失败）：
- * - `/health` 免鉴权，任何时候都能读；
- * - `/config` 需要凭据，失败只降级这一块。
+ * 数据源只有 `/health`（免鉴权，任何时候都能读）。运行期配置的详情在设置页，
+ * 概览只展示存放位置、可用性与最近一次加载的结果。
  *
  * 一条贯穿全页的判断：**`/health` 返回 200 不等于一切正常**。真正的健康由
  * `configured`（配置齐不齐）与 `speaker.ready`（音箱通道通不通）分别决定，
  * 二者必须分开呈现——配置齐全但通道没起来，和配置不全，是两种完全不同的故障。
  */
 
-import { ApiError, type Health, UnauthorizedError, fetchConfig, fetchHealth } from '../api.js';
+import { ApiError, type Health, fetchHealth } from '../api.js';
 import { type Child, h, render } from '../dom.js';
 import { authDisabled } from '../flags.js';
-import { formatBytes, formatTime, formatUptime } from '../format.js';
-import { badge, card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
+import { formatTime, formatUptime } from '../format.js';
+import { card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
 
-/** 配置来源到人话的映射 */
-function describeSource(source: string | undefined): string {
-  switch (source) {
-    case 'runtime':
-      return '持久卷上的运行期文件（可热更新）';
-    case 'env':
-      return 'CONFIG_FILE 指定的文件（可热更新）';
-    case 'seed':
-      return 'ConfigMap 种子（只读，不可改写）';
+/** 配置存放位置到人话的映射 */
+function describeStorage(storage: string | undefined): string {
+  switch (storage) {
+    case 'settings.db':
+      return '设置库（与密钥同库的 /data/settings.db）';
     default:
-      return source ?? '未知';
+      return storage ?? '未知';
   }
 }
 
@@ -116,16 +111,16 @@ export function runtimeConfigCard(health: Health): HTMLElement {
   const basePath = health.basePath ?? '/';
   const children: Child[] = [
     kv([
-      ['生效文件', runtime.path ? code(runtime.path) : '—'],
-      ['来源', describeSource(runtime.source)],
-      ['可热更新', runtime.hotReload ? stateDot('ok', '是') : stateDot('idle', '否')],
+      ['存放位置', code(describeStorage(runtime.storage))],
+      ['可保存', runtime.available ? stateDot('ok', '是') : stateDot('warn', '库不可用')],
+      ['配置版本', `${runtime.revision ?? 0}`],
       ['成功热加载', `${runtime.reloads ?? 0} 次`],
       ['最近热加载', formatTime(runtime.lastReloadAt)],
       ['触发来源', runtime.lastReason ?? '—'],
-      ['文件修改时间', formatTime(runtime.mtime)],
+      ['设置库最近改动', formatTime(runtime.lastReloadAt)],
     ]),
     /**
-     * 挂载前缀单独一组：它不属于「配置文件改了什么」，而是「服务认为自己在哪」。
+     * 挂载前缀单独一组：它不属于「配置改了什么」，而是「服务认为自己在哪」。
      * 反向代理与 `BASE_PATH` 没配对时，现象是页面打开 404 或静态资源 404，
      * 把这两个值直接显示出来，比让人去猜前缀快得多。
      */
@@ -136,18 +131,38 @@ export function runtimeConfigCard(health: Health): HTMLElement {
     ]),
   ];
 
-  if (runtime.source === 'seed') {
+  if (runtime.available === false) {
     children.push(
       notice(
         'warn',
         h(
           'div',
           null,
-          h('div', null, '当前配置来自 ConfigMap 种子，不支持通过接口改写。'),
+          h('div', null, '设置库不可用，当前只能读默认值与环境变量。'),
           h(
             'div',
             { class: 'small' },
-            '要启用热更新，请把 CONFIG_FILE 指向持久卷上的文件（例如 /data/app.yaml）；服务启动时会自动把种子复制过去。',
+            '页面上保存会被拒绝。检查 /data 是否可写、运行时是否带 node:sqlite。',
+          ),
+        ),
+      ),
+    );
+  }
+
+  const legacy = runtime.legacyFiles ?? [];
+  if (legacy.length > 0) {
+    children.push(
+      notice(
+        'warn',
+        h(
+          'div',
+          null,
+          h('div', null, '检测到旧版本的配置文件，本版本不再读取：'),
+          h('div', { class: 'small' }, legacy.map((file) => code(file)).join('、')),
+          h(
+            'div',
+            { class: 'small' },
+            '确认设置页里的值无误后可以删除这些文件；改配置请到设置页。',
           ),
         ),
       ),
@@ -172,7 +187,7 @@ export function runtimeConfigCard(health: Health): HTMLElement {
   }
 
   return card(
-    { title: '运行期配置', desc: '改配置不必进容器，也不必重建 Pod' },
+    { title: '运行期配置', desc: '改配置进设置页，保存即生效，不必重建 Pod' },
     h('div', { class: 'stack' }, ...children),
   );
 }
@@ -198,93 +213,52 @@ function invalidCard(health: Health): HTMLElement {
   );
 }
 
+/**
+ * 四类词表：每类一条「来源 + 条数」。
+ *
+ * 汇成一行总条数是不够的：只改了设施词时，联网触发词仍是默认，用户要能逐类确认
+ * 「我改的那类到底生效没有」。来源用文字而不是颜色表达（规则文档要求状态始终带文字）。
+ */
 function wordlistCard(health: Health): HTMLElement {
   const info = health.wordlists ?? {};
-  const source = typeof info.source === 'string' ? info.source : '未知';
-  const total = typeof info.total === 'number' ? info.total : undefined;
-
-  const children: Child[] = [
-    kv([
-      ['词表来源', source === 'builtin' ? '内置（随镜像发布）' : source],
-      ['条目数', total === undefined ? '—' : `${total} 条`],
-    ]),
+  const classes: Array<[string, string]> = [
+    ['fresh', '联网触发词'],
+    ['local', '本地型问题词'],
+    ['location', '地区词'],
+    ['facilities', '地点设施词'],
   ];
 
-  if (source === 'builtin') {
-    children.push(
-      notice(
-        'warn',
-        h(
-          'div',
-          null,
-          h('div', null, '当前用的是内置词表。'),
-          h(
-            'div',
-            { class: 'small' },
-            '若你挂载了外部词表却仍显示内置，通常是挂载点与环境变量只改了其中一个。',
-          ),
-        ),
-      ),
-    );
+  const rows: Array<[string, Child]> = [];
+  for (const [key, label] of classes) {
+    const entry = info[key] as { source?: string; count?: number } | undefined;
+    if (!entry) continue;
+    const source = entry.source === 'settings' ? '页面配置' : '默认';
+    rows.push([
+      label,
+      h('span', null, `${source} · ${typeof entry.count === 'number' ? `${entry.count} 条` : '—'}`),
+    ]);
   }
+
+  const source = typeof info.source === 'string' ? info.source : undefined;
 
   return card(
-    { title: '意图判定词表', desc: '决定一句话要不要触发某个工具' },
-    h('div', { class: 'stack' }, ...children),
-  );
-}
-
-/** `/config` 分区：独立加载，失败只降级它自己 */
-async function loadConfigSection(slot: HTMLElement) {
-  render(slot, loading('正在读取运行期配置…'));
-
-  try {
-    const config = await fetchConfig();
-    render(
-      slot,
-      card(
-        { title: '配置文件', desc: 'GET /config 返回的运行期配置状态' },
-        h(
-          'div',
-          { class: 'stack' },
-          kv([
-            ['路径', config.path ? code(config.path) : '—'],
-            ['来源', describeSource(config.source)],
-            ['能否热更新', config.hotReload ? stateDot('ok', '可以') : stateDot('idle', '不可以')],
-            ['已加载', config.loaded ? badge('ok', '是') : badge('warn', '否')],
-            ['体积', formatBytes(config.bytes)],
-            ['修改时间', formatTime(config.mtime)],
-            ['成功热加载', `${config.reloads ?? 0} 次`],
-            ['最近触发', config.lastReason ?? '—'],
-          ]),
-          config.error ? notice('bad', h('div', { class: 'small' }, config.error)) : null,
-        ),
-      ),
-    );
-  } catch (error) {
-    // 401 交给外层：它要清凭据并回登录页，而不是在这里显示一条错误
-    if (error instanceof UnauthorizedError) throw error;
-
-    render(
-      slot,
-      card(
-        { title: '配置文件' },
-        empty(
-          '读取运行期配置失败。',
-          h(
-            'div',
-            null,
-            describeFailure(error),
+    { title: '意图判定词表', desc: '决定一句话要不要触发某个工具；四类可各自在设置页修改' },
+    h(
+      'div',
+      { class: 'stack' },
+      rows.length > 0 ? kv(rows) : h('div', { class: 'small muted' }, '词表尚未装配。'),
+      source === 'builtin'
+        ? notice(
+            'info',
             h(
               'div',
-              { class: 'small', style: 'margin-top:6px' },
-              '其它区块不受影响；可点右上角「刷新」重试。',
+              { class: 'small' },
+              '四类词表都还在用代码内置清单。想调整就到设置页「联网与外部服务」组，保存即生效。',
             ),
-          ),
-        ),
-      ),
-    );
-  }
+          )
+        : null,
+    ),
+  );
 }
 
 /** `/health` 分区：免鉴权，失败也只影响它自己 */
@@ -324,7 +298,7 @@ async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
         ),
       ),
     );
-    // 健康数据拿不到时，运行期配置卡也没有数据来源，但 /config 分区仍会独立尝试
+    // 健康数据拿不到时，运行期配置卡也没有数据来源
     render(
       runtimeSlot,
       card({ title: '运行期配置' }, empty('暂无数据。', '需要 /health 成功返回后才能展示这一块。')),
@@ -334,13 +308,13 @@ async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
 
 export async function renderOverview(
   container: HTMLElement,
-  options: { onUnauthorized: () => void },
+  // 概览现在只依赖免鉴权的 `/health`，不会再触发 401；保留参数与其它页面的签名一致
+  _options?: { onUnauthorized: () => void },
 ) {
   const healthSlot = h('div');
   const runtimeSlot = h('div');
-  const configSlot = h('div');
 
-  const refresh = () => void renderOverview(container, options);
+  const refresh = () => void renderOverview(container);
 
   render(
     container,
@@ -378,19 +352,9 @@ export async function renderOverview(
           )
         : null,
       healthSlot,
-      h('div', { class: 'grid-2' }, runtimeSlot, configSlot),
+      runtimeSlot,
     ),
   );
 
-  // 两个分区并行、互不等待：任一失败都不拖住另一个
-  const healthTask = loadHealthSection(healthSlot, runtimeSlot);
-  const configTask = loadConfigSection(configSlot).catch((error) => {
-    if (error instanceof UnauthorizedError) {
-      options.onUnauthorized();
-      return;
-    }
-    throw error;
-  });
-
-  await Promise.all([healthTask, configTask]);
+  await loadHealthSection(healthSlot, runtimeSlot);
 }

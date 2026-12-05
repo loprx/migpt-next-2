@@ -2,7 +2,7 @@
  * 接口访问层。
  *
  * 只封装既有接口，不新增任何后端路由（proposal 的边界）。所有请求都发给同源的
- * `<前缀>/api/health`、`/config`、`/say`、`/ask`——控制台由服务端同源托管，
+ * `<前缀>/api/health`、`/settings`、`/say`、`/ask`——控制台由服务端同源托管，
  * 因此不需要配置 base URL，也不存在 CORS。
  *
  * 前缀从页面里的 `<meta name="migpt-base">` 读（服务端发出 HTML 时写入）：页面挂
@@ -41,9 +41,6 @@ export interface RequestOptions {
   method?: string;
   /** JSON 请求体；会被序列化 */
   body?: unknown;
-  /** 原始文本请求体（`POST /config` 接受 YAML 原文） */
-  rawBody?: string;
-  contentType?: string;
   /** 覆盖凭据：登录校验时用候选 token，而不是已保存的那份 */
   token?: string | null;
   signal?: AbortSignal;
@@ -67,10 +64,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<F
   if (token) headers.Authorization = `Bearer ${token}`;
 
   let body: string | undefined;
-  if (options.rawBody !== undefined) {
-    body = options.rawBody;
-    headers['Content-Type'] = options.contentType ?? 'text/plain; charset=utf-8';
-  } else if (options.body !== undefined) {
+  if (options.body !== undefined) {
     body = JSON.stringify(options.body);
     headers['Content-Type'] = 'application/json; charset=utf-8';
   }
@@ -125,22 +119,35 @@ async function expectOk<T>(path: string, options?: RequestOptions): Promise<T> {
 
 /* ---------- /health ---------- */
 
-/** 词表来源与实际条数 */
-export interface WordlistInfo {
+/** 一类词表的来源与条数 */
+export interface WordlistClassInfo {
+  /** `builtin`（代码内置）或 `settings`（页面配置） */
   source?: string;
-  total?: number;
+  count?: number;
+}
+
+/** 四类词表各自的来源与条数；`total` 是四类之和 */
+export interface WordlistInfo extends WordlistClassInfo {
+  fresh?: WordlistClassInfo;
+  local?: WordlistClassInfo;
+  location?: WordlistClassInfo;
+  facilities?: WordlistClassInfo;
   [key: string]: unknown;
 }
 
 export interface HealthRuntimeConfig {
-  path?: string;
-  source?: string;
-  hotReload?: boolean;
-  mtime?: string;
+  /** 配置存在哪；本版本恒为 `settings.db` */
+  storage?: string;
+  /** 设置库是否可用 */
+  available?: boolean;
+  /** 配置版本（`config` 表最大 `updated_at`） */
+  revision?: number;
   reloads?: number;
   lastReloadAt?: string;
   lastReason?: string;
   error?: string;
+  /** 检测到的旧版本遗留文件（本版本不读） */
+  legacyFiles?: string[];
 }
 
 export interface Health {
@@ -164,46 +171,6 @@ export interface Health {
 /** `/health` 免鉴权，任何情况下都能读；它也是唯一无凭据可用的数据源 */
 export function fetchHealth(signal?: AbortSignal) {
   return expectOk<Health>('/health', { token: null, signal });
-}
-
-/* ---------- /config ---------- */
-
-export interface RemoteConfig {
-  ok: boolean;
-  path?: string;
-  source?: string;
-  hotReload?: boolean;
-  mtime?: string;
-  bytes?: number;
-  content?: string;
-  loaded?: boolean;
-  error?: string;
-  invalid?: string[];
-  reloads?: number;
-  lastReloadAt?: string;
-  lastReason?: string;
-}
-
-export function fetchConfig(signal?: AbortSignal) {
-  return expectOk<RemoteConfig>('/config', { signal });
-}
-
-/**
- * 写入配置文件原文。
- *
- * 服务端接受两种载体：JSON `{content, reason}`，或整份 YAML 纯文本。这里发 JSON：
- * 纯文本要靠 `Content-Type` 分辨，而反代改写头部时那条路径会静默失效。
- *
- * 三种结局分开：没变（`changed: false`，200）、写进去并采纳（`applied: true`，200）、
- * 写进去但解析失败（422，服务端保留上一份可用的配置）——最后一种**必须**当成失败
- * 报给用户，否则他手里那份坏配置看起来像保存成功了。
- */
-export function saveConfig(content: string, reason?: string, signal?: AbortSignal) {
-  return expectOk<RemoteConfig>('/config', {
-    method: 'POST',
-    body: { content, reason },
-    signal,
-  });
 }
 
 /* ---------- /ask、/say ---------- */
@@ -243,7 +210,8 @@ export type TokenCheck = 'valid' | 'invalid' | 'auth-disabled';
 /**
  * 校验一个候选凭据。
  *
- * 用 `GET /config`：它是受保护接口、幂等、无副作用，且在任何部署形态下都存在。
+ * 用 `GET /settings`：它是受保护接口、幂等、无副作用，且在任何部署形态下都存在
+ * （原先的 `/config` 已随运行期配置文件一并移除）。
  * `/health` 免鉴权不能用；`/say` 与 `/ask` 有副作用不能拿来试探（design D4）。
  *
  * **同时探测「服务未启用鉴权」**：服务端 `authorized()` 在 `API_TOKEN` 为空时对任何
@@ -253,7 +221,7 @@ export type TokenCheck = 'valid' | 'invalid' | 'auth-disabled';
  */
 export async function checkToken(candidate: string): Promise<TokenCheck> {
   try {
-    await expectOk<RemoteConfig>('/config', { token: candidate });
+    await expectOk<SettingsResponse>('/settings', { token: candidate });
   } catch (error) {
     if (error instanceof UnauthorizedError) return 'invalid';
     throw error;
@@ -262,7 +230,7 @@ export async function checkToken(candidate: string): Promise<TokenCheck> {
   // 真实凭据通过了。用一份不可能正确的凭据再试一次：它也被放行就说明鉴权没开。
   const probe = `invalid-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
-    await expectOk<RemoteConfig>('/config', { token: probe });
+    await expectOk<SettingsResponse>('/settings', { token: probe });
     return 'auth-disabled';
   } catch (error) {
     if (error instanceof UnauthorizedError) return 'valid';
@@ -871,7 +839,7 @@ export function clearMemory(options: { keepTurns?: boolean } = {}, signal?: Abor
 export type SettingLevel = 'instant' | 'instant-interrupts' | 'restart';
 
 /** 取值来源。`env` 压过 `file`，`store` 只用于密钥（落 `settings.db`） */
-export type SettingSource = 'env' | 'store' | 'file' | 'default' | 'missing';
+export type SettingSource = 'env' | 'store' | 'default' | 'missing';
 
 export type SettingType =
   | 'boolean'
@@ -880,6 +848,8 @@ export type SettingType =
   | 'text'
   | 'enum'
   | 'stringArray'
+  /** 词表：页面上是一组可增删的条目 */
+  | 'wordlist'
   | 'secret'
   | 'credential';
 
@@ -911,6 +881,8 @@ export interface SettingsField {
   max?: number;
   unit?: string;
   cappedBy?: number;
+  /** 词表类：代码内置清单，页面用它回填与「改为默认」 */
+  defaults?: string[];
 
   /** 当前值；密钥类是 `null`（能登录控制台不等于能拿走所有 Key） */
   value: unknown;
@@ -942,11 +914,12 @@ export interface SettingsResponse {
   /** 全局无效项：含无法归到任何字段上的那些 */
   invalid: string[];
   config: {
-    path: string;
-    source: string;
-    hotReload: boolean;
+    /** 配置存在哪；本版本恒为 `settings.db` */
+    storage: string;
+    /** 库不可用时只能改环境变量，页面要说明 */
+    available: boolean;
     /** 保存时要原样带回：用来判断「期间被别人改过没有」 */
-    mtime?: string;
+    revision: number;
     loaded: boolean;
     error: string | null;
   };
@@ -971,10 +944,10 @@ export interface SettingsItemResult {
 export interface SaveSettingsBody {
   /** 点分路径 → 新值 */
   set?: Record<string, unknown>;
-  /** 要恢复默认值的路径（从 `app.yaml` 删键，或清掉库内密钥） */
+  /** 要恢复默认值的路径（删掉库内那一行，或清掉库内密钥） */
   unset?: string[];
-  /** `GET` 拿到的 `config.mtime`：不一致时服务端返回 409 */
-  mtime?: string;
+  /** `GET` 拿到的 `config.revision`：不一致时服务端返回 409 */
+  revision?: number;
 }
 
 export interface SaveSettingsResponse extends SettingsResponse {
