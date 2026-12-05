@@ -16,28 +16,20 @@ import {
   describeTools,
   findTool,
   getAvailableTools,
-  getFacilityWords,
   isToolReply,
   matchToolByRule,
-  setFacilityWords,
 } from './tools/index.js';
-import {
-  getWebSearchRules,
-  getWebSearchRulesSource,
-  kDefaultIntentRules,
-  loadWebSearchRules,
-  parseWebSearchResponse,
-  setWebSearchRules,
-} from './web-search.js';
+import { parseWebSearchResponse } from './web-search.js';
+import { describeWordlists } from './wordlists.js';
 
 export {
   compileWebSearchRules,
   createWebSearchTool,
   getWebSearchRules,
-  getWebSearchRulesSource,
   kDefaultIntentRules,
+  kMaxWordlistItemLength,
+  kMaxWordlistItems,
   kWebSearchTool,
-  loadWebSearchRules,
   needsLocationContext,
   normalizeIntentRules,
   parseIntentRules,
@@ -52,8 +44,23 @@ export type {
   WebSearchResult,
   WebSearchRules,
   WebSearchSource,
-  WordlistSource,
 } from './web-search.js';
+export {
+  applyWordlistOverrides,
+  builtinWordlist,
+  describeWordlists,
+  effectiveWordlist,
+  kWordlistLabels,
+  normalizeWordlist,
+  resetWordlists,
+} from './wordlists.js';
+export type {
+  WordlistClass,
+  WordlistOverrides,
+  WordlistReport,
+  WordlistSource,
+  WordlistsDescription,
+} from './wordlists.js';
 export {
   decodeHtmlEntities,
   formatSearchContext,
@@ -110,35 +117,19 @@ export {
 const log = createLogger('openai');
 
 /**
- * 内置规则的两个词表大小。
+ * 内置规则的词表大小，启动日志用。
  *
- * 启动日志里打出来，是为了让「规则到底生效了没有」一眼可查：线上没挂外部
- * 文件时，日志里这几个数字就是镜像里那份 `intent.yaml` 的真实内容量。
+ * 打出来是为了让「规则到底生效了没有」一眼可查：没在页面改过任何词表时，
+ * 日志里这几个数字就是镜像里那份 `intent.yaml` 的真实内容量。
  */
 function builtInRuleCounts() {
+  const described = describeWordlists();
   return {
-    source: 'intent.yaml（内置）',
-    freshKeywords: kDefaultIntentRules.keywords?.length ?? 0,
-    localKeywords: kDefaultIntentRules.locationKeywords?.length ?? 0,
-    facilityKeywords: getFacilityWords().length,
-  };
-}
-
-/**
- * 当前生效词表的来源与条数，供 `/health` 上报。
- *
- * 只报条数不够：外部文件恰好和内置条数一样时，看数字分不出「生效了」还是
- * 「回落了」。`source` 直接说清是哪一份，`rulesFile` 给出实际读到的路径。
- */
-export function describeWordlists() {
-  const { source, rulesFile } = getWebSearchRulesSource();
-  const rules = getWebSearchRules();
-  return {
-    source,
-    ...(rulesFile ? { rulesFile } : {}),
-    freshKeywords: rules.keywords?.length ?? 0,
-    localKeywords: rules.locationKeywords?.length ?? 0,
-    facilityKeywords: getFacilityWords().length,
+    source: described.source === 'settings' ? 'settings.db（页面配置）' : 'intent.yaml（内置）',
+    freshKeywords: described.fresh.count,
+    localKeywords: described.local.count,
+    locationKeywords: described.location.count,
+    facilityKeywords: described.facilities.count,
   };
 }
 
@@ -278,88 +269,17 @@ class _OpenAI {
   }
 
   /**
-   * 应用联网搜索规则。
+   * 记录当前生效的意图词表。
    *
-   * 默认什么都不做：规则随代码走（`web-search.ts` 里由 `intent.yaml` 内联而来）。
-   * 配了 `webSearch.rulesFile` 才去读那个文件（只认 `.yaml` / `.yml`），读不到
-   * 只告警并保留内置规则；没配就显式恢复内置规则，避免上一次的外部规则残留在
-   * 内存里。所以外部文件是「不改镜像调词表」的逃生口，不是必需品。
+   * 本方法**不改词表**：四类词表由服务端在配置装配时经 `applyWordlistOverrides`
+   * 统一注入（见 `wordlists.ts`），这里若顺手复位，会把页面刚保存的覆盖值又抹回
+   * 内置——而这个顺序恰好是「保存 → 热加载 → `init`」，抹掉之后表现就是「保存
+   * 成功但没生效」。
    *
-   * 三条失败路径的文案各不相同：格式不对是可以直接改的配置错误，文件不在多半是
-   * 挂载没跟上，语法坏要去看内容——混成一句「读不到」等于让人自己猜。
+   * 之所以仍留在 `init` 里：启动日志要让人一眼看到这份镜像的词表规模。
    */
   private _initWebSearchRules() {
-    const rulesFile = this.config.webSearch?.rulesFile;
-    if (!rulesFile) {
-      this._resetRules();
-      log.info('使用内置意图判定规则', builtInRuleCounts());
-      return;
-    }
-
-    const result = loadWebSearchRules(rulesFile);
-    if (result.ok) {
-      this._applyFacilityWords(getWebSearchRules().facilityKeywords);
-      const rules = getWebSearchRules();
-      log.info('已加载意图判定规则', {
-        rulesFile: result.path,
-        freshKeywords: rules.keywords?.length ?? 0,
-        localKeywords: rules.locationKeywords?.length ?? 0,
-        facilityKeywords: getFacilityWords().length,
-      });
-      return;
-    }
-
-    if (result.reason === 'unsupported-format') {
-      log.warn('意图判定规则只认 YAML，该路径已忽略，继续使用内置规则', {
-        rulesFile: result.path,
-        hint: '把文件扩展名改成 .yaml 或 .yml，并同步改挂载点',
-      });
-    } else if (result.reason === 'missing') {
-      log.warn('意图判定规则文件不存在，继续使用内置规则', {
-        rulesFile: result.path,
-        ...(result.legacyFile
-          ? {
-              legacyFile: result.legacyFile,
-              hint: '检测到旧的 JSON 词表，但本版本只读 YAML：把文件改名并同步改挂载点',
-            }
-          : {}),
-      });
-    } else {
-      log.warn('意图判定规则无法解析（语法有误或根节点不是映射），继续使用内置规则', {
-        rulesFile: result.path,
-      });
-    }
-
-    this._resetRules();
-    log.info('使用内置意图判定规则', builtInRuleCounts());
-  }
-
-  /**
-   * 恢复内置词表：联网规则与设施词表都要回到兜底值。
-   *
-   * 两件事分开写在 `_resetRules` 里，是因为「加载失败」和「根本没配」都要走它，
-   * 漏掉一处就会出现「规则回内置了、设施词还留着上一次外部文件的内容」。
-   */
-  private _resetRules() {
-    setWebSearchRules(undefined);
-    setFacilityWords(undefined);
-  }
-
-  /**
-   * 应用外部文件里的设施词表。
-   *
-   * `undefined` 表示文件里没写这一项——此时用兜底清单；写了就整份替换
-   * （包括显式空数组＝关闭设施识别）。结构或规模不合规时 `facilityWordsError`
-   * 有值，按「整项未采纳」告警后同样回落到兜底。
-   */
-  private _applyFacilityWords(words?: string[]) {
-    const error = getWebSearchRules().facilityWordsError;
-    if (error) {
-      log.warn('设施词表未采纳，回落到内置清单', { error });
-      setFacilityWords(undefined);
-      return;
-    }
-    setFacilityWords(words);
+    log.info('意图判定词表已就绪', builtInRuleCounts());
   }
 
   dispose() {

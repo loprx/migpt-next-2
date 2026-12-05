@@ -1,10 +1,6 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
-
 import { parse as parseYaml } from 'yaml';
 
 import intentYaml from './intent.yaml';
-import { setFacilityWords } from './tools/place-search.js';
 
 export interface WebSearchSource {
   title: string;
@@ -27,8 +23,8 @@ export interface WebSearchResult {
  * 两者正交：一句话可以同时命中（今天天气）、只前者（股价多少）、
  * 只后者（附近哪儿好吃），也可以都不命中（讲个笑话）。
  *
- * 运行时可用 `loadWebSearchRules(path)` 换成外部文件——YAML 或 JSON 都行，
- * 改关键词不需要重新构建镜像。
+ * 四类词表的运行时覆盖（设置页保存的那份）由 `wordlists.ts` 统一装配进这里，
+ * 本文件只负责「当前生效值」与判定逻辑。
  */
 export interface WebSearchRules {
   /** 是否把「当前年份」出现当作需要联网的信号 */
@@ -229,9 +225,17 @@ function asStringArray(value: unknown): string[] | undefined {
     .filter((item) => item.length > 0);
 }
 
-/** 设施词表的上限：条目数与单条长度 */
-const kMaxFacilityWords = 200;
-const kMaxFacilityWordLength = 32;
+/**
+ * 词表规模上限：每类条目数与单条长度。
+ *
+ * 四类词表共用同一组上限，理由不是「图省事」，而是页面只有一个列表编辑器：
+ * 每类各一套数字，用户看到的就是四张需要记住的表。上限本身要足够宽——
+ * 地区词的内置清单已经有 250 多条，定成 200 会让「把默认值原样保存」都被拒。
+ *
+ * 超限一律**整项拒绝**而不是截断：截断会让用户以为全部生效，而实际只采纳了一部分。
+ */
+export const kMaxWordlistItems = 500;
+export const kMaxWordlistItemLength = 32;
 
 /**
  * 读外部文件里的设施词表（`place.facilities`）。
@@ -255,15 +259,15 @@ function readFacilityWords(value: unknown): { words?: string[]; error?: string }
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
 
-  if (items.length > kMaxFacilityWords) {
+  if (items.length > kMaxWordlistItems) {
     return {
-      error: `place.facilities 有 ${items.length} 条，超过上限 ${kMaxFacilityWords} 条，整项未采纳`,
+      error: `place.facilities 有 ${items.length} 条，超过上限 ${kMaxWordlistItems} 条，整项未采纳`,
     };
   }
-  const tooLong = items.find((item) => item.length > kMaxFacilityWordLength);
+  const tooLong = items.find((item) => item.length > kMaxWordlistItemLength);
   if (tooLong) {
     return {
-      error: `place.facilities 里「${tooLong.slice(0, 8)}…」有 ${tooLong.length} 字，超过单条上限 ${kMaxFacilityWordLength} 字，整项未采纳`,
+      error: `place.facilities 里「${tooLong.slice(0, 8)}…」有 ${tooLong.length} 字，超过单条上限 ${kMaxWordlistItemLength} 字，整项未采纳`,
     };
   }
 
@@ -350,117 +354,21 @@ export function parseIntentRules(raw: string): WebSearchRules | undefined {
 let activeRules: WebSearchRules = kDefaultIntentRules;
 let compiled: CompiledRules = compileWebSearchRules(activeRules);
 
-/** 当前生效规则的来源：外部词表文件，还是随镜像发布的内置词表 */
-export type WordlistSource = 'external' | 'builtin';
-
-let activeRulesSource: WordlistSource = 'builtin';
-let activeRulesFile: string | undefined;
-
 /** 当前生效的规则（只读用途，比如 /health 展示） */
 export function getWebSearchRules() {
   return activeRules;
 }
 
 /**
- * 当前生效规则的来源与文件路径。
- *
- * `/health` 与启动日志都从这里取：只报条数不报来源的话，「以为改了其实没改」
- * 这件事看不出来——条数可能恰好与内置相同，来源却是外部文件。
- */
-export function getWebSearchRulesSource(): { source: WordlistSource; rulesFile?: string } {
-  return {
-    source: activeRulesSource,
-    ...(activeRulesFile ? { rulesFile: activeRulesFile } : {}),
-  };
-}
-
-/**
  * 替换生效规则。
  *
- * 传 `undefined` 恢复内置默认值。
+ * 传 `undefined` 恢复内置默认值。运行期唯一的调用方是 `applyWordlistOverrides`
+ * （见 `wordlists.ts`）：它把设置库里的覆盖值合进这份规则。
  */
 export function setWebSearchRules(rules?: WebSearchRules) {
   activeRules = rules ?? kDefaultIntentRules;
   compiled = compileWebSearchRules(activeRules);
-  // 恢复内置时连来源一起清掉；装载外部文件后由 `loadWebSearchRules` 补上路径，
-  // 否则 `_resetRules` 之后 `/health` 还会显示上一次的外部文件。
-  if (!rules) {
-    activeRulesSource = 'builtin';
-    activeRulesFile = undefined;
-  }
   return activeRules;
-}
-
-/**
- * 外部词表文件只接受这些扩展名。
- *
- * 为什么按扩展名判定而不是「内容像 YAML 就收下」：`yaml.parse` 对 JSON 一律成功
- * （JSON 是 YAML 的子集），按内容判定的话 `.json` 路径永远会被接受，硬切换就名存
- * 实亡。按扩展名判定能把「你配错了」变成一条明确的告警。
- */
-const kRuleFileExtensions = ['.yaml', '.yml'];
-
-/** 加载外部词表的结果：调用方据此选不同的告警文案 */
-export type LoadRulesResult =
-  | { ok: true; path: string }
-  | {
-      ok: false;
-      path: string;
-      /**
-       * - `unsupported-format`：扩展名不是 YAML，按设计不读取
-       * - `missing`：文件不存在
-       * - `unparsable`：读到了但语法坏 / 根节点不是映射
-       */
-      reason: 'unsupported-format' | 'missing' | 'unparsable';
-      /** `missing` 时探测到的同目录同名旧 JSON（只用于提示，绝不读取） */
-      legacyFile?: string;
-    };
-
-/**
- * 从文件加载规则，并返回结果。
- *
- * 只接受 `.yaml` / `.yml`。返回 `ok: false` 时**不修改**当前生效的规则，
- * 由调用方决定是否告警并回落到内置词表——配置写错最坏退化成内置清单，
- * 不能让服务起不来。
- */
-export function loadWebSearchRules(path: string): LoadRulesResult {
-  const file = String(path ?? '').trim();
-  if (!file) return { ok: false, path: file, reason: 'missing' };
-
-  if (!kRuleFileExtensions.includes(extname(file).toLowerCase())) {
-    return { ok: false, path: file, reason: 'unsupported-format' };
-  }
-
-  let raw: string;
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    // 硬切换最常见的故障就是文件名没跟着改：同目录若还留着同名 .json，
-    // 只提示、绝不读取（否则「只认 YAML」就成了空话）
-    // 只换扩展名、保留原目录：直接对绝对路径做 `join(dirname, 完整路径)` 会把
-    // 目录拼重复，探测就永远落空，这条告警等于没有。
-    const legacy = join(dirname(file), `${basename(file, extname(file))}.json`);
-    return {
-      ok: false,
-      path: file,
-      reason: 'missing',
-      ...(existsSync(legacy) ? { legacyFile: legacy } : {}),
-    };
-  }
-
-  const rules = parseIntentRules(raw);
-  if (!rules) return { ok: false, path: file, reason: 'unparsable' };
-
-  setWebSearchRules(rules);
-  // 设施词表与联网规则同在这一份文件里，装载时一起生效。晚一步应用的话，
-  // `/health` 会报「文件已生效」却仍给出兜底条数——正是这个变更要消灭的
-  // 「以为改了其实没改」。
-  setFacilityWords(rules.facilityKeywords);
-  // 装载成功才标记来源：上面几条失败分支都保留内置状态，`/health` 才不会把
-  // 「配了但没读到」报成「外部词表已生效」。
-  activeRulesSource = 'external';
-  activeRulesFile = file;
-  return { ok: true, path: file };
 }
 
 /**
@@ -783,7 +691,32 @@ export const kPlaceNames = [
 export function hasPlaceName(text: string, location?: string) {
   const query = String(text ?? '');
   if (location && query.includes(location)) return true;
-  return kPlaceNames.some((name) => query.includes(name));
+  return activePlaceNames.some((name) => query.includes(name));
+}
+
+/**
+ * 当前生效的地名清单。
+ *
+ * 单独做成可替换的模块状态，是为了让「地区词」能像另外三类词表一样在设置页
+ * 增删：内置清单收了 250 多个省市名，但县级市永远收不全，用户需要自己补。
+ */
+let activePlaceNames: readonly string[] = kPlaceNames;
+
+/** 当前生效的地名清单（只读用途，比如条数上报） */
+export function getPlaceNames(): readonly string[] {
+  return activePlaceNames;
+}
+
+/**
+ * 替换地名清单。
+ *
+ * 传 `undefined` 恢复内置清单；传空数组表示「不再用清单判断有没有提到地点」，
+ * 此时只有与配置地区逐字相同才算提到——从行为上看等于每次都补地区。这条
+ * 三态语义与另外三类词表保持一致。
+ */
+export function setPlaceNames(names?: readonly string[]) {
+  activePlaceNames = names ? Object.freeze([...names]) : kPlaceNames;
+  return activePlaceNames;
 }
 
 /**

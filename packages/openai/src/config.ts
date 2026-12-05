@@ -224,7 +224,8 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
   model: 'gpt-4o-mini',
   apiKey: 'sk-1234567890',
   webSearch: {
-    enabled: false,
+    // 默认开启：线上种子文件一直是 true，配置搬进设置库后要保证新装实例行为不变
+    enabled: true,
     strategy: 'hybrid',
     provider: 'local',
     rulesFile: '',
@@ -245,10 +246,12 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
     },
     fallbackNotice: '联网搜索暂时不可用，以下内容可能不是最新。',
-    notice: '我去搜索一下，请稍等。',
+    // 与 server 侧默认值逐字一致：线上种子文件里写的就是这句
+    notice: '我搜索一下',
   },
   amap: {
-    enabled: false,
+    // 默认开启：与线上种子文件一致
+    enabled: true,
     apiKey: '',
     deviceLocation: '',
     endpoint: 'https://restapi.amap.com/v5/place',
@@ -264,8 +267,8 @@ export const kDefaultOpenAIConfig: OpenAIConfig = {
     weatherNotice: '',
   },
   market: {
-    // 默认关闭：老部署升级后行为完全不变，要行情就显式打开
-    enabled: false,
+    // 默认开启：与线上种子文件一致；行情接口不需要任何 Key
+    enabled: true,
     quoteEndpoint: 'https://hq.sinajs.cn/list',
     suggestEndpoint: 'https://suggest3.sinajs.cn/suggest/',
     // 接口有防盗链：不带这个头直接 403
