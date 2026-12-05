@@ -74,7 +74,11 @@ docker run -it --rm -v $(pwd)/config.js:/app/config.js migpt-next:local   # 运�
 
 本仓库已配置 GitHub Actions：推送版本 tag 后自动构建 **多架构镜像（amd64 + arm64）** 并发布到 GitHub 容器仓库。**你不需要装 Node.js，也不需要 `pnpm build`**，装好 Docker 拉下来就能跑。
 
-发布的是 **HTTP API 服务版**镜像：配置全部通过环境变量注入。接口统一挂在 `/api` 下（`/api/health`、`/api/say`、`/api/ask`），页面挂在 `/`——适合给其他程序（Home Assistant、自建脚本、智能体）调用，也能直接在浏览器里打开控制台。
+发布的是 **HTTP API 服务版**镜像：凭据经环境变量注入（`MI_*` / `API_TOKEN` /
+`PORT` 等身份与部署必需项），**运行时行为配置（模型地址、Key、联网/高德/行情
+开关、提示词、地区、词表等）在部署后的控制台「设置」页填写**，存
+`/data/settings.db`，优先级为 环境变量 > 设置页 > 代码默认值——不再有运行期
+配置文件。接口统一挂在 `/api` 下（`/api/health`、`/api/say`、`/api/ask`），页面挂在 `/`——适合给其他程序（Home Assistant、自建脚本、智能体）调用，也能直接在浏览器里打开控制台。
 
 要用子路径（例如反向代理把服务挂在 `https://example.com/migpt`），设环境变量 `BASE_PATH=/migpt` 即可：页面变成 `/migpt/`，接口变成 `/migpt/api/…`，**不需要重新构建镜像**。不设默认就是 `/`。
 
@@ -187,7 +191,7 @@ curl -X POST http://localhost:3000/api/ask \
 - **查不了就直说**：缺位置会追问（绝不拿模型编的坐标去查），查无结果说没找到，接口失败说这次没查成——这三种情况都不会交给模型自由发挥，否则它会把「没找到」说成「附近有三家药店」；
 - **只播报查到的**：最多两个地点，带地址；距离一律说明是直线距离。
 
-启用方式（Key 只走环境变量，不进镜像也不进配置文件）：
+启用方式（Key 只走环境变量设置页的密钥库，不进镜像）：
 
 ```shell
 -e AMAP_ENABLED=true \
@@ -205,9 +209,11 @@ curl -X POST http://localhost:3000/api/ask \
 | `AMAP_RADIUS` | `3000` | 周边搜索半径（米） |
 | `AMAP_NOTICE` | `我查一下地图，请稍等。` | 查地图前播报的提示语，留空则不播 |
 
-配置文件 `app.yaml`（默认 `/etc/migpt/app.yaml`，可用 `CONFIG_FILE` 改路径）里也能写
-`openai.amap.enabled` / `deviceLocation` / `timeoutMs` / `maxResults` / `radius` / `notice`，
-但 **`apiKey` 只认环境变量**——配置文件会被挂成 ConfigMap，谁都能看。
+参数也可以不放环境变量——部署后的应用**设置页**（控制台底栏「设置」）里以
+`openai.amap.*` 对应的字段（开关、设备坐标、超时、条数、半径、提示语）逐项可改，
+保存即生效，优先级是 **环境变量 > 设置页 > 代码默认值**。
+但 **`apiKey` 只认环境变量与设置页的密钥库**——两处都不在镜像里，也不再有
+「配置文件挂 ConfigMap」这条路径（旧版的 `app.yaml` / `CONFIG_FILE` 机制已移除）。
 
 **可用版本**：本功能从含该提交的镜像开始提供——手动构建的 `:edge`、以及对应的 `:sha-xxxxxxxx`。
 基线版本 `v0.1.0` 的镜像里没有这个功能；打下一个 `v` 版本 tag 之后，`:latest` 和该版本号才会有。
@@ -255,7 +261,8 @@ curl -X POST http://localhost:3000/api/ask \
 | `HOME_DEVICE_QUERY_TIMEOUT_MS` | `4000` | 取设备清单、读属性的单次超时 |
 | `HOME_DEVICE_SPEC_TIMEOUT_MS` | `8000` | 去规格库解析型号的超时 |
 
-配置文件里对应 `openai.homeDevice.enabled` / `maxDevices` / `queryTimeoutMs` / `specTimeoutMs`。
+设置页里对应「对话里问设备」组的开关与各项超时（存 `/data/settings.db`，
+保存即生效）；仍可用环境变量覆盖（环境变量优先，会把页面对应字段锁成只读）。
 
 ### 2d. 边生成边播报（流式回答）
 回答不再等整段生成完才出声：模型吐出第一句就播第一句，联网搜索、地图、行情这些工具
@@ -279,8 +286,8 @@ curl -X POST http://localhost:3000/api/ask \
 | `MAX_REPLY_LENGTH` | `100` | 单段长度上限（字）。小爱对单条 TTS 文本长度有限制 |
 | `STREAM_PLAYBACK_TIMEOUT_MS` | `30000` | 每段等待播放结束的上限（毫秒）。到点就播下一句，绝不永久停在一句上 |
 
-配置文件里对应 `stream.playback` / `minReplyLength` / `maxReplyLength` / `playbackTimeoutMs`。
-关掉的方式二选一：环境变量 `STREAM_PLAYBACK=false`，或配置文件写 `stream: { playback: false }`。
+设置页里对应「边生成边播报」及其长度/等待上限三项（存 `/data/settings.db`）。
+关掉的方式二选一：环境变量 `STREAM_PLAYBACK=false`，或设置页把「边生成边播报」关掉。
 
 **可用版本**：本功能从含该提交的镜像开始提供——手动构建的 `:edge`、以及对应的 `:sha-xxxxxxxx`。
 

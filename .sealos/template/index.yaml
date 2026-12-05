@@ -7,7 +7,7 @@ spec:
   url: ''
   gitRepo: ''
   author: ''
-  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。凭据可在部署时填写，也可部署后在应用设置里补。
+  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。凭据与行为配置在部署后的应用「设置」页填写（存 /data/settings.db），部署表单不再注入这些环境变量。
   readme: ''
   icon: ''
   templateType: inline
@@ -39,43 +39,31 @@ spec:
       type: string
       default: ''
       required: false
-    openai_api_key:
-      description: 大模型 API Key
-      type: string
-      default: ''
-      required: false
-    openai_base_url:
-      description: 大模型接口地址，例如 https://ark.cn-beijing.volces.com/api/v3
-      type: string
-      default: https://ark.cn-beijing.volces.com/api/v3
-      required: false
-    openai_model:
-      description: 模型名称或接入点（火山方舟为 ep- 开头）
-      type: string
-      default: ''
-      required: false
     pass_token:
       description: 小米 passToken（可选，密码登录触发安全验证时改用此项）
       type: string
       default: ''
       required: false
-    amap_api_key:
-      description: 高德 Web 服务 Key（可选，填了才能查地点与天气，例如「附近最近的药店在哪」「明天天气怎么样」）
+    # 行为类与凭据类输入不在这里声明：OPENAI_BASE_URL / OPENAI_API_KEY /
+    # OPENAI_MODEL / EXA_API_KEY / AMAP_API_KEY / AMAP_ENABLED /
+    # AMAP_DEVICE_LOCATION / WEB_SEARCH_ENABLED / WEB_SEARCH_RULES_FILE。
+    # 这些项已改为在部署后的应用「设置」页填写，存 /data/settings.db：
+    # 环境变量优先级最高，一旦注入（哪怕是空串也会被逐项核对）就会把设置页
+    # 对应字段标成「来自环境变量」并锁成只读，用户在页面上的修改不再生效。
+    # 所以最简且确定的做法是连 input 一起删掉，让 StatefulSet 的 env 里彻底没有它们；
+    # 排障时要临时用环境变量顶一下，直接在 StatefulSet 里手工加一条 env 即可。
+    image_tag:
+      description: 镜像标签，完整地址为 harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:<tag>。填 Sealos 构建的时间戳
       type: string
-      default: ''
-      required: false
-    amap_device_location:
-      description: 音箱坐标（可选），高德坐标系 GCJ-02，格式「经度,纬度」，例如 117.227239,31.820586
-      type: string
-      default: ''
-      required: false
+      default: '20261204-151651'
+      required: true
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: ${{ defaults.app_name }}-api
   annotations:
-    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:20261130-094706
+    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:${{ inputs.image_tag }}
     deploy.cloud.sealos.io/minReplicas: '1'
     deploy.cloud.sealos.io/maxReplicas: '1'
   labels:
@@ -99,7 +87,7 @@ spec:
       - name: harbor-registry-cred-hp-ns-pqlrtlvc
       containers:
       - name: ${{ defaults.app_name }}-api
-        image: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:20261130-094706
+        image: harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:${{ inputs.image_tag }}
         imagePullPolicy: IfNotPresent
         env:
         - name: API_TOKEN
@@ -112,48 +100,20 @@ spec:
           value: ${{ inputs.pass_token }}
         - name: MI_USER_ID
           value: ${{ inputs.mi_user_id }}
-        - name: OPENAI_API_KEY
-          value: ${{ inputs.openai_api_key }}
-        - name: OPENAI_BASE_URL
-          value: ${{ inputs.openai_base_url }}
-        - name: OPENAI_MODEL
-          value: ${{ inputs.openai_model }}
-        - name: AMAP_ENABLED
-          value: 'true'
-        - name: AMAP_API_KEY
-          value: ${{ inputs.amap_api_key }}
-        - name: AMAP_DEVICE_LOCATION
-          value: ${{ inputs.amap_device_location }}
-        # 实时行情不需要 Key，开关落在外挂的 app.yaml 的 openai.market.enabled 里。
-        # 这里刻意不注入 MARKET_ENABLED：环境变量优先级高于配置文件，
-        # 一旦注入就会把 app.yaml 里的设置盖掉（要临时排障再手动加）。
-        # 查天气前的提示语：默认不播（天气接口约 1 秒返回，与查地图同量级，
-        # 早晨连问几天天气会反复听到同一句）。想播就加一项，例如
-        # - name: AMAP_WEATHER_NOTICE
-        #   value: 我查一下天气
-        # 工作记忆（最近若干轮落盘到 /data/memory，重启后仍能接住上一句）默认开启，
-        # 作用域就是 MI_DID。代码默认值与 config.js 的 memory 段一致：
-        # enabled=true、dir=/data/memory、ttlSeconds=600、maxTurns=0（跟随 historyMaxLength）。
-        # 这里刻意不注入 MEMORY_*：环境变量优先级高于配置文件，注入会把 app.yaml 盖掉。
-        # 要临时回到「无记忆」行为（排查「重启后接住了不该接的话」时用），
-        # 手动加一行即可，无需回滚镜像：
-        # - name: MEMORY_ENABLED
-        #   value: '0'
-        # 边生成边播报（流式回答）默认开启，参数落在外挂的 app.yaml 的 stream 段：
-        # playback=true、minReplyLength=8、playbackTimeoutMs=30000、maxReplyLength=100。
-        # 同样刻意不注入 STREAM_* / MIN_REPLY_LENGTH：环境变量优先级高于配置文件，
-        # 注入会把 app.yaml 盖掉。要临时关掉（排查「听起来像抢话」时用），
-        # 手动加一行即可，无需回滚镜像：
-        # - name: STREAM_PLAYBACK
-        #   value: '0'
-        # 米家设备问答（「我有哪些设备」「插座现在功耗多少」）默认开启，复用已有米家
-        # 登录态，不需要额外 Key。参数落在外挂的 app.yaml 的 openai.homeDevice 段：
-        # enabled=true、maxDevices=6、queryTimeoutMs=4000、specTimeoutMs=8000。
-        # 同样刻意不注入 HOME_DEVICE_*：环境变量优先级高于配置文件，注入会把 app.yaml
-        # 盖掉。要临时关掉（设备类问法回到原问答与搜索策略，并保留小爱原生回答），
-        # 手动加一行即可，无需回滚镜像：
-        # - name: HOME_DEVICE_ENABLED
-        #   value: 'false'
+        # ── 只注入身份与部署必需项 ──────────────────────────────────────────
+        # 运行时行为类环境变量（OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL /
+        # EXA_API_KEY / AMAP_API_KEY / AMAP_ENABLED / AMAP_DEVICE_LOCATION /
+        # WEB_SEARCH_ENABLED / WEB_SEARCH_RULES_FILE）连同上面的 inputs 一并移除：
+        # 配置存进设置库 /data/settings.db，改在应用「设置」页填写（环境变量 >
+        # 设置页 > 代码默认值）。注入这些 env 会把设置页对应字段标记为
+        # 「来自环境变量」并锁成只读，所以要的是「完全不注入」，不声明 input
+        # 是能做到这一点的最简形式（空默认值是否注入取决于模板渲染，不确定）。
+        # 词表也不再挂 ConfigMap（原 -web-search-rules / /etc/migpt 已删），
+        # 改为设置页里的结构化列表。排障时要临时用环境变量，直接在 StatefulSet
+        # 手工加一条 env，不用回滚镜像。
+        # 可以「同批注释掉、需要时手加」的排障开关（默认都由代码默认值/设置页决定）：
+        #   MEMORY_ENABLED、STREAM_PLAYBACK、HOME_DEVICE_ENABLED、
+        #   MARKET_ENABLED、AMAP_WEATHER_NOTICE 等——同上，不注入。
         - name: PORT
           value: '3000'
         resources:
