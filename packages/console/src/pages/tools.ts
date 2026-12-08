@@ -3,7 +3,7 @@
  *
  * 这一页要回答五个问题，缺一个就会退化成「一个表格」：
  *
- * 1. **这份清单从哪来、能不能改**——运行期文件可改、`TOOLS_FILE` 挂进来的只读。
+ * 1. **这份清单从哪来、能不能改**——清单住在设置库里可改、`TOOLS_FILE` 挂进来的只读。
  *    用户点了保存才发现不能改，比一开始就说清楚糟得多。
  * 2. **某个工具为什么没生效**——「清单里关掉了」与「开着但缺变量」是两种处境，
  *    修法完全不同（去开关 / 去填变量），所以用两套文案、两种色调。
@@ -26,40 +26,56 @@
 
 import {
   ApiError,
-  type ToolCallItem,
+  type SettingsResponse,
   type ToolEntry,
   type ToolEnvResponse,
   type ToolEnvVar,
   type ToolState,
-  type ToolTryResponse,
   type ToolsResponse,
   UnauthorizedError,
-  fetchToolCalls,
-  fetchToolCallsOf,
+  fetchSettings,
   fetchToolEnv,
   fetchTools,
   resetTools,
+  saveSettings,
   saveToolEntry,
   saveToolEnv,
   saveTools,
-  tryTool,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
-import { formatClock, formatDuration, formatTime } from '../format.js';
-import { badge, card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
-
-/** 调用记录一页取多少条：够看清最近的调用，又不至于把表格刷得很长 */
-const kCallPageSize = 50;
+import { formatTime } from '../format.js';
+import {
+  badge,
+  card,
+  code,
+  dataCell,
+  empty,
+  kv,
+  loading,
+  notice,
+  refreshButton,
+  stateDot,
+  tableNoticeRow,
+  tablePanelRow,
+} from '../ui.js';
+import {
+  groupVariablesByTool,
+  residualVariablesCard,
+  toolOwnsConfig,
+  toolPanel,
+} from './tool-panel.js';
+import { openToolRecordsDrawer } from './tool-records.js';
+import { openToolTryDrawer } from './tool-try.js';
 
 /** 清单来源到人话的映射：这里决定用户能不能点「保存」 */
 function describeSource(source: string | undefined): string {
   switch (source) {
-    case 'runtime':
-      return '持久卷上的运行期文件（可改写、可热加载）';
+    case 'settings':
+      return '设置库（与密钥同库的 /data/settings.db，可改写、改完即生效）';
     case 'env':
       return 'TOOLS_FILE 指定的文件（只读来源，不在这里改写）';
-    case 'seed':
-      return '镜像内置清单（尚未播种到持久卷）';
+    case 'legacy':
+      return '设置库（已从旧版 /data/tools.yaml 导入一次）';
     default:
       return source ?? '未知';
   }
@@ -90,23 +106,45 @@ function isDisabledReason(reason: string | undefined): boolean {
 
 /* ---------- 清单状态 ---------- */
 
-/** 清单状态卡：来源、路径、能否热更新、改过几次、最近一次为什么失败 */
+/** 清单状态卡：来源、能否改写、改过几次、最近一次为什么失败 */
 function manifestCard(
   tools: ToolsResponse,
   actions: { onReset: () => void; onAdvanced: () => void; busy: boolean; advancedOpen: boolean },
 ): HTMLElement {
-  const children: Child[] = [
-    kv([
-      ['来源', describeSource(tools.source)],
-      ['文件', tools.path ? code(tools.path) : '—'],
-      ['可热更新', tools.hotReload ? stateDot('ok', '是') : stateDot('idle', '否（只读来源）')],
-      ['成功热加载', `${tools.reloads ?? 0} 次`],
-      ['最近重载', formatTime(tools.lastReloadAt)],
-      ['文件修改时间', formatTime(tools.mtime)],
-    ]),
+  const readonly = tools.hotReload === false;
+  const rows: Array<[string, Child]> = [
+    ['来源', describeSource(tools.source)],
+    ['当前清单', tools.builtin ? '镜像内置清单（库里没有覆盖）' : '页面保存的清单'],
+    ['可改写', readonly ? stateDot('idle', '否（只读来源）') : stateDot('ok', '是')],
+    ['成功热加载', `${tools.reloads ?? 0} 次`],
+    ['最近重载', formatTime(tools.lastReloadAt)],
   ];
+  // 只读挂载才需要显示它是哪个文件；设置库来源没有「文件」这件事
+  if (readonly && tools.path) rows.splice(1, 0, ['挂载的文件', code(tools.path)]);
 
-  if (!tools.hotReload) {
+  const children: Child[] = [kv(rows)];
+
+  if (tools.migratedFrom) {
+    children.push(
+      notice(
+        'info',
+        h(
+          'div',
+          null,
+          h('div', null, '已从旧版清单文件导入一次'),
+          h(
+            'div',
+            { class: 'small' },
+            '服务启动时把',
+            code(tools.migratedFrom),
+            '里的内容复制进了设置库；那份文件原样保留，但之后不再被读取。',
+          ),
+        ),
+      ),
+    );
+  }
+
+  if (readonly) {
     children.push(
       notice(
         'warn',
@@ -117,16 +155,18 @@ function manifestCard(
           h(
             'div',
             { class: 'small' },
-            '要在这里改，请去掉 TOOLS_FILE，让服务使用持久卷上的 /data/tools.yaml（首次启动会自动播种）。',
+            h(
+              'div',
+              null,
+              '清单来自环境变量 TOOLS_FILE 挂进来的文件。要在这里改，请去掉 TOOLS_FILE 并重启服务；' +
+                '之后清单改由设置库保存（首次启动会把旧版 /data/tools.yaml 导入一次，没有就沿用内置清单）。',
+            ),
           ),
         ),
       ),
     );
   }
 
-  // 文件里的内容没能用上，分两种时机，文案必须不同：
-  // - 启动时就错：文件里那份**从未**生效过，当前跑的是内置清单；
-  // - 运行中被改错：服务沿用上一份可用清单。
   if (tools.lastError && tools.fallback) {
     children.push(
       notice(
@@ -134,12 +174,12 @@ function manifestCard(
         h(
           'div',
           null,
-          h('div', null, '启动时清单文件里的内容不可用，当前按内置清单提供工具：'),
+          h('div', null, '启动时设置库里的清单不可用，当前按内置清单提供工具：'),
           h('div', { class: 'small' }, tools.lastError),
           h(
             'div',
             { class: 'small', style: 'margin-top:6px' },
-            '文件里那份改动因此从未生效过。修好并在「整份 YAML」里保存一次，或点「重置为内置清单」以文件为准。',
+            '库里那份改动因此从未生效过。修好并在「整份 YAML」里保存一次，或点「重置为内置清单」回到内置版本。',
           ),
         ),
       ),
@@ -493,6 +533,14 @@ function joinTools(
   }));
 }
 
+/**
+ * 工具清单的列名。
+ *
+ * 表头与窄屏卡片里的列名标签都取自这里：两处各写一份的话，改了表头忘了标签，
+ * 窄屏会显示上一版列名——这种偏差只在手机上出现，宽屏完全看不出来。
+ */
+const kToolColumns = ['名字', '来源', '顺序', '状态', '原因', '操作'];
+
 interface RowHandlers {
   onToggle: (name: string, enable: boolean) => void;
   onMove: (name: string, to: number) => void;
@@ -500,6 +548,8 @@ interface RowHandlers {
   onDelete: (name: string) => void;
   onTry: (name: string) => void;
   onCalls: (name: string) => void;
+  /** 展开/收起配置面板：`undefined` 表示收起当前那条 */
+  onConfig: (name: string | undefined) => void;
 }
 
 /**
@@ -514,7 +564,17 @@ function toolRow(
   index: number,
   total: number,
   handlers: RowHandlers,
-  context: { busy: boolean; hotReload: boolean; confirmName?: string },
+  context: {
+    busy: boolean;
+    hotReload: boolean;
+    confirmName?: string;
+    /** 当前展开的是哪一条 */
+    openName?: string;
+    /** 这条工具有没有可改的配置（有归属字段或引用变量） */
+    hasConfig: boolean;
+    /** 展开时插在这一行下面的面板 */
+    panel?: HTMLElement;
+  },
 ): HTMLElement {
   const state = item.state;
   const entry = item.entry;
@@ -530,7 +590,31 @@ function toolRow(
   const canWrite = !context.busy && context.hotReload;
   const confirming = context.confirmName === item.name;
 
-  const actions: Child[] = [
+  const open = context.openName === item.name;
+  const actions: Child[] = [];
+
+  /**
+   * 「配置」只在真的有东西可配时出现。
+   *
+   * 给每一行都放一个按钮、点开说「不需要配置」，用户会以为这条工具坏了；反过来
+   * 只有一条工具缺 Key 却没有入口，他只能去设置页猜。
+   */
+  if (context.hasConfig) {
+    actions.push(
+      h(
+        'button',
+        {
+          class: `btn ${open ? 'btn--primary' : 'btn--outline'} btn--sm`,
+          type: 'button',
+          'aria-expanded': open ? 'true' : 'false',
+          onclick: () => handlers.onConfig(open ? undefined : item.name),
+        },
+        open ? '收起配置' : '配置',
+      ),
+    );
+  }
+
+  actions.push(
     h(
       'button',
       {
@@ -581,7 +665,7 @@ function toolRow(
       },
       '下移',
     ),
-  ];
+  );
 
   if (declarative) {
     actions.push(
@@ -608,74 +692,93 @@ function toolRow(
     );
   }
 
+  /*
+   * 每一格都带列名标签：窄屏下这张表会变成「一行一卡」，列名由 CSS 从
+   * `data-label` 取。标签与上面 `toolsTable` 里的表头同源（都取自 kToolColumns），
+   * 改了表头不改进这里，窄屏会显示上一版列名。
+   */
   const row = h(
     'tr',
     null,
-    h('td', null, code(item.name)),
-    h('td', null, declarative ? badge('neutral', '页面新增') : badge('neutral', '内置实现')),
-    h('td', { class: 'mono' }, String(entry?.position ?? state?.order ?? index + 1)),
-    h('td', null, status),
+    dataCell('名字', code(item.name)),
+    dataCell('来源', declarative ? badge('neutral', '页面新增') : badge('neutral', '内置实现')),
+    dataCell('顺序', { node: String(entry?.position ?? state?.order ?? index + 1), class: 'mono' }),
+    dataCell('状态', status),
     // 原因单独一列：关掉只是一个词，缺变量要能读到具体变量名
-    h('td', { class: 'small' }, state?.available ? '—' : (state?.reason ?? '—')),
-    h('td', null, h('div', { class: 'row' }, ...actions)),
+    dataCell('原因', state?.available ? '—' : (state?.reason ?? '—'), 'small'),
+    dataCell('操作', h('div', { class: 'row' }, ...actions)),
   );
 
-  if (!confirming) return row;
+  const pieces: Child[] = [row];
 
-  return h(
-    'tbody',
-    null,
-    row,
-    h(
-      'tr',
-      null,
-      h(
-        'td',
-        { colspan: '6' },
-        notice(
-          'warn',
+  /**
+   * 配置面板紧跟在被点的那一行下面，而不是弹窗。
+   *
+   * 弹窗会把清单盖住，用户改完一项想对照「上面那条工具现在是什么状态」时得先关掉；
+   * 内联在行下，工具名、状态、原因都还在视野里。
+   */
+  if (open && context.panel) {
+    pieces.push(tablePanelRow(context.panel, kToolColumns.length));
+  }
+
+  if (!confirming) return h('tbody', null, ...pieces);
+
+  pieces.push(
+    tableNoticeRow(
+      notice(
+        'warn',
+        h(
+          'div',
+          null,
+          h('div', null, `确认删除「${item.name}」？`),
           h(
             'div',
-            null,
-            h('div', null, `确认删除「${item.name}」？`),
+            { class: 'small' },
+            '删除后该工具立刻不可用，对话里再也不会命中它。它引用过的变量取值仍留在库里，但不再被任何工具使用。',
+          ),
+          h(
+            'div',
+            { class: 'row', style: 'margin-top:6px' },
             h(
-              'div',
-              { class: 'small' },
-              '删除后该工具立刻不可用，对话里再也不会命中它。它引用过的变量取值仍留在库里，但不再被任何工具使用。',
+              'button',
+              {
+                class: 'btn btn--danger btn--sm',
+                type: 'button',
+                onclick: () => handlers.onDelete(item.name),
+              },
+              '确认删除',
             ),
             h(
-              'div',
-              { class: 'row', style: 'margin-top:6px' },
-              h(
-                'button',
-                {
-                  class: 'btn btn--danger btn--sm',
-                  type: 'button',
-                  onclick: () => handlers.onDelete(item.name),
-                },
-                '确认删除',
-              ),
-              h(
-                'button',
-                {
-                  class: 'btn btn--ghost btn--sm',
-                  type: 'button',
-                  onclick: () => handlers.onDelete(''),
-                },
-                '取消',
-              ),
+              'button',
+              {
+                class: 'btn btn--ghost btn--sm',
+                type: 'button',
+                onclick: () => handlers.onDelete(''),
+              },
+              '取消',
             ),
           ),
         ),
       ),
+      kToolColumns.length,
     ),
   );
+
+  return h('tbody', null, ...pieces);
 }
 
 function toolsTable(
   rows: Array<{ entry?: ToolEntry; state?: ToolState; name: string }>,
   handlers: RowHandlers,
-  context: { busy: boolean; hotReload: boolean; confirmName?: string },
+  context: {
+    busy: boolean;
+    hotReload: boolean;
+    confirmName?: string;
+    openName?: string;
+    /** 给被展开那条工具的面板；其余行看不到它 */
+    panel?: HTMLElement;
+    hasConfig: (name: string) => boolean;
+  },
 ): HTMLElement {
   if (rows.length === 0) {
     return card(
@@ -702,378 +805,19 @@ function toolsTable(
       h(
         'table',
         { class: 'table' },
-        h(
-          'thead',
-          null,
-          h(
-            'tr',
-            null,
-            h('th', null, '名字'),
-            h('th', null, '来源'),
-            h('th', null, '顺序'),
-            h('th', null, '状态'),
-            h('th', null, '原因'),
-            h('th', null, '操作'),
-          ),
+        h('thead', null, h('tr', null, ...kToolColumns.map((column) => h('th', null, column)))),
+        ...rows.map((item, index) =>
+          toolRow(item, index, rows.length, handlers, {
+            ...context,
+            hasConfig: context.hasConfig(item.name),
+          }),
         ),
-        ...rows.map((item, index) => toolRow(item, index, rows.length, handlers, context)),
       ),
     ),
   );
 }
 
 /* ---------- 变量 ---------- */
-
-/** 一条变量的填写行 */
-function envRow(
-  variable: ToolEnvVar,
-  handlers: { onSave: (name: string, value: string) => void; onClear: (name: string) => void },
-  busy: boolean,
-): HTMLElement {
-  const input = h('input', {
-    class: 'input',
-    type: 'password',
-    autocomplete: 'new-password',
-    placeholder: variable.configured
-      ? `已配置 ${variable.masked ? `（${variable.masked}）` : ''}，留空表示不改`
-      : '未配置，填入取值后保存',
-  }) as HTMLInputElement;
-  if (variable.source === 'env') {
-    // 环境变量优先：页面写了也压不过它，所以直接禁填并说明去哪儿改
-    input.disabled = true;
-  }
-
-  return h(
-    'div',
-    { class: 'field' },
-    h(
-      'div',
-      { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
-      code(variable.name),
-      variable.configured
-        ? stateDot('ok', variable.source === 'env' ? '来自环境变量' : '已填')
-        : stateDot('warn', '未填写'),
-      // 说清是哪个工具要它：变量名是用户自己起的，光看名字往往不知道用途
-      h('span', { class: 'small muted' }, `被 ${variable.tools.join('、')} 使用`),
-    ),
-    h('div', { class: 'row', style: 'gap:8px;align-items:center' }, input),
-    variable.source === 'env'
-      ? h(
-          'div',
-          { class: 'small muted' },
-          `${variable.name} 已由环境变量提供，环境变量优先，页面写入不会生效。要改它，请改部署里的环境变量。`,
-        )
-      : null,
-    h(
-      'div',
-      { class: 'row' },
-      h(
-        'button',
-        {
-          class: 'btn btn--outline btn--sm',
-          type: 'button',
-          disabled: busy || input.disabled,
-          onclick: () => {
-            if (!input.value.trim()) return;
-            handlers.onSave(variable.name, input.value);
-            input.value = '';
-          },
-        },
-        '保存取值',
-      ),
-      variable.inStore
-        ? h(
-            'button',
-            {
-              class: 'btn btn--ghost btn--sm',
-              type: 'button',
-              disabled: busy || input.disabled,
-              onclick: () => handlers.onClear(variable.name),
-            },
-            '清除已填取值',
-          )
-        : null,
-    ),
-  );
-}
-
-/**
- * 变量卡。
- *
- * 变量与声明分开的后果之一：清单里只有名字引用，值是另一处。所以这张卡是「工具为什么
- * 不可用」的第二个答案（第一个是清单里的开关）。
- */
-function envCard(
-  state:
-    | { kind: 'loading' }
-    | { kind: 'error'; message: string }
-    | { kind: 'data'; data: ToolEnvResponse },
-  handlers: { onSave: (name: string, value: string) => void; onClear: (name: string) => void },
-  busy: boolean,
-): HTMLElement {
-  if (state.kind === 'loading') {
-    return card({ title: '工具变量' }, loading('正在读取变量…'));
-  }
-  if (state.kind === 'error') {
-    return card({ title: '工具变量' }, empty('读取变量失败。', h('div', null, state.message)));
-  }
-
-  const variables = state.data.vars ?? [];
-  const body: Child[] =
-    variables.length === 0
-      ? [
-          empty(
-            '当前清单没有引用任何变量。',
-            h(
-              'div',
-              null,
-              '工具需要凭据时，在「请求头」里写 ${变量名}（例如 "Authorization": "Bearer ${MY_TOKEN}"），保存后这里会出现可填写的变量。',
-            ),
-          ),
-        ]
-      : [
-          // 局限写在卡片里而不是藏进文档：填了变量、工具仍「缺变量」时，这是唯一线索
-          notice(
-            'info',
-            h(
-              'div',
-              { class: 'small' },
-              state.data.note ?? '变量只能用于请求头（request.headers 里的 ${NAME}）。',
-            ),
-          ),
-          ...variables.map((variable) => envRow(variable, handlers, busy)),
-        ];
-
-  if (state.data.available === false) {
-    body.unshift(
-      notice(
-        'warn',
-        h(
-          'div',
-          { class: 'small' },
-          '变量存储不可用（目录不可写），这一页保存不了取值；请改用环境变量。',
-        ),
-      ),
-    );
-  }
-
-  return card(
-    {
-      title: '工具变量',
-      desc: '取值单独存放，不写进清单，导出或分享清单不会带出取值',
-      flush: false,
-    },
-    ...body,
-  );
-}
-
-/* ---------- 调用记录 ---------- */
-
-/**
- * 试调用结果卡。
- *
- * 一次试调用只留一条结论，四种结局分别呈现：正在跑、拿到了结果、没拿到（带服务端
- * 按原因写好的下一步）、请求本身失败。最后那种与「工具报错」必须分开——前者是
- * 页面连不上服务，后者是服务连不上目标，误判会让人去改一个没坏的东西。
- *
- * 结果卡不放历史：历史在下面的调用记录区，那里才是「平时有没有被用到」的证据。
- */
-function tryCard(
-  state:
-    | { kind: 'running'; name: string }
-    | { kind: 'done'; name: string; result: ToolTryResponse }
-    | { kind: 'error'; name: string; message: string }
-    | undefined,
-  handlers: { onClose: () => void },
-): HTMLElement | null {
-  if (!state) return null;
-
-  const head = h(
-    'div',
-    { class: 'row' },
-    h(
-      'button',
-      { class: 'btn btn--ghost btn--sm', type: 'button', onclick: handlers.onClose },
-      '收起',
-    ),
-  );
-
-  if (state.kind === 'running') {
-    return card(
-      { title: `试调用：${state.name}`, desc: '正在按声明发一次真实请求', actions: head },
-      loading('正在试调用…'),
-    );
-  }
-
-  if (state.kind === 'error') {
-    return card(
-      { title: `试调用：${state.name}`, actions: head },
-      notice(
-        'bad',
-        h(
-          'div',
-          null,
-          h('div', null, '请求没有发出去：页面没能把这个试调用送到服务端。'),
-          h('div', { class: 'small' }, state.message),
-        ),
-      ),
-    );
-  }
-
-  const result = state.result;
-  const body: Child[] = [
-    h(
-      'div',
-      { class: 'row', style: 'gap:8px;align-items:center;flex-wrap:wrap' },
-      result.ok ? stateDot('ok', '拿到了结果') : stateDot('warn', '没有拿到结果'),
-      h('span', { class: 'small muted' }, `耗时 ${formatDuration(result.durationMs)}`),
-      // 原因码给出来：排障时要能把它贴给别人，文案会随版本改
-      h('span', { class: 'small muted' }, `原因 ${result.reason}`),
-    ),
-    // 文案原样来自服务端：四种失败处境的下一步是它按原因写的，页面重写一遍只会分叉
-    notice(result.ok ? 'ok' : 'warn', h('div', null, result.message)),
-  ];
-
-  if (result.text) {
-    body.push(
-      h(
-        'div',
-        { class: 'stack', style: 'margin-top:8px' },
-        h(
-          'div',
-          { class: 'small muted' },
-          result.outcome === 'reply'
-            ? '工具自己给出的答复（问答里会逐字播报，不交给模型改写）：'
-            : '取到的参考资料（问答里会注入提示词，由模型组织成回答）：',
-        ),
-        h('pre', { class: 'code', style: 'white-space:pre-wrap;margin:0' }, result.text),
-      ),
-    );
-  }
-
-  body.push(
-    h(
-      'div',
-      { class: 'small muted', style: 'margin-top:8px' },
-      '试调用不发进对话、不写调用记录：它只回答「这条工具现在通不通」。',
-    ),
-  );
-
-  return card({ title: `试调用：${state.name}`, actions: head }, ...body);
-}
-
-/** 一条调用记录 */
-function callRow(call: ToolCallItem): HTMLElement {
-  return h(
-    'tr',
-    null,
-    h('td', { class: 'mono' }, formatClock(call.ts)),
-    h('td', null, code(call.tool)),
-    h('td', { class: 'small' }, call.trigger),
-    h('td', { class: 'mono' }, formatDuration(call.durationMs)),
-    h('td', null, call.cached ? badge('neutral', '命中') : badge('neutral', '未命中')),
-    h(
-      'td',
-      null,
-      call.ok ? badge('ok', '成功') : badge('warn', '未取到'),
-      call.error ? h('div', { class: 'small', style: 'margin-top:4px' }, call.error) : null,
-    ),
-  );
-}
-
-/** 调用记录区：三态（关闭 / 空 / 有数据）必须分开呈现 */
-function callsCard(
-  state:
-    | { kind: 'loading' }
-    | { kind: 'disabled'; reason?: string }
-    | { kind: 'error'; message: string }
-    | { kind: 'list'; calls: ToolCallItem[]; total: number; tool?: string },
-  filter: { tool: string; onChange: (tool: string) => void },
-  toolNames: string[],
-): HTMLElement {
-  const head = h(
-    'div',
-    { class: 'row' },
-    h(
-      'select',
-      {
-        class: 'input',
-        onchange: (event: Event) => filter.onChange((event.target as HTMLSelectElement).value),
-      },
-      h('option', { value: '', selected: !filter.tool }, '全部工具'),
-      ...toolNames.map((name) =>
-        h('option', { value: name, selected: filter.tool === name }, name),
-      ),
-    ),
-  );
-
-  let body: Child;
-  if (state.kind === 'loading') {
-    body = loading('正在读取调用记录…');
-  } else if (state.kind === 'disabled') {
-    // 关闭态绝不能用空表表达：那样看起来像「没人调用过」
-    body = empty(
-      '调用记录已关闭。',
-      h(
-        'div',
-        null,
-        state.reason ? `${state.reason}。` : '',
-        '工具照常执行，只是不留痕。要打开记录，请把 /data/app.yaml 里的 tools.records.enabled 设为 true（或去掉 TOOLS_RECORDS_ENABLED=0）后重启。',
-      ),
-    );
-  } else if (state.kind === 'error') {
-    body = empty('读取调用记录失败。', h('div', null, state.message));
-  } else if (state.calls.length === 0) {
-    // 空表有两种：「一次都还没调过」与「这条工具没被调过」。合并成一句会让人以为
-    // 记录功能坏了，或者反过来以为这条工具已经被模型用过
-    body = filter.tool
-      ? empty(
-          `「${filter.tool}」还没有调用记录。`,
-          h(
-            'div',
-            null,
-            '它被对话用到之后，这里会出现一条记录；其它工具的记录请把筛选切回「全部工具」。',
-          ),
-        )
-      : empty('还没有调用记录。', h('div', null, '下一次工具被调用后，这里会出现一条记录。'));
-  } else {
-    body = h(
-      'div',
-      { class: 'table-wrap' },
-      h(
-        'table',
-        { class: 'table' },
-        h(
-          'thead',
-          null,
-          h(
-            'tr',
-            null,
-            h('th', null, '时间'),
-            h('th', null, '工具'),
-            h('th', null, '触发方式'),
-            h('th', null, '耗时'),
-            h('th', null, '缓存'),
-            h('th', null, '结局'),
-          ),
-        ),
-        h('tbody', null, ...state.calls.map(callRow)),
-      ),
-    );
-  }
-
-  return card(
-    {
-      title: '调用记录',
-      desc:
-        state.kind === 'list'
-          ? `${filter.tool ? `已按「${filter.tool}」筛选：` : ''}最近 ${state.calls.length} 条 / 共 ${state.total} 条（只存摘要，不存入参与正文）`
-          : '只存摘要，不存入参与正文',
-      actions: head,
-    },
-    body,
-  );
-}
 
 /* ---------- 整份 YAML（高级） ---------- */
 
@@ -1167,8 +911,14 @@ function advancedDrawer(options: {
  */
 export async function renderTools(container: HTMLElement, options: { onUnauthorized: () => void }) {
   let data: ToolsResponse | undefined;
-  let filterTool = '';
   let busy = false;
+  /**
+   * 「刷新」进行中。
+   *
+   * 与 `busy` 分开：`busy` 是「有写操作在飞」（表单与行内按钮都要禁用），刷新是
+   * 原地重读，不该把整页锁住——用户看得见加载态即可，仍可以点开别的行。
+   */
+  let refreshing = false;
   let advancedOpen = false;
   /** 正在编辑的工具名；空串表示「新增」；`undefined` 表示表单关着 */
   let editing: { name?: string } | undefined;
@@ -1178,26 +928,32 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
   let actionError: string | undefined;
   /** 表单自己的失败原因（服务端原话），只显示在表单里 */
   let formError: string | undefined;
-  /**
-   * 最近一次试调用的结论。
-   *
-   * 一次只留一条：试调用是「验证这一条通不通」，不是历史记录（历史在下面的
-   * 调用记录区）。留着上一条会让人对着旧结果改新配置。
-   */
-  let tryState:
-    | { kind: 'running'; name: string }
-    | { kind: 'done'; name: string; result: ToolTryResponse }
-    | { kind: 'error'; name: string; message: string }
-    | undefined;
+  /** 工具变量：按工具分组进各自面板，残留的单独一张卡 */
   let envState:
     | { kind: 'loading' }
     | { kind: 'error'; message: string }
     | { kind: 'data'; data: ToolEnvResponse } = { kind: 'loading' };
-  let callsState:
+  /**
+   * 设置字段清单：面板按 `tools` 归属从它里面筛。
+   *
+   * 与 `/tools`、`/settings/tool-env` 分开取，但**三份数据一起决定**面板的样子：
+   * 字段有没有、变量填没填、工具开关是开是关。任一份没回来就画不出完整面板，
+   * 所以面板只在全部到齐后出现。
+   */
+  let settingsState:
     | { kind: 'loading' }
-    | { kind: 'disabled'; reason?: string }
     | { kind: 'error'; message: string }
-    | { kind: 'list'; calls: ToolCallItem[]; total: number; tool?: string } = { kind: 'loading' };
+    | { kind: 'data'; data: SettingsResponse } = { kind: 'loading' };
+  /** 当前展开配置的是哪一条工具 */
+  let openTool: string | undefined;
+  /**
+   * 是否已经做过「首次自动展开」。
+   *
+   * 只做一次：之后用户收起面板是他自己的选择，每次重画都再展开会让人没法收起。
+   */
+  let autoOpened = false;
+  /** 面板里保存单项的结果：就地显示，不影响上面「工具清单」的动作错误区 */
+  let panelError: string | undefined;
 
   const slots = {
     head: h('div'),
@@ -1205,11 +961,7 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
     form: h('div'),
     advanced: h('div'),
     table: h('div'),
-    // 结果卡放在清单**下面**：点某一行的「试调用」时，如果它插在清单上方，
-    // 整张表会被推下去，刚才点的那一行会跑到手指外面
-    try: h('div'),
     env: h('div'),
-    calls: h('div'),
   };
 
   /**
@@ -1229,7 +981,11 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
           'div',
           null,
           h('h1', { class: 'page-head__title' }, '工具'),
-          h('p', { class: 'page-head__desc' }, '逐条管理工具、填写变量，并查看每一次调用的记录'),
+          h(
+            'p',
+            { class: 'page-head__desc' },
+            '逐条管理工具、填写变量；每条工具的调用记录在它自己的抽屉里',
+          ),
         ),
         h(
           'div',
@@ -1248,11 +1004,7 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
             },
             '新增工具',
           ),
-          h(
-            'button',
-            { class: 'btn btn--outline', type: 'button', onclick: () => void boot() },
-            '刷新',
-          ),
+          refreshButton({ busy: refreshing, onclick: () => void refresh() }),
         ),
       ),
       actionError ? notice('bad', h('div', { class: 'small' }, actionError)) : null,
@@ -1265,6 +1017,42 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
 
     const rows = joinTools(data);
     const hotReload = data.hotReload === true;
+
+    /**
+     * 面板数据：字段清单与变量表都到位才筛得出「这条工具有什么可配」。
+     *
+     * 变量按 `vars[].tools` 分到各条工具；工具关掉时面板仍可打开——用户常常是
+     * 「因为缺 Key 才不可用」，而关掉与缺依赖是两件事，都要能在这里看清。
+     */
+    const settings = settingsState.kind === 'data' ? settingsState.data : undefined;
+    const vars = envState.kind === 'data' ? (envState.data.vars ?? []) : ([] as ToolEnvVar[]);
+    const { byTool, residual } = groupVariablesByTool(vars);
+    const panelData = (name: string) => toolOwnsConfig(name, settings, byTool);
+    const hasConfig = (name: string) => {
+      const owned = panelData(name);
+      return owned.fields.length > 0 || owned.variables.length > 0;
+    };
+
+    /**
+     * 首次加载时自动展开「不可用且原因看起来是缺配置」的那一条。
+     *
+     * 用户带着「search_places 为什么不能用」的问题进来，答案在面板里；让他再点一次
+     * 「配置」才看得到，等于把答案又藏了一层。只自动展开一条，且只在用户还没手动
+     * 展开/收起过时做一次（`autoOpened` 保证不反复抢焦点）。
+     */
+    const dataReady = settingsState.kind === 'data' && envState.kind === 'data';
+    if (dataReady && !autoOpened && openTool === undefined) {
+      const broken = rows.find(
+        (row) =>
+          row.state?.available === false &&
+          !isDisabledReason(row.state?.reason) &&
+          hasConfig(row.name),
+      );
+      if (broken) openTool = broken.name;
+      // 只有「都到齐了」才算做过一次：首帧时变量/字段还在路上，这里的判定必然为空，
+      // 那时就写下 `autoOpened` 会让自动展开永远不发生
+      autoOpened = true;
+    }
 
     render(
       slots.manifest,
@@ -1367,53 +1155,125 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
             confirmName = undefined;
             void mutate(() => saveToolEntry({ action: 'remove', name }));
           },
-          onTry: (name) => void runTry(name),
+          onTry: (name) => {
+            // 参数定义来自清单里的 `params`（工具 describe() 的原样）。拿不到声明时
+            // 抽屉会说明只能发空参数，而不是把它当成「不需要参数」。
+            const target = rows.find((item) => item.name === name);
+            openToolTryDrawer({
+              name,
+              params: target?.state?.params,
+              onUnauthorized: options.onUnauthorized,
+            });
+          },
           onCalls: (name) => {
-            // 「记录」只是把下面的记录区筛到这一条：记录区已经在页面上，
-            // 再开一个弹窗等于让同一份数据有两个入口
-            filterTool = name;
-            void loadCalls();
+            // 「记录」打开右侧抽屉，筛到这一条；清单留在原位，关掉就回来
+            openToolRecordsDrawer({
+              tool: name,
+              toolNames: rows.map((item) => item.name),
+              onUnauthorized: options.onUnauthorized,
+            });
+          },
+          onConfig: (name) => {
+            openTool = name;
+            panelError = undefined;
+            paint();
           },
         },
-        { busy, hotReload, confirmName },
+        {
+          busy,
+          hotReload,
+          confirmName,
+          openName: openTool,
+          hasConfig,
+          /**
+           * 面板本身在这里现画：它依赖 `rows`（开关状态）与 `settings`（字段），
+           * 两者都只在这一层拿得到。把 `toolPanel` 做成纯函数后，测试仍然可以
+           * 单独构造数据验证它的渲染。
+           */
+          panel:
+            openTool && data
+              ? (() => {
+                  const row = rows.find((item) => item.name === openTool);
+                  const owned = panelData(openTool);
+                  if (settingsState.kind === 'error') {
+                    return notice(
+                      'warn',
+                      h('div', { class: 'small' }, `配置清单读取失败：${settingsState.message}`),
+                    );
+                  }
+                  if (settingsState.kind === 'loading') return loading('正在读取配置项…');
+                  return h(
+                    'div',
+                    { class: 'stack' },
+                    panelError ? notice('bad', h('div', { class: 'small' }, panelError)) : null,
+                    toolPanel({
+                      name: openTool,
+                      kind: row?.entry?.kind ?? row?.state?.source,
+                      fields: owned.fields,
+                      variables: owned.variables,
+                      disabled: row?.entry?.disabled === true,
+                      disabledReason: row?.state?.reason,
+                      busy,
+                      onSaveField: (field, value) => void savePanelField(field.path, value),
+                      onSaveVar: (name, value) => void saveEnv({ set: { [name]: value } }),
+                      onClearVar: (name) => void saveEnv({ unset: [name] }),
+                      onClose: () => {
+                        openTool = undefined;
+                        panelError = undefined;
+                        paint();
+                      },
+                    }),
+                  );
+                })()
+              : undefined,
+        },
       ),
     );
 
-    render(
-      slots.try,
-      tryCard(tryState, {
-        onClose: () => {
-          tryState = undefined;
-          paint();
-        },
-      }),
-    );
-
+    /**
+     * 变量区：原来那张「工具变量」大卡退场，改为「未挂到工具的变量」单列。
+     *
+     * 每条工具自己的变量已经进了它的面板；这里只留清单里没有任何工具引用的残留值。
+     * 不静默隐藏——残留值仍是密钥，用户以为删工具时顺手清了，其实还在库里。
+     */
+    const envUnavailable =
+      envState.kind === 'data' && envState.data.available === false
+        ? notice(
+            'warn',
+            h(
+              'div',
+              { class: 'small' },
+              '变量存储不可用（目录不可写），这一页保存不了取值；请改用环境变量。',
+            ),
+          )
+        : null;
+    const residualCard =
+      envState.kind === 'data'
+        ? residualVariablesCard(
+            residual,
+            {
+              onSave: (name, value) => void saveEnv({ set: { [name]: value } }),
+              onClear: (name) => void saveEnv({ unset: [name] }),
+            },
+            busy,
+          )
+        : null;
     render(
       slots.env,
-      envCard(
-        envState,
-        {
-          onSave: (name, value) => void saveEnv({ set: { [name]: value } }),
-          onClear: (name) => void saveEnv({ unset: [name] }),
-        },
-        busy,
-      ),
-    );
-
-    render(
-      slots.calls,
-      callsCard(
-        callsState,
-        {
-          tool: filterTool,
-          onChange: (tool) => {
-            filterTool = tool;
-            void loadCalls();
-          },
-        },
-        rows.map((row) => row.name),
-      ),
+      envState.kind === 'error'
+        ? card({ title: '工具变量' }, empty('读取变量失败。', h('div', null, envState.message)))
+        : envState.kind === 'loading'
+          ? card({ title: '工具变量' }, loading('正在读取变量…'))
+          : residualCard || envUnavailable
+            ? card(
+                {
+                  title: '未挂到工具的变量',
+                  desc: '清单里没有工具引用这些变量，但取值仍在库里；确认不用后可以清除',
+                },
+                envUnavailable,
+                residualCard,
+              )
+            : null,
     );
   };
 
@@ -1453,6 +1313,68 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
     }
   };
 
+  /**
+   * 面板里保存一项设置。
+   *
+   * 走 `POST /settings`，与设置页同一条路径：生效时机、环境变量固定、鉴权门都只有
+   * 一处实现。响应里的新字段清单直接替换本地那份，面板随之按新值重画——不自己拼
+   * 「保存后应该是什么样」，来源会从 default 变 store，猜一次就会差一拍。
+   */
+  const savePanelField = async (path: string, value: unknown) => {
+    busy = true;
+    panelError = undefined;
+    paint();
+    try {
+      /**
+       * `revision` 必须原样带回。
+       *
+       * 服务端把「带没带版本」当成一致性判断：不带（`undefined`）就永远不等于库里的
+       * 版本，于是**每一次面板保存都被判成并发冲突**——项其实已经写进去了，响应却是
+       * 409。实测到的症状正是「Key 显示已保存、工具仍报缺 Key」，而刷新后才恢复正常。
+       * 设置页一直带这个字段，这里是漏了。
+       */
+      const revision =
+        settingsState.kind === 'data' ? settingsState.data.config.revision : undefined;
+      const response = await saveSettings({
+        set: { [path]: value },
+        revision,
+      });
+      settingsState = { kind: 'data', data: response };
+      // 该路径写了但没成：把服务端原话就地显示，而不是静默重画成原值
+      const failed = response.results.find((item) => item.path === path && !item.ok);
+      if (failed) {
+        // 服务端原话里已经有字段名；再拼一遍路径会读成两句重复的话
+        panelError = failed.error ?? '这一项没有保存成功';
+      } else {
+        /**
+         * 保存成功必须重拉 `/tools`：这一行的「可用 / 缺少依赖」是服务端按**生效配置**
+         * 现算的，`POST /settings` 的响应里没有它。不重拉的话，用户填完 Key 面板显示
+         * 已配置、上面那一行却还写着「缺少依赖」——正是本变更要消灭的分裂。
+         */
+        try {
+          data = { ...data, ...(await fetchTools()) };
+        } catch {
+          // 拉不回来就保留原有状态：这一项已经存进去了，下次刷新也会恢复
+        }
+      }
+    } catch (error) {
+      if (error instanceof UnauthorizedError) {
+        options.onUnauthorized();
+        return;
+      }
+      // 并发冲突：重拉一次清单让面板回到库里的实况，而不是让用户对着旧值再猜
+      if (error instanceof ApiError && error.status === 409) {
+        panelError = describeFailure(error);
+        void loadSettings();
+        return;
+      }
+      panelError = describeFailure(error);
+    } finally {
+      busy = false;
+      paint();
+    }
+  };
+
   /** 写一个变量取值：与工具编辑共用 busy 与错误显示 */
   const saveEnv = async (body: { set?: Record<string, string>; unset?: string[] }) => {
     busy = true;
@@ -1474,32 +1396,6 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
     }
   };
 
-  /**
-   * 试调用一条工具。
-   *
-   * 与写操作分开两条路：它不改任何东西，所以成功后不需要重拉清单，失败也不该
-   * 把错误挂到 `actionError`（那一区说的是「刚才那次改动没成功」，与「这条工具
-   * 现在连不通」是两件事）。结论只进 `tryState`，就地显示在结果卡里。
-   *
-   * 也不复用 `mutate` 的 `busy`：试调用可能要等对方超时（声明里最长 10 秒），
-   * 拿它去锁住整页的按钮会让人觉得页面卡死了。
-   */
-  const runTry = async (name: string) => {
-    tryState = { kind: 'running', name };
-    paint();
-    try {
-      const result = await tryTool(name);
-      tryState = { kind: 'done', name, result };
-    } catch (error) {
-      if (error instanceof UnauthorizedError) {
-        options.onUnauthorized();
-        return;
-      }
-      tryState = { kind: 'error', name, message: describeFailure(error) };
-    }
-    paint();
-  };
-
   const loadEnv = async () => {
     envState = { kind: 'loading' };
     try {
@@ -1514,38 +1410,37 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
     paint();
   };
 
-  const loadCalls = async () => {
-    callsState = { kind: 'loading' };
-    paint();
+  /**
+   * 读设置字段清单。
+   *
+   * 失败不挡住整页：工具清单、变量、记录都能独立工作，只是面板画不出来。
+   * 把失败原因记进 `settingsState`，面板区显示它而不是空白。
+   */
+  const loadSettings = async () => {
+    settingsState = { kind: 'loading' };
     try {
-      /**
-       * 筛到某一条时走 `/tools/<name>/calls`，否则走整表。
-       *
-       * 两条不是重复：按工具的那条让「这一条被用过没有」成为服务端的一个查询条件，
-       * 页面不必先取一页再自己过滤——自己过滤会在记录很多时显示「最近 50 条里没有」，
-       * 而那与「从来没被调用过」是完全不同的结论。
-       */
-      const page = filterTool
-        ? await fetchToolCallsOf(filterTool, { limit: kCallPageSize })
-        : await fetchToolCalls({ limit: kCallPageSize });
-      if (page.disabled) {
-        callsState = { kind: 'disabled', reason: page.reason };
-      } else {
-        callsState = {
-          kind: 'list',
-          calls: page.calls ?? [],
-          total: page.total ?? 0,
-          tool: filterTool || undefined,
-        };
-      }
+      settingsState = { kind: 'data', data: await fetchSettings() };
     } catch (error) {
       if (error instanceof UnauthorizedError) {
         options.onUnauthorized();
         return;
       }
-      callsState = { kind: 'error', message: describeFailure(error) };
+      settingsState = { kind: 'error', message: describeFailure(error) };
     }
     paint();
+  };
+
+  /** 刷新：置加载态 → 重读整表 → 无论成败都复位 */
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    paintHead();
+    try {
+      await boot();
+    } finally {
+      refreshing = false;
+      paintHead();
+    }
   };
 
   const boot = async () => {
@@ -1554,7 +1449,6 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
     render(slots.advanced, null);
     render(slots.table, loading());
     render(slots.env, loading('正在读取变量…'));
-    render(slots.calls, loading('正在读取调用记录…'));
     paintHead();
 
     try {
@@ -1569,25 +1463,16 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
         slots.manifest,
         card(
           { title: '清单状态' },
-          empty(
-            '读取工具清单失败。',
-            h(
-              'div',
-              null,
-              describeFailure(error),
-              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新」重试。'),
-            ),
-          ),
+          empty('读取工具清单失败。', h('div', null, describeFailure(error))),
         ),
       );
       render(slots.table, null);
       render(slots.env, null);
-      render(slots.calls, null);
       return;
     }
 
     paint();
-    await Promise.all([loadEnv(), loadCalls()]);
+    await Promise.all([loadEnv(), loadSettings()]);
   };
 
   render(
@@ -1600,9 +1485,16 @@ export async function renderTools(container: HTMLElement, options: { onUnauthori
       slots.form,
       slots.advanced,
       slots.table,
-      slots.try,
       slots.env,
-      slots.calls,
+      /**
+       * 底部一行指引：调用记录不再常驻在页面上，但「去哪看」必须留一句话。
+       * 具体某条给的入口是行内「记录」，这里回答的是「全部工具」那个入口在哪。
+       */
+      h(
+        'p',
+        { class: 'small muted' },
+        '看某条工具平时被调用过没有，点它那一行的「记录」；试调用不写进记录。',
+      ),
     ),
   );
 

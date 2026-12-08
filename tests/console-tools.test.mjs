@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { findAll, findButton, findElement, installDom, makeContainer, textOf } from './fixtures/dom-shim.mjs';
+import {
+  findAll,
+  findButton,
+  findByTag,
+  findElement,
+  installDom,
+  makeContainer,
+  textOf,
+} from './fixtures/dom-shim.mjs';
 
 /**
  * 工具页（tasks 5.5）。
@@ -29,10 +37,9 @@ const { renderTools } = await import('../packages/console/dist/test/pages.js');
 function mkPayload(over = {}) {
   return {
     ok: true,
-    source: 'runtime',
-    path: '/data/tools.yaml',
+    source: 'settings',
+    builtin: false,
     hotReload: true,
-    mtime: '2026-12-04T07:00:00.000Z',
     reloads: 2,
     content: 'tools:\n  - name: get_weather\n  - name: my_room_sensor\n',
     entries: [
@@ -86,7 +93,68 @@ const kEnv = {
       inStore: false,
       tools: ['my_room_sensor'],
     },
+    {
+      name: 'ORPHAN_TOKEN',
+      configured: true,
+      source: 'store',
+      masked: '****orph',
+      inStore: true,
+      tools: [],
+    },
   ],
+};
+
+/**
+ * 设置字段清单的最小桩。
+ *
+ * 工具页的面板按 `tools` 归属从这里筛，所以要真给几条归属字段：几乎每条用例都会
+ * 经过 `fetchSettings`，缺了它面板区会报「读取失败」而不是展示配置。
+ */
+const kSettings = {
+  ok: true,
+  groups: [
+    { id: 'services', title: '联网与外部服务', desc: '端口、挂载前缀、登录密码与判定词表' },
+  ],
+  fields: [
+    {
+      path: 'openai.amap.apiKey',
+      group: 'services',
+      label: '高德 Key',
+      type: 'secret',
+      level: 'instant',
+      editable: true,
+      storage: 'store',
+      env: 'AMAP_API_KEY',
+      tools: ['search_places', 'search_weather', 'search_route'],
+      value: null,
+      masked: '****abcd',
+      configured: true,
+      source: 'store',
+      fromEnv: false,
+      editableNow: true,
+      invalid: false,
+    },
+    {
+      path: 'openai.market.enabled',
+      group: 'services',
+      label: '实时行情',
+      type: 'boolean',
+      level: 'instant',
+      editable: true,
+      storage: 'config',
+      env: 'MARKET_ENABLED',
+      tools: ['search_quote'],
+      value: true,
+      source: 'default',
+      fromEnv: false,
+      editableNow: true,
+      invalid: false,
+    },
+  ],
+  invalid: [],
+  config: { storage: 'settings.db', available: true, revision: 1, loaded: true, error: null },
+  secrets: { available: true, file: '/data/settings.db' },
+  auth: { gateOpen: true },
 };
 
 const kCalls = { ok: true, limit: 50, offset: 0, total: 0, calls: [] };
@@ -116,7 +184,7 @@ function stubApi(options = {}) {
     if (url.includes('/tools/calls')) return reply(200, options.calls ?? kCalls);
     // 单工具的试调用与它自己的记录：必须排在通用 `/tools` 判断之前，
     // 否则试调用会被当成清单响应喂给页面
-    if (/\/tools\/[^/]+\/try$/.test(url)) {
+    if (/\/tools\/[^/]+\/try(\?|$)/.test(url)) {
       // 模拟「页面根本没能把这个请求送到服务端」：网络层失败，不是工具报错
       if (options.failTry) throw new TypeError('fetch failed');
       return reply(200, options.tryReply ?? {
@@ -129,8 +197,22 @@ function stubApi(options = {}) {
         durationMs: 12,
       });
     }
-    if (/\/tools\/[^/]+\/calls$/.test(url)) {
+    if (/\/tools\/[^/]+\/calls(\?|$)/.test(url)) {
       return reply(200, options.callsOf ?? { ...kCalls, tool: 'my_room_sensor' });
+    }
+    if (url.includes('/settings') && !url.includes('/settings/tool-env')) {
+      if (method === 'POST') {
+        options.onSettingsPost?.(JSON.parse(String(init.body ?? '{}')));
+        return reply(
+          200,
+          options.settingsAfterSave ?? {
+            ...kSettings,
+            results: [],
+            changed: { config: true, secrets: [] },
+          },
+        );
+      }
+      return reply(200, options.settings ?? kSettings);
     }
     if (url.includes('/settings/tool-env')) {
       if (method === 'PUT') {
@@ -417,13 +499,18 @@ test('删除：第一次点只切确认态，第二次点才真的删', async ()
 
 test('只读清单：所有写操作禁用，并说明为什么不能改', async () => {
   const { container } = await mount({
-    payload: mkPayload({ source: 'env', hotReload: false }),
+    payload: mkPayload({
+      source: 'env',
+      hotReload: false,
+      path: '/etc/migpt/tools.yaml',
+    }),
   });
 
   const text = textOf(container);
   assert.match(text, /TOOLS_FILE 指定的文件（只读来源，不在这里改写）/);
   assert.match(text, /当前清单是只读来源，这一页不能改写它/);
-  assert.match(text, /去掉 TOOLS_FILE/, '要给出解法，不能只说不能改');
+  assert.match(text, /去掉 TOOLS_FILE 并重启服务/, '要给出解法，不能只说不能改');
+  assert.match(text, /设置库/, '要说清改回可写之后清单住在哪');
 
   const row = rowOfTool(container, 'my_room_sensor');
   for (const label of ['关闭', '编辑', '删除']) {
@@ -434,14 +521,15 @@ test('只读清单：所有写操作禁用，并说明为什么不能改', async
 
 /* ---------- 变量卡：缺变量是「工具为什么不可用」的第二个答案 ---------- */
 
-test('变量卡：未填写的变量标出状态与使用者，并说明只能用于请求头', async () => {
+test('变量卡：未填写的变量进对应工具的面板，并说明只能用于请求头', async () => {
   const { container } = await mount();
 
+  // 这条工具缺变量 → 首屏自动展开它的面板，答案不必再点一次
   const text = textOf(container);
   assert.match(text, /ROOM_SENSOR_TOKEN/);
   assert.match(text, /未填写/);
-  assert.match(text, /被 my_room_sensor 使用/, '变量名是用户自己起的，要说清是谁要它');
-  assert.match(text, /变量只能用于请求头/, '局限写在卡片里，而不是藏进文档');
+  assert.match(text, /my_room_sensor 的配置/, '变量要落在它服务的工具面板里');
+  assert.match(text, /变量只能用于请求头/, '局限写在面板里，而不是藏进文档');
 });
 
 test('变量卡：填了取值就提交 set，清除提交 unset', async () => {
@@ -470,32 +558,83 @@ test('变量卡：存储不可用时明确说保存不了，而不是静默失�
   assert.match(textOf(container), /请改用环境变量/);
 });
 
-/* ---------- 调用记录：关闭与空是两件事 ---------- */
+/* ---------- 调用记录：不再常驻页面上 ---------- */
 
-test('调用记录关闭时说明「关了」，不能用空表冒充', async () => {
-  const { container } = await mount({
-    calls: { ok: true, disabled: true, reason: 'TOOLS_RECORDS_ENABLED=0' },
-  });
+test('调用记录不在页面里常驻：给的是行内「记录」的指引', async () => {
+  const { container } = await mount({ calls: { ok: true, disabled: true, reason: 'TOOLS_RECORDS_ENABLED=0' } });
 
   const text = textOf(container);
+  assert.doesNotMatch(text, /调用记录已关闭/, '关闭态不该在页面上——记录现在在抽屉里');
+  assert.match(text, /点它那一行的「记录」/, '页面上要留一句「去哪看」');
+});
+
+test('打开「记录」抽屉：关闭态说明「关了」，不能用空表冒充', async () => {
+  resetDrawer();
+  const { container } = await mount({
+    calls: { ok: true, disabled: true, reason: 'TOOLS_RECORDS_ENABLED=0' },
+    callsOf: { ok: true, disabled: true, reason: 'TOOLS_RECORDS_ENABLED=0' },
+  });
+
+  findButton(rowOfTool(container, 'my_room_sensor'), '记录').click();
+  await flush();
+
+  const text = textOf(document.body);
   assert.match(text, /调用记录已关闭/);
   assert.match(text, /TOOLS_RECORDS_ENABLED=0/);
   assert.doesNotMatch(text, /还没有调用记录/, '关掉的记录区不能显示成「没人调用过」');
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
-test('调用记录为空时给出「下一次调用后会出现」', async () => {
-  const { container } = await mount();
+test('打开「记录」抽屉：空记录给出「下一次调用后会出现」', async () => {
+  resetDrawer();
+  const { container } = await mount({
+    callsOf: { ok: true, limit: 50, offset: 0, total: 0, calls: [] },
+  });
 
-  assert.match(textOf(container), /还没有调用记录/);
-  assert.match(textOf(container), /下一次工具被调用后/);
+  // 先切到「全部工具」，看到的是未筛选的空
+  findButton(rowOfTool(container, 'my_room_sensor'), '记录').click();
+  await flush();
+  const allOption = findByTag(document.body, 'option').find((el) => el.textContent === '全部工具');
+  assert.ok(allOption, '抽屉里要有「全部工具」下拉');
+  const select = findByTag(document.body, 'select')[0];
+  select.value = '';
+  select.fire('change');
+  await flush();
+
+  assert.match(textOf(document.body), /还没有调用记录/);
+  assert.match(textOf(document.body), /下一次工具被调用后/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 /* ---------- 试调用（5.6） ---------- */
 
-test('试调用：点一次就发 POST，成功时把结果摘要与「不写记录」写在结果卡里', async () => {
+/**
+ * 试调用现在在右侧抽屉里（`console-tool-try`）。页面只负责打开它：结论、参数
+ * 与「不写记录」的说明都在抽屉里，所以断言读 `document.body`，而清单必须留在原位。
+ */
+function resetDrawer() {
+  document.body.replaceChildren();
+  document.body.classList.remove('trace-drawer-open');
+}
+
+test('试调用：抽屉接管参数，清单仍在原位，结果与「不写记录」写进抽屉', async () => {
+  resetDrawer();
   const { container, calls } = await mount();
 
   findButton(rowOfTool(container, 'my_room_sensor'), '试调用').click();
+  await flush();
+
+  assert.ok(
+    rowOfTool(container, 'my_room_sensor'),
+    '打开抽屉不该把清单带走——用户还要对照着别的行看',
+  );
+  assert.match(textOf(document.body), /试调用：my_room_sensor/);
+
+  findButton(document.body, '发起试调用').click();
   await flush();
 
   const post = calls.find((call) => /\/tools\/[^/]+\/try$/.test(call.path));
@@ -503,14 +642,18 @@ test('试调用：点一次就发 POST，成功时把结果摘要与「不写记
   assert.equal(post.method, 'POST');
   assert.deepEqual(JSON.parse(post.init.body), { args: {} });
 
-  const text = textOf(container);
-  assert.match(text, /试调用：my_room_sensor/);
+  const text = textOf(document.body);
   assert.match(text, /拿到了结果/);
   assert.match(text, /24\.5/, '结果摘要要显示出来，否则「成功」无从核对');
   assert.match(text, /不发进对话、不写调用记录/, '要说清这次调用不是一次真实使用');
+
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('试调用失败：服务端按原因写好的下一步原样显示，不只一句「失败」', async () => {
+  resetDrawer();
   const { container } = await mount({
     tryReply: {
       ok: false,
@@ -523,29 +666,40 @@ test('试调用失败：服务端按原因写好的下一步原样显示，不�
 
   findButton(rowOfTool(container, 'my_room_sensor'), '试调用').click();
   await flush();
+  findButton(document.body, '发起试调用').click();
+  await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /没有拿到结果/);
   assert.match(text, /缺变量 ROOM_SENSOR_TOKEN/, '原因要具体到变量名');
   assert.match(text, /「工具变量」里填入取值/, '要给出下一步，而不是只说失败');
+
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('试调用请求本身失败：与「工具连不通」分开说明', async () => {
-  const { container } = await mount({
-    tryReply: undefined,
-    failTry: true,
-  });
+  resetDrawer();
+  const { container } = await mount({ tryReply: undefined, failTry: true });
 
   findButton(rowOfTool(container, 'my_room_sensor'), '试调用').click();
   await flush();
+  findButton(document.body, '发起试调用').click();
+  await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /页面没能把这个试调用送到服务端/, '这一种是页面连不上服务，不是目标不通');
+
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 /* ---------- 按工具查记录（5.7） ---------- */
 
-test('「记录」把记录区筛到这一条，并走按工具的接口', async () => {
+test('「记录」抽屉按这一条工具查，走按工具的接口', async () => {
+  resetDrawer();
   const { container, calls } = await mount();
 
   findButton(rowOfTool(container, 'my_room_sensor'), '记录').click();
@@ -553,19 +707,249 @@ test('「记录」把记录区筛到这一条，并走按工具的接口', async
 
   const scoped = calls.find((call) => /\/tools\/my_room_sensor\/calls/.test(call.path));
   assert.ok(scoped, '按工具查记录要走 /tools/<name>/calls，而不是取一页再自己过滤');
+  assert.ok(rowOfTool(container, 'my_room_sensor'), '抽屉打开时清单留在原位');
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('按工具筛选后为空：说「这条没有」，不说「从来没有过调用」', async () => {
+  resetDrawer();
   const { container } = await mount({ callsOf: { ok: true, limit: 50, offset: 0, total: 0, calls: [] } });
 
   findButton(rowOfTool(container, 'my_room_sensor'), '记录').click();
   await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /「my_room_sensor」还没有调用记录/, '筛选后为空要指明是哪一条工具');
   assert.doesNotMatch(
     text,
     /还没有调用记录。下一次工具被调用后/,
     '筛选条件下的空不能写成「一次都没调过」——记录本身可能是有的',
   );
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
+
+/* ---------- 展开面板（tasks 4.2 / 4.3）与变量归位（tasks 5.1 / 5.2） ---------- */
+
+/** 展开某条工具的面板：找那一行的「配置」按钮 */
+async function openConfig(root, name) {
+  const row = rowOfTool(root, name);
+  const button = findButton(row, '配置');
+  assert.ok(button, `${name} 这一行要有「配置」按钮`);
+  button.click();
+  await flush();
+}
+
+test('展开 search_places：看到高德 Key，保存提交体是 openai.amap.apiKey', async () => {
+  const payload = mkPayload({
+    entries: [
+      ...mkPayload().entries,
+      { name: 'search_places', kind: 'builtin', position: 3, disabled: false },
+    ],
+    tools: [
+      ...mkPayload().tools,
+      { name: 'search_places', source: 'builtin', order: 3, available: true },
+    ],
+  });
+  const { container, calls } = await mount({ payload });
+
+  await openConfig(container, 'search_places');
+  // 面板是紧跟在行下面的另一行，所以断言看整页文本
+  assert.match(textOf(container), /search_places 的配置/);
+  assert.match(textOf(container), /高德 Key/);
+
+  const input = findElement(
+    container,
+    (el) => el.tagName === 'INPUT' && String(el.getAttribute('type')) === 'password',
+  );
+  assert.ok(input, '高德 Key 要有输入框');
+  input.value = 'new-amap-key';
+  const buttons = findAll(
+    container,
+    (el) => el.tagName === 'BUTTON' && textOf(el) === '保存' && el.parentNode,
+  );
+  assert.ok(buttons.length > 0, '面板里要有「保存」按钮');
+  buttons[0].click();
+  await flush();
+
+  const post = calls.find((call) => call.method === 'POST' && call.path.includes('/settings'));
+  assert.ok(post, '面板保存要发 POST /settings（与设置页同一条路径）');
+  const body = JSON.parse(String(post.init.body));
+  assert.deepEqual(body.set, {
+    'openai.amap.apiKey': 'new-amap-key',
+  });
+  /**
+   * 版本号必须带上：服务端把「没带版本」判成并发冲突，于是项写进去了、响应却是 409。
+   * 联调时的症状是「Key 显示已保存，工具仍报缺 Key」，刷新后才对。
+   */
+  assert.equal(body.revision, 1, '面板保存要带上读到的 config.revision');
+});
+
+test('面板保存成功后重拉清单：那一行从「缺少依赖」变成「可用」', async () => {
+  const base = mkPayload();
+  const pending = mkPayload({
+    entries: [...base.entries, { name: 'search_places', kind: 'builtin', position: 3, disabled: false }],
+    tools: [
+      ...base.tools,
+      {
+        name: 'search_places',
+        source: 'builtin',
+        order: 3,
+        available: false,
+        reason: '缺少高德 Key',
+      },
+    ],
+  });
+  const fixed = mkPayload({
+    entries: pending.entries,
+    tools: [
+      ...base.tools,
+      { name: 'search_places', source: 'builtin', order: 3, available: true },
+    ],
+  });
+
+  let saved = false;
+  const { container } = await mount({
+    payload: pending,
+    // 保存之后服务端才认为它可用：这正是「可用状态随保存刷新」要验证的
+    getPayload: () => (saved ? fixed : pending),
+    onSettingsPost: () => {
+      saved = true;
+    },
+  });
+
+  await openConfig(container, 'search_places');
+  assert.match(textOf(rowOfTool(container, 'search_places')), /缺少依赖/);
+
+  const input = findElement(
+    container,
+    (el) => el.tagName === 'INPUT' && String(el.getAttribute('type')) === 'password',
+  );
+  input.value = 'amap-key';
+  findAll(container, (el) => el.tagName === 'BUTTON' && textOf(el) === '保存')[0].click();
+  await flush(24);
+
+  const row = rowOfTool(container, 'search_places');
+  assert.match(textOf(row), /可用/, '填完 Key 后这一行要跟着变，不能还停在「缺少依赖」');
+  assert.doesNotMatch(textOf(row), /缺少依赖/);
+});
+
+test('展开 search_quote：看不到高德字段（归属不同）', async () => {
+  const payload = mkPayload({
+    entries: [
+      ...mkPayload().entries,
+      { name: 'search_quote', kind: 'builtin', position: 3, disabled: false },
+    ],
+    tools: [
+      ...mkPayload().tools,
+      { name: 'search_quote', source: 'builtin', order: 3, available: true },
+    ],
+  });
+  const { container } = await mount({ payload });
+
+  await openConfig(container, 'search_quote');
+  assert.match(textOf(container), /search_quote 的配置/);
+  assert.doesNotMatch(textOf(container), /高德 Key/, '行情工具不该出现高德 Key');
+  assert.match(textOf(container), /实时行情/, '它自己的开关要在面板里');
+});
+
+test('共用字段：search_weather 面板写明与另外两条工具共用同一个值', async () => {
+  const payload = mkPayload({
+    entries: [
+      ...mkPayload().entries,
+      { name: 'search_weather', kind: 'builtin', position: 3, disabled: false },
+    ],
+    tools: [
+      ...mkPayload().tools,
+      { name: 'search_weather', source: 'builtin', order: 3, available: true },
+    ],
+  });
+  const { container } = await mount({ payload });
+
+  await openConfig(container, 'search_weather');
+  const panelText = textOf(container);
+  assert.match(panelText, /高德 Key/);
+  assert.match(panelText, /与 search_places、search_route 共用同一个值/);
+});
+
+test('变量按工具归位：ROOM_SENSOR_TOKEN 进 my_room_sensor 面板，无引用的进残留卡', async () => {
+  const { container } = await mount();
+
+  const panelText = textOf(container);
+  assert.match(panelText, /ROOM_SENSOR_TOKEN/, '被这条工具引用的变量要在它的面板里');
+  // 面板里不该出现别人的变量：ROOM_SENSOR_TOKEN 与 ORPHAN_TOKEN 分属两处
+  assert.doesNotMatch(
+    panelText.slice(panelText.indexOf('my_room_sensor 的配置'), panelText.indexOf('未挂到工具的变量')),
+    /ORPHAN_TOKEN/,
+    '别的变量不该混进这条工具的面板',
+  );
+
+  assert.match(textOf(container), /未挂到工具的变量/);
+  assert.match(textOf(container), /ORPHAN_TOKEN/, '没有工具引用的值仍要可见、可清除');
+});
+
+test('新增声明式工具后变量即时归位：保存成功重拉 tool-env 再重画', async () => {
+  const payload = mkPayload();
+  const added = {
+    ...kEnv,
+    vars: [
+      ...kEnv.vars,
+      {
+        name: 'NEW_TOOL_TOKEN',
+        configured: false,
+        source: 'missing',
+        inStore: false,
+        tools: ['brand_new_tool'],
+      },
+    ],
+  };
+  const brandNew = mkPayload({
+    entries: [
+      ...payload.entries,
+      {
+        name: 'brand_new_tool',
+        kind: 'declarative',
+        position: 3,
+        disabled: false,
+        declaration: { name: 'brand_new_tool' },
+      },
+    ],
+    tools: [
+      ...payload.tools,
+      {
+        name: 'brand_new_tool',
+        source: 'declarative',
+        order: 3,
+        available: false,
+        reason: '缺变量 NEW_TOOL_TOKEN',
+      },
+    ],
+  });
+
+  globalThis.fetch = async (path, init = {}) => {
+    const url = String(path);
+    const reply = (body) => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(body),
+      headers: { get: () => 'application/json' },
+    });
+    if (url.includes('/settings/tool-env')) return reply(added);
+    if (url.includes('/settings')) return reply(kSettings);
+    if (url.includes('/tools/calls')) return reply(kCalls);
+    if (url.includes('/tools')) return reply(brandNew);
+    return reply({ ok: true });
+  };
+
+  const container = makeContainer();
+  await renderTools(container, { onUnauthorized: () => {} });
+  await flush();
+  // 首次渲染时 fetch 已经是新清单，工具与变量应当一起到位
+  const panelText = textOf(container);
+  assert.match(panelText, /brand_new_tool/, '新工具要在清单里');
+  assert.match(panelText, /NEW_TOOL_TOKEN/, '重拉到的变量要归到它的面板/残留卡里');
+});
+

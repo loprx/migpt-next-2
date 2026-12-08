@@ -12,9 +12,9 @@
  *
  * # 为什么不把四类合成一个「共 N 条」
  *
- * 工作记忆、情节、事实是三套**独立保留期**：工作记忆只看最近 600 秒，情节按天，
- * 事实永不过期。合成一个总数后，用户看到数字变小会以为「记忆丢了」，实际只是
- * 工作记忆正常过期。所以四类各自成区、各自说明自己的保留语义。
+ * 四类内容各有各的保留语义：工作记忆只接回最近一次静默窗口内的部分，情节的保留期
+ * 跟随「历史对话保留」设置，事实永不过期。合成一个总数后，用户看到数字变小会以为
+ * 「记忆丢了」，实际只是保留期正常生效。所以四类各自成区、各自说明自己的保留语义。
  *
  * # 「不可用」有三种，文案必须分开
  *
@@ -37,8 +37,19 @@ import {
   previewMemoryFragment,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
-import { formatTime } from '../format.js';
-import { card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
+import { formatSeconds, formatTime } from '../format.js';
+import { settingLink } from '../setting-links.js';
+import {
+  card,
+  code,
+  dataTable,
+  empty,
+  kv,
+  loading,
+  notice,
+  refreshButton,
+  stateDot,
+} from '../ui.js';
 
 /** 把异常翻译成下一步，而不是只丢一句 message */
 function describeFailure(error: unknown): string {
@@ -68,27 +79,42 @@ function formatConfidence(value: number | undefined): string {
 /**
  * 四类内容的说明。
  *
- * `switchName` 是「没开」时唯一有用的下一步，所以每一类都要带上；工作记忆跟着
- * 记忆总开关走，没有自己的开关。
+ * `switchPath` 是「没开」时唯一有用的下一步，所以每一类都要带上；它同时是跳转到
+ * 设置页那一项的字段路径，用户点一下就落过去，不必自己找。
+ *
+ * `desc` 收整份统计：工作记忆的窗口是可热改的服务端配置，说明里的数字必须来自
+ * 服务端下发的 `ttlSeconds`，不能写死一个「默认 10 分钟」。
  */
-const kLayers = [
+const kLayers: Array<{
+  key: 'turns' | 'episode' | 'facts';
+  label: string;
+  desc: (stats: MemoryStats) => string;
+  switchPath: string;
+}> = [
   {
-    key: 'turns' as const,
+    key: 'turns',
     label: '工作记忆',
-    desc: '最近若干轮对话，超过静默时长（默认 600 秒）即过期',
-    switchName: 'MEMORY_ENABLED',
+    desc: (stats) => {
+      const ttl = stats.ttlSeconds;
+      const window =
+        typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? formatSeconds(ttl) : undefined;
+      return window
+        ? `最近若干轮对话；重启后只接回最近一次静默窗口（${window}）内的内容`
+        : '最近若干轮对话；重启后只接回最近一次静默窗口内的内容';
+    },
+    switchPath: 'memory.enabled',
   },
   {
-    key: 'episode' as const,
+    key: 'episode',
     label: '情节',
-    desc: '对话结束后的摘要，按天保留，用于隔天召回',
-    switchName: 'MEMORY_EPISODE_ENABLED',
+    desc: () => '对话结束后的摘要，保留期跟随「历史对话保留」，用于隔天召回',
+    switchPath: 'memory.episode.enabled',
   },
   {
-    key: 'facts' as const,
+    key: 'facts',
     label: '长期事实',
-    desc: '跨对话记住的属性与偏好，不过期，有置信度',
-    switchName: 'MEMORY_FACTS_ENABLED',
+    desc: () => '跨对话记住的属性与偏好，不过期，有置信度',
+    switchPath: 'memory.facts.enabled',
   },
 ];
 
@@ -111,7 +137,13 @@ function unavailableCard(stats: MemoryStats): HTMLElement {
           'div',
           { class: 'small', style: 'margin-top:6px' },
           isOff
-            ? '关闭后对话不带任何记忆，其余功能不受影响。要打开，请把 /data/app.yaml 里的 memory.enabled 设为 true（或去掉 MEMORY_ENABLED=0）后重启。'
+            ? h(
+                'div',
+                null,
+                '关闭后对话不带任何记忆，其余功能不受影响。要打开，请到设置页「记忆」组把',
+                settingLink('memory.enabled', '「工作记忆」'),
+                '打开，保存即生效。',
+              )
             : '记忆目录不可写或运行时缺少 node:sqlite 时会这样。此时对话不会带上任何记忆；排查目录权限与运行时版本后再重启。',
         ),
       ),
@@ -141,14 +173,21 @@ export function statsCard(
         : count === 0
           ? stateDot('idle', '0 条（还没有内容）')
           : stateDot('ok', `${count} 条`)
-      : stateDot('warn', `未启用（${layer.switchName}）`);
+      : // 未启用时给的是「去开哪一项」：项名可点，一路落到设置页那一行
+        h(
+          'div',
+          { class: 'row', style: 'gap:4px;flex-wrap:wrap' },
+          stateDot('warn', '未启用（'),
+          settingLink(layer.switchPath),
+          h('span', { class: 'dot dot--warn' }, '）'),
+        );
 
     return h(
       'div',
       { class: 'stack', style: 'gap:4px' },
       h('div', { class: 'field__label' }, layer.label),
       state,
-      h('div', { class: 'small muted' }, layer.desc),
+      h('div', { class: 'small muted' }, layer.desc(stats)),
     );
   });
 
@@ -162,7 +201,13 @@ export function statsCard(
         ? (stats.negatives ?? 0) === 0
           ? stateDot('idle', '0 条（还没有否定过）')
           : stateDot('ok', `${stats.negatives} 条`)
-        : stateDot('warn', '未启用（MEMORY_FACTS_ENABLED）'),
+        : h(
+            'div',
+            { class: 'row', style: 'gap:4px;flex-wrap:wrap' },
+            stateDot('warn', '未启用（'),
+            settingLink('memory.facts.enabled'),
+            h('span', { class: 'dot dot--warn' }, '）'),
+          ),
       h('div', { class: 'small muted' }, '用户明确否定过的值，用来挡住下一次蒸馏'),
     ),
   );
@@ -174,7 +219,13 @@ export function statsCard(
         '蒸馏',
         distill?.enabled
           ? stateDot('ok', `已启用，今日 ${distill.usedToday} / ${distill.dailyBudget} 次`)
-          : stateDot('warn', '未启用（MEMORY_DISTILL_ENABLED）'),
+          : h(
+              'div',
+              { class: 'row', style: 'gap:4px;flex-wrap:wrap' },
+              stateDot('warn', '未启用（'),
+              settingLink('memory.distill.enabled'),
+              h('span', { class: 'dot dot--warn' }, '）'),
+            ),
       ],
       ['记忆库', stats.dir ? code(stats.dir) : '—'],
     ]),
@@ -191,7 +242,13 @@ export function statsCard(
           h(
             'div',
             { class: 'small' },
-            '工作记忆与召回仍在工作。要让它从对话里自动提取摘要与事实，请把 memory.distill.enabled 设为 true（或设 MEMORY_DISTILL_ENABLED=1）后重启。',
+            h(
+              'div',
+              null,
+              '工作记忆与召回仍在工作。要让它从对话里自动提取摘要与事实，请到设置页「记忆」组打开',
+              settingLink('memory.distill.enabled', '「对话蒸馏」'),
+              '，保存即生效。',
+            ),
           ),
         ),
       ),
@@ -273,45 +330,30 @@ export function factsCard(
         ),
       );
     } else {
-      body = h(
-        'div',
-        { class: 'table-wrap' },
-        h(
-          'table',
-          { class: 'table' },
-          h(
-            'thead',
-            null,
-            h(
-              'tr',
-              null,
-              h('th', null, '键'),
-              h('th', null, '当前值'),
-              h('th', null, '可信度'),
-              h('th', null, '最近确认'),
-              h('th', null, '旧值'),
-              h('th', null, '操作'),
-            ),
-          ),
-          h(
-            'tbody',
-            null,
-            ...facts.map((fact) => {
-              const pending = actions.pendingKey === fact.key;
-              const historyCount = fact.history?.length ?? 0;
+      body = dataTable(
+        [
+          { key: 'key', label: '键' },
+          { key: 'value', label: '当前值' },
+          { key: 'confidence', label: '可信度' },
+          { key: 'lastSeen', label: '最近确认' },
+          { key: 'history', label: '旧值' },
+          { key: 'action', label: '操作' },
+        ],
+        facts.map((fact) => {
+          const pending = actions.pendingKey === fact.key;
+          const historyCount = fact.history?.length ?? 0;
 
-              return h(
-                'tr',
-                null,
-                h('td', null, code(fact.key)),
-                h('td', null, fact.value),
-                h('td', { class: 'mono' }, formatConfidence(fact.confidence)),
-                h('td', { class: 'small' }, formatStamp(fact.lastSeen)),
-                h(
-                  'td',
-                  { class: 'small' },
+          return {
+            key: fact.key,
+            cells: [
+              code(fact.key),
+              fact.value,
+              { node: formatConfidence(fact.confidence), class: 'mono' },
+              { node: formatStamp(fact.lastSeen), class: 'small' },
+              {
+                node:
                   historyCount === 0
-                    ? '—'
+                    ? '\u2014'
                     : h(
                         'div',
                         null,
@@ -324,59 +366,55 @@ export function factsCard(
                             .join('、'),
                         ),
                       ),
-                ),
-                h(
-                  'td',
-                  null,
-                  pending
-                    ? h(
-                        'div',
-                        { class: 'stack', style: 'gap:6px' },
-                        h(
-                          'div',
-                          { class: 'small' },
-                          `要删除「${fact.key} = ${fact.value}」。删除后这个值会被记为否定样本，下次蒸馏不会再自动抽回来。`,
-                        ),
-                        h(
-                          'div',
-                          { class: 'row' },
-                          h(
-                            'button',
-                            {
-                              class: 'btn btn--danger btn--sm',
-                              type: 'button',
-                              disabled: actions.busy,
-                              onclick: () => actions.onConfirmDelete(fact),
-                            },
-                            '确认删除',
-                          ),
-                          h(
-                            'button',
-                            {
-                              class: 'btn btn--ghost btn--sm',
-                              type: 'button',
-                              disabled: actions.busy,
-                              onclick: actions.onCancelDelete,
-                            },
-                            '取消',
-                          ),
-                        ),
-                      )
-                    : h(
+                class: 'small',
+              },
+              pending
+                ? h(
+                    'div',
+                    { class: 'stack', style: 'gap:6px' },
+                    h(
+                      'div',
+                      { class: 'small' },
+                      `要删除「${fact.key} = ${fact.value}」。删除后这个值会被记为否定样本，下次蒸馏不会再自动抽回来。`,
+                    ),
+                    h(
+                      'div',
+                      { class: 'row' },
+                      h(
+                        'button',
+                        {
+                          class: 'btn btn--danger btn--sm',
+                          type: 'button',
+                          disabled: actions.busy,
+                          onclick: () => actions.onConfirmDelete(fact),
+                        },
+                        '确认删除',
+                      ),
+                      h(
                         'button',
                         {
                           class: 'btn btn--ghost btn--sm',
                           type: 'button',
                           disabled: actions.busy,
-                          onclick: () => actions.onAskDelete(fact),
+                          onclick: actions.onCancelDelete,
                         },
-                        '删除',
+                        '取消',
                       ),
-                ),
-              );
-            }),
-          ),
-        ),
+                    ),
+                  )
+                : h(
+                    'button',
+                    {
+                      class: 'btn btn--ghost btn--sm',
+                      type: 'button',
+                      disabled: actions.busy,
+                      onclick: () => actions.onAskDelete(fact),
+                    },
+                    '删除',
+                  ),
+            ],
+          };
+        }),
       );
     }
 
@@ -387,37 +425,16 @@ export function factsCard(
         { class: 'stack' },
         body,
         h('div', null, h('div', { class: 'field__label' }, '否定样本')),
-        h(
-          'div',
-          { class: 'table-wrap' },
-          h(
-            'table',
-            { class: 'table' },
-            h(
-              'thead',
-              null,
-              h(
-                'tr',
-                null,
-                h('th', null, '键'),
-                h('th', null, '被否定的值'),
-                h('th', null, '时间'),
-              ),
-            ),
-            h(
-              'tbody',
-              null,
-              ...negatives.map((item) =>
-                h(
-                  'tr',
-                  null,
-                  h('td', null, code(item.key)),
-                  h('td', null, item.value),
-                  h('td', { class: 'small' }, formatStamp(item.at)),
-                ),
-              ),
-            ),
-          ),
+        dataTable(
+          [
+            { key: 'key', label: '键' },
+            { key: 'value', label: '被否定的值' },
+            { key: 'at', label: '时间' },
+          ],
+          negatives.map((item) => ({
+            key: `${item.key}-${item.at}`,
+            cells: [code(item.key), item.value, { node: formatStamp(item.at), class: 'small' }],
+          })),
         ),
       );
     }
@@ -531,6 +548,9 @@ export async function renderMemory(
   let busy = false;
   let actionError: string | undefined;
   let clearError: string | undefined;
+  /** 「刷新」进行中：只影响页头按钮，不锁页面（与写操作的 `busy` 分开） */
+  let refreshing = false;
+  const headSlot = h('div');
 
   const paint = () => {
     if (stats) {
@@ -679,6 +699,40 @@ export async function renderMemory(
     paint();
   };
 
+  const paintHead = () => {
+    render(
+      headSlot,
+      h(
+        'div',
+        { class: 'page-head' },
+        h(
+          'div',
+          null,
+          h('h1', { class: 'page-head__title' }, '记忆'),
+          h('p', { class: 'page-head__desc' }, '它现在记得什么、记错了怎么改'),
+        ),
+        h(
+          'div',
+          { class: 'row' },
+          refreshButton({ busy: refreshing, onclick: () => void refresh() }),
+        ),
+      ),
+    );
+  };
+
+  /** 刷新：置加载态 → 重读 → 无论成败都复位 */
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    paintHead();
+    try {
+      await boot();
+    } finally {
+      refreshing = false;
+      paintHead();
+    }
+  };
+
   const boot = async () => {
     render(statsSlot, loading('正在读取记忆统计…'));
     render(factsSlot, loading('正在读取长期事实…'));
@@ -695,15 +749,7 @@ export async function renderMemory(
         statsSlot,
         card(
           { title: '记忆概览' },
-          empty(
-            '读取记忆统计失败。',
-            h(
-              'div',
-              null,
-              describeFailure(error),
-              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新」重试。'),
-            ),
-          ),
+          empty('读取记忆统计失败。', h('div', null, describeFailure(error))),
         ),
       );
       render(factsSlot, null);
@@ -755,35 +801,10 @@ export async function renderMemory(
 
   render(
     container,
-    h(
-      'div',
-      { class: 'stack' },
-      h(
-        'div',
-        { class: 'page-head' },
-        h(
-          'div',
-          null,
-          h('h1', { class: 'page-head__title' }, '记忆'),
-          h('p', { class: 'page-head__desc' }, '它现在记得什么、记错了怎么改'),
-        ),
-        h(
-          'div',
-          { class: 'row' },
-          h(
-            'button',
-            { class: 'btn btn--outline', type: 'button', onclick: () => void boot() },
-            '刷新',
-          ),
-        ),
-      ),
-      statsSlot,
-      confirmSlot,
-      factsSlot,
-      fragmentSlot,
-    ),
+    h('div', { class: 'stack' }, headSlot, statsSlot, confirmSlot, factsSlot, fragmentSlot),
   );
 
+  paintHead();
   await boot();
 }
 

@@ -22,6 +22,12 @@ const kBooleanAttrs = new Set([
   'readonly',
   'required',
   'hidden',
+  /**
+   * `open` 是 `<details>` 的展开状态。按属性写 `open="true"` 浏览器也认（有属性即展开），
+   * 但按属性写会在收起时留下 `open="false"`——有属性就是展开，那正是「点了收起却没收」
+   * 的来源。走可写属性才是唯一无歧义的形式。
+   */
+  'open',
 ]);
 
 function appendChild(parent: Node, child: Child) {

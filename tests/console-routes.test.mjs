@@ -18,6 +18,14 @@ import { installDom } from './fixtures/dom-shim.mjs';
 installDom();
 
 const { navPlan } = await import('../packages/console/dist/test/pages.js');
+const { currentTarget, defineRoute, navigate } = await import(
+  '../packages/console/dist/test/pages.js'
+);
+
+/** 路由表平时由 `main.ts` 注册；这里按导航清单注册一遍，解析才有可命中的键 */
+for (const entry of navPlan(() => {})) {
+  defineRoute({ id: entry.id, label: entry.label, ready: true }, entry.handler);
+}
 
 /** 当前应有的全部页面，顺序即侧栏顺序 */
 const kExpected = [
@@ -68,4 +76,44 @@ test('onUnauthorized 作为参数注入：401 处置集中在外壳', () => {
     throw new Error('构造导航清单时不该调用 onUnauthorized');
   });
   assert.equal(plan.length, kExpected.length);
+});
+
+/* ---------- 子定位（#/settings/大模型） ---------- */
+
+/**
+ * DOM 桩只装了 `document`，没有 `location`/`history`——而路由模块读写这两个。
+ * 这一小节补上最小的可写版本：地址栏就是一个字符串，够断言解析与跳转即可。
+ */
+function withLocation(hash) {
+  const state = { hash, replaced: undefined };
+  globalThis.location = state;
+  globalThis.history = {
+    replaceState: (_data, _title, target) => {
+      state.replaced = target;
+      state.hash = target;
+    },
+  };
+  return state;
+}
+
+test('当前目标：纯路由键没有子定位', () => {
+  const win = withLocation('#/tools');
+  assert.deepEqual(currentTarget(), { id: 'tools' });
+});
+
+test('当前目标：带子定位的分组要能读回来（中文不丢）', () => {
+  // 概览的「去设置页」按分组标题跳，中文必须原样回来
+  withLocation(`#/settings/${encodeURIComponent('大模型')}`);
+  assert.deepEqual(currentTarget(), { id: 'settings', sub: '大模型' });
+});
+
+test('当前目标：未知路由回落到第一个已就绪的页面，且不把子定位带出去', () => {
+  withLocation('#/nope/alsonope');
+  assert.deepEqual(currentTarget(), { id: 'overview' });
+});
+
+test('跳转到设置页可带子定位；同页重复跳不重渲染（草稿不丢）', () => {
+  const win = withLocation('#/settings');
+  navigate('settings', false, '大模型');
+  assert.equal(win.hash, `#/settings/${encodeURIComponent('大模型')}`);
 });

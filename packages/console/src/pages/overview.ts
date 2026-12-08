@@ -9,11 +9,19 @@
  * 二者必须分开呈现——配置齐全但通道没起来，和配置不全，是两种完全不同的故障。
  */
 
-import { ApiError, type Health, fetchHealth } from '../api.js';
+import {
+  ApiError,
+  ChannelNotConfiguredError,
+  type ChannelStatus,
+  type Health,
+  fetchChannel,
+  fetchHealth,
+  startChannel,
+} from '../api.js';
 import { type Child, h, render } from '../dom.js';
-import { authDisabled } from '../flags.js';
 import { formatTime, formatUptime } from '../format.js';
-import { card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
+import { settingLink, settingPathForEnv } from '../setting-links.js';
+import { card, code, empty, kv, loading, notice, refreshButton, stateDot } from '../ui.js';
 
 /** 配置存放位置到人话的映射 */
 function describeStorage(storage: string | undefined): string {
@@ -36,19 +44,77 @@ function describeFailure(error: unknown): string {
   return (error as Error)?.message ?? '未知错误';
 }
 
-export function healthCard(health: Health): HTMLElement {
+/** 缺失项按「补完怎么生效」分三组的文案与入口 */
+const kFixGroups: Record<
+  'channel' | 'model' | 'tool',
+  { title: string; hint: string; action?: string }
+> = {
+  channel: {
+    title: '小米账号与音箱',
+    hint: '在设置页「音箱与设备」里填好，然后点「启动通道」——保存本身不会换账号。',
+    action: '去设置页',
+  },
+  model: {
+    title: '大模型',
+    hint: '在设置页「大模型」里填好，保存即生效，不需要重启。',
+    action: '去设置页',
+  },
+  tool: {
+    title: '工具配置',
+    hint: '在工具页展开对应工具的面板填写，保存即生效。',
+    action: '去工具页',
+  },
+};
+
+export interface OverviewHandlers {
+  /** 跳到别的页面（设置页可带分组的子定位） */
+  goto?: (id: string, sub?: string) => void;
+  /** 启动 / 重启音箱通道；由页面注入具体请求，卡片只负责画按钮 */
+  onStartChannel?: (mode: 'start' | 'restart') => void;
+}
+
+/**
+ * 通道状态卡的文案。
+ *
+ * 五种处境的下一步完全不同：补配置 / 点启动 / 等 / 看错误 / 什么都不用做。
+ * 合并成「未就绪」会让用户在三件错事里猜一件。
+ */
+function describeChannel(status: ChannelStatus | undefined, configured: boolean) {
+  if (!status) {
+    return configured
+      ? { tone: 'idle' as const, text: '通道未启动', canStart: true }
+      : { tone: 'idle' as const, text: '通道未启动（配置不完整）', canStart: false };
+  }
+  switch (status.state) {
+    case 'ready':
+      return { tone: 'ok' as const, text: '已就绪', canStart: false };
+    case 'starting':
+      return { tone: 'warn' as const, text: '启动中', canStart: false };
+    case 'failed':
+      return { tone: 'bad' as const, text: '启动失败', canStart: true };
+    case 'unconfigured':
+      return { tone: 'idle' as const, text: '配置不齐，未启动', canStart: false };
+    default:
+      return { tone: 'warn' as const, text: '未启动', canStart: true };
+  }
+}
+
+/**
+ * 健康卡。
+ *
+ * `channel` 由页面自己维护一份实时状态：`/health` 是请求那一刻的快照，而「启动中 →
+ * 已就绪」是页面点完按钮后要盯着的迁移。两处合并时以页面这份为准（更新鲜）。
+ */
+export function healthCard(
+  health: Health,
+  channel: ChannelStatus | undefined,
+  handlers: OverviewHandlers = {},
+): HTMLElement {
   const configured = health.configured;
-  const speakerReady = health.speaker?.ready === true;
+  const channelView = describeChannel(channel, configured);
 
   const configState = configured ? stateDot('ok', '配置完整') : stateDot('bad', '配置不完整');
-
-  // 通道状态要区分「配置不全所以没起」「起了但失败」「正常」三种情况：
-  // 它们的下一步动作完全不同（补配置 / 看错误 / 什么都不用做）
-  const speakerState = speakerReady
-    ? stateDot('ok', '通道已就绪')
-    : configured
-      ? stateDot('bad', '通道未就绪')
-      : stateDot('idle', '通道未启动（配置不完整）');
+  const speakerState = stateDot(channelView.tone, channelView.text);
 
   const children: Child[] = [
     kv([
@@ -61,32 +127,68 @@ export function healthCard(health: Health): HTMLElement {
     ]),
   ];
 
-  // 缺失项：只列变量名，绝不展示取值（spec 明确要求）
-  if (health.missingEnv.length > 0) {
+  // 缺失项：只列变量名，绝不展示取值（spec 明确要求）。按「补完怎么生效」分组
+  const missing =
+    health.missingDetail ?? health.missingEnv.map((name) => ({ name, fix: 'model' as const }));
+  const byFix = new Map<'channel' | 'model' | 'tool', string[]>();
+  for (const item of missing) {
+    const list = byFix.get(item.fix) ?? [];
+    list.push(item.name);
+    byFix.set(item.fix, list);
+  }
+
+  for (const key of ['channel', 'model', 'tool'] as const) {
+    const names = byFix.get(key);
+    if (!names || names.length === 0) continue;
+    const group = kFixGroups[key];
     children.push(
       notice(
         'bad',
         h(
           'div',
           null,
-          h('div', null, '缺少以下环境变量，服务虽在线但还不能真正工作：'),
+          h('div', null, `缺少：${group.title}`),
           h(
             'ul',
             { class: 'list-reset' },
-            ...health.missingEnv.map((name) => h('li', null, code(name))),
+            ...names.map((name) => {
+              // 能认出是哪个设置项就做成可点项名；认不出时保留变量名（它仍是可照办的线索）
+              const path = settingPathForEnv(name);
+              return h(
+                'li',
+                null,
+                path ? settingLink(path) : code(name),
+                path ? null : h('span', { class: 'small muted' }, `（${name}）`),
+              );
+            }),
           ),
-          h(
-            'div',
-            { class: 'small', style: 'margin-top:6px' },
-            '补齐后需要重启服务才会生效（环境变量不参与热加载）。',
-          ),
+          h('div', { class: 'small', style: 'margin-top:6px' }, group.hint),
+          group.action
+            ? h(
+                'div',
+                { class: 'row', style: 'margin-top:8px' },
+                h(
+                  'button',
+                  {
+                    class: 'btn btn--outline btn--sm',
+                    type: 'button',
+                    onclick: () => {
+                      if (key === 'tool') handlers.goto?.('tools');
+                      else if (key === 'channel') handlers.goto?.('settings', '音箱与设备');
+                      else handlers.goto?.('settings', '大模型');
+                    },
+                  },
+                  group.action,
+                ),
+              )
+            : null,
         ),
       ),
     );
   }
 
   // 通道错误：原样显示服务端给的原因，它通常已说明是登录失败还是播放失败
-  if (!speakerReady && health.speaker?.error) {
+  if (channel?.state === 'failed' && channel.error) {
     children.push(
       notice(
         'warn',
@@ -94,8 +196,41 @@ export function healthCard(health: Health): HTMLElement {
           'div',
           null,
           h('div', null, '通道状态说明：'),
-          h('div', { class: 'small' }, health.speaker.error),
+          h('div', { class: 'small' }, channel.error),
         ),
+      ),
+    );
+  }
+
+  // 配置齐全但通道没在跑：给「启动通道」入口，而不是让他去冷启动一次 Pod
+  if (channelView.canStart) {
+    children.push(
+      h(
+        'div',
+        { class: 'row', style: 'gap:10px;align-items:center;flex-wrap:wrap' },
+        h(
+          'button',
+          {
+            class: 'btn btn--primary btn--sm',
+            type: 'button',
+            'data-action': 'channel-start',
+            onclick: () =>
+              handlers.onStartChannel?.(channel?.state === 'failed' ? 'restart' : 'start'),
+          },
+          channel?.state === 'failed' ? '重试启动' : '启动通道',
+        ),
+        channel?.state === 'ready'
+          ? h(
+              'button',
+              {
+                class: 'btn btn--outline btn--sm',
+                type: 'button',
+                'data-action': 'channel-restart',
+                onclick: () => handlers.onStartChannel?.('restart'),
+              },
+              '重新启动通道',
+            )
+          : null,
       ),
     );
   }
@@ -151,6 +286,13 @@ export function runtimeConfigCard(health: Health): HTMLElement {
 
   const legacy = runtime.legacyFiles ?? [];
   if (legacy.length > 0) {
+    // 路径要逐个渲染成 `code` 节点，分隔符必须是**独立子节点**：对节点数组调
+    // `join('、')` 会先把每个节点转成字符串，页面上就变成一串 `[object HTMLElement]`
+    const fileNodes: Child[] = [];
+    legacy.forEach((file, index) => {
+      if (index > 0) fileNodes.push('、');
+      fileNodes.push(code(file));
+    });
     children.push(
       notice(
         'warn',
@@ -158,7 +300,7 @@ export function runtimeConfigCard(health: Health): HTMLElement {
           'div',
           null,
           h('div', null, '检测到旧版本的配置文件，本版本不再读取：'),
-          h('div', { class: 'small' }, legacy.map((file) => code(file)).join('、')),
+          h('div', { class: 'small' }, ...fileNodes),
           h(
             'div',
             { class: 'small' },
@@ -239,30 +381,32 @@ function wordlistCard(health: Health): HTMLElement {
     ]);
   }
 
-  const source = typeof info.source === 'string' ? info.source : undefined;
-
   return card(
-    { title: '意图判定词表', desc: '决定一句话要不要触发某个工具；四类可各自在设置页修改' },
+    {
+      title: '意图判定词表',
+      descNode: h(
+        'p',
+        { class: 'card__desc' },
+        '决定一句话要不要触发某个工具；四类都在设置页',
+        settingLink('wordlists.fresh', '「联网与外部服务」'),
+        '组，保存即生效。',
+      ),
+    },
     h(
       'div',
       { class: 'stack' },
       rows.length > 0 ? kv(rows) : h('div', { class: 'small muted' }, '词表尚未装配。'),
-      source === 'builtin'
-        ? notice(
-            'info',
-            h(
-              'div',
-              { class: 'small' },
-              '四类词表都还在用代码内置清单。想调整就到设置页「联网与外部服务」组，保存即生效。',
-            ),
-          )
-        : null,
     ),
   );
 }
 
 /** `/health` 分区：免鉴权，失败也只影响它自己 */
-async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
+async function loadHealthSection(
+  slot: HTMLElement,
+  runtimeSlot: HTMLElement,
+  state: { channel?: ChannelStatus; channelError?: string },
+  handlers: OverviewHandlers,
+) {
   render(slot, loading('正在读取服务状态…'));
   render(runtimeSlot, loading('正在读取运行期配置…'));
 
@@ -273,7 +417,9 @@ async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
       h(
         'div',
         { class: 'stack' },
-        healthCard(health),
+        healthCard(health, state.channel, handlers),
+        // 启动动作的失败原因就地显示：它不属于 /health 的任何一栏
+        state.channelError ? notice('bad', h('div', { class: 'small' }, state.channelError)) : null,
         h('div', { class: 'grid-2' }, invalidCard(health), wordlistCard(health)),
       ),
     );
@@ -283,19 +429,7 @@ async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
       slot,
       card(
         { title: '服务健康' },
-        empty(
-          '读取 /health 失败。',
-          h(
-            'div',
-            null,
-            describeFailure(error),
-            h(
-              'div',
-              { class: 'small', style: 'margin-top:6px' },
-              '���面其余部分仍可用；可点右上角「刷新」重试。',
-            ),
-          ),
-        ),
+        empty('读取 /health 失败。', h('div', null, describeFailure(error))),
       ),
     );
     // 健康数据拿不到时，运行期配置卡也没有数据来源
@@ -308,19 +442,85 @@ async function loadHealthSection(slot: HTMLElement, runtimeSlot: HTMLElement) {
 
 export async function renderOverview(
   container: HTMLElement,
-  // 概览现在只依赖免鉴权的 `/health`，不会再触发 401；保留参数与其它页面的签名一致
-  _options?: { onUnauthorized: () => void },
+  options: { onUnauthorized: () => void } & OverviewHandlers = { onUnauthorized: () => {} },
 ) {
   const healthSlot = h('div');
   const runtimeSlot = h('div');
 
-  const refresh = () => void renderOverview(container);
+  /**
+   * 通道的实时状态。
+   *
+   * `/health` 里也有 `speaker.ready`，但它是请求那一刻的快照；这里维护一份页面自己的
+   * 状态，点完「启动通道」后要先看到「启动中」，再看到「已就绪」——这中间的迁移只能
+   * 靠轮询 `/channel` 观察，`/health` 不会主动变。
+   */
+  const state: { channel?: ChannelStatus; channelError?: string } = {};
 
-  render(
-    container,
-    h(
-      'div',
-      { class: 'stack' },
+  const loadChannel = async () => {
+    // 通道接口需要鉴权；未设 token 的服务上它必然 401，不影响概览其余部分
+    try {
+      state.channel = await fetchChannel();
+    } catch {
+      // 读不到就退回 /health 的 speaker.ready 判断，不在这里报错
+      state.channel = undefined;
+    }
+  };
+
+  /**
+   * 启动 / 重启通道。
+   *
+   * 进行中按钮禁用并显示「启动中」；409（缺配置）给出下一步；其余失败原因就地显示。
+   * 启动后轮询 `/channel` 直到离开 `starting`——一次点击要能看到结果，而不是让用户
+   * 自己反复按「刷新」。
+   */
+  const startChannelAction = async (mode: 'start' | 'restart') => {
+    state.channelError = undefined;
+    state.channel = { state: 'starting' };
+    paint();
+    try {
+      state.channel = await startChannel(mode);
+    } catch (error) {
+      if (error instanceof ChannelNotConfiguredError) {
+        state.channelError = `还缺配置：${error.missing.length > 0 ? error.missing.join('、') : error.message}`;
+      } else {
+        state.channelError = describeFailure(error);
+      }
+      await loadChannel();
+      paint();
+      return;
+    }
+    paint();
+
+    // 轮询到离开 starting；最多等约 30 秒（登录通常几秒，失败会更快落到 failed）
+    for (let i = 0; i < 30; i += 1) {
+      if (state.channel?.state !== 'starting') break;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await loadChannel();
+      paint();
+    }
+  };
+
+  const handlers: OverviewHandlers = {
+    goto: options.goto,
+    onStartChannel: (mode) => void startChannelAction(mode),
+  };
+
+  /** 只重画健康区：`/health` 与 `/channel` 两处数据一起换，避免一半新一半旧 */
+  const paint = () => {
+    void loadHealthSection(healthSlot, runtimeSlot, state, handlers);
+  };
+
+  /**
+   * 刷新期间置真：页头按它画加载态。
+   *
+   * 不能只改按钮节点——`boot()` 会重画整页，按钮跟着被换掉；状态必须活在重画之外。
+   */
+  let refreshing = false;
+  const headSlot = h('div');
+
+  const paintHead = () => {
+    render(
+      headSlot,
       h(
         'div',
         { class: 'page-head' },
@@ -333,28 +533,32 @@ export async function renderOverview(
         h(
           'div',
           { class: 'row' },
-          h('button', { class: 'btn btn--outline', type: 'button', onclick: refresh }, '刷新'),
+          refreshButton({ busy: refreshing, onclick: () => void refresh() }),
         ),
       ),
-      authDisabled()
-        ? notice(
-            'warn',
-            h(
-              'div',
-              null,
-              h('div', null, '当前服务未设置 API_TOKEN，任何人都能访问这些接口。'),
-              h(
-                'div',
-                { class: 'small' },
-                '登录门在这种情况下不构成保护。若要限制访问，请给服务设置 API_TOKEN 并重启。',
-              ),
-            ),
-          )
-        : null,
-      healthSlot,
-      runtimeSlot,
-    ),
-  );
+    );
+  };
 
-  await loadHealthSection(healthSlot, runtimeSlot);
+  const boot = async () => {
+    await loadChannel();
+    await loadHealthSection(healthSlot, runtimeSlot, state, handlers);
+  };
+
+  /** 刷新：进入加载态 → 读数据 → 无论成败都复位（失败原因由分区自己显示） */
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    paintHead();
+    try {
+      await boot();
+    } finally {
+      refreshing = false;
+      paintHead();
+    }
+  };
+
+  render(container, h('div', { class: 'stack' }, headSlot, healthSlot, runtimeSlot));
+
+  paintHead();
+  await boot();
 }

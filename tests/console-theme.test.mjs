@@ -264,7 +264,7 @@ test('监听器解除后不再响应系统变更', () => {
 
 /* ---------- 6.4 偏好落盘 ---------- */
 
-test('切换档位写进 localStorage 的主题键，不碰凭据所在的 sessionStorage 键', () => {
+test('切换档位写进 localStorage 的主题键，不碰登录标记所在的 sessionStorage 键', () => {
   const { store } = installEnv({ systemDark: false });
 
   const credentials = new Map();
@@ -273,7 +273,7 @@ test('切换档位写进 localStorage 的主题键，不碰凭据所在的 sessi
     setItem: (key, value) => credentials.set(key, value),
     removeItem: (key) => credentials.delete(key),
   };
-  credentials.set('migpt.apiToken', 'existing-token');
+  credentials.set('migpt.loggedIn', '1');
 
   setThemeMode('dark');
   assert.equal(store.get(kThemeKey), 'dark', '档位要落在 localStorage 的主题键上');
@@ -281,8 +281,8 @@ test('切换档位写进 localStorage 的主题键，不碰凭据所在的 sessi
   setThemeMode('light');
   assert.equal(store.get(kThemeKey), 'light', '再切一次应覆盖同一个键，而不是新开一个');
 
-  assert.equal(credentials.get('migpt.apiToken'), 'existing-token', '凭据不该被主题切换动到');
-  assert.equal(credentials.has(kThemeKey), false, '主题不该写进凭据那一份存储');
+  assert.equal(credentials.get('migpt.loggedIn'), '1', '登录标记不该被主题切换动到');
+  assert.equal(credentials.has(kThemeKey), false, '主题不该写进登录状态那一份存储');
 });
 
 test('存储不可写时切换仍然本次生效，不抛错', () => {

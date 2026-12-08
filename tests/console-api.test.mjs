@@ -5,20 +5,25 @@ import {
   ApiError,
   UnauthorizedError,
   ask,
-  checkToken,
   clearMemory,
+  clearRequestContexts,
   deleteMemoryFact,
+  deleteRequestContext,
+  fetchAuthSession,
+  fetchRequestContext,
   fetchSettings,
   fetchHealth,
   fetchMemoryFacts,
+  fetchModels,
   fetchMemoryStats,
   fetchToolCalls,
   fetchTools,
+  login,
+  logout,
   previewMemoryFragment,
   resetTools,
   saveTools,
 } from '../packages/console/dist/test/api.js';
-
 /**
  * 控制台接口访问层。
  *
@@ -68,7 +73,7 @@ test('200：解析 JSON 并把数据原样返回', async () => {
 test('401：抛 UnauthorizedError，并保留服务端说明', async () => {
   stubFetch(() => ({
     status: 401,
-    body: JSON.stringify({ ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' }),
+    body: JSON.stringify({ ok: false, error: '未授权：请先登录控制台，或提供 Authorization: Bearer <API_TOKEN> / 登录 Cookie' }),
   }));
 
   // 用 fetchSettings 而不是 /health：后者免鉴权，401 只可能出现在受保护接口上
@@ -131,33 +136,93 @@ test('ask：speak 显式传出，关闭时不依赖服务端默认值', async ()
   assert.equal(body.text, '你好');
 });
 
-test('checkToken：凭据有效（真实凭据通过、探针被拒）', async () => {
-  let index = 0;
-  stubFetch(() => {
-    index += 1;
-    // 第一次是真实凭据 → 200；第二次是故意错误的探针 → 401
-    return index === 1
-      ? { status: 200, body: JSON.stringify({ ok: true, source: 'runtime' }) }
-      : { status: 401, body: JSON.stringify({ ok: false, error: '未授权' }) };
-  });
+test('请求不再携带 Authorization：凭据由同源 Cookie 自动带上', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, groups: [], fields: [] }),
+  }));
 
-  assert.equal(await checkToken('real-token'), 'valid');
+  await fetchSettings();
+
+  assert.equal(calls[0].init.headers.Authorization, undefined, '页面里没有凭据，也就不该发头');
+  // 同源 Cookie 只有显式声明 credentials 才会被带上
+  assert.equal(calls[0].init.credentials, 'same-origin');
 });
 
-test('checkToken：凭据无效', async () => {
+/* ---------- /auth/*：登录状态与 Cookie ---------- */
+
+/** `/auth/session`：一次请求分清「没开鉴权 / 已登录 / 未登录」 */
+test('fetchAuthSession：解析服务端给出的登录状态', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, enabled: true, authenticated: true, days: 7 }),
+  }));
+
+  const session = await fetchAuthSession();
+
+  assert.equal(session.enabled, true);
+  assert.equal(session.authenticated, true);
+  assert.equal(session.days, 7);
+  assert.equal(calls[0].path, '/api/auth/session');
+  assert.equal(calls[0].init.method ?? 'GET', 'GET');
+});
+
+test('fetchAuthSession：服务端没开鉴权时 enabled=false 且 authenticated=false', async () => {
+  // 服务端现在对未设置的实例一律拒绝（只有「写密码」一发被豁免），所以
+  // 「没密码」必须同时意味着「没登录」——页面据此转首次设置页，而不是直接进控制台。
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, enabled: false, authenticated: false }),
+  }));
+
+  const session = await fetchAuthSession();
+  assert.equal(session.enabled, false, '页面据此转首次设置页而不是登录页');
+  assert.equal(session.authenticated, false, '未设置密码的实例没有已登录状态');
+});
+
+test('login：把候选凭据 POST 给 /auth/login，成功后由服务端种 Cookie', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, enabled: true, days: 7 }),
+  }));
+
+  const result = await login('  real-token  ');
+
+  assert.equal(result.enabled, true);
+  assert.equal(calls[0].path, '/api/auth/login');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { token: '  real-token  ' });
+  // 不比对本地的凭据对象：Cookie 的写与读都在服务端
+  assert.equal(calls[0].init.headers.Authorization, undefined);
+});
+
+test('login：401 翻成 UnauthorizedError，调用方据此显示「凭据无效」', async () => {
   stubFetch(() => ({ status: 401, body: JSON.stringify({ ok: false, error: '未授权' }) }));
 
-  assert.equal(await checkToken('wrong'), 'invalid');
+  await assert.rejects(
+    () => login('wrong'),
+    (error) => error instanceof UnauthorizedError,
+  );
 });
 
-test('checkToken：探测到服务未设置 API_TOKEN', async () => {
-  // 任何凭据都放行——服务端的 authorized() 在 apiToken 为空时恒真
+test('login：服务端没开鉴权时不种 Cookie，返回 authDisabled', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, authDisabled: true, enabled: false }),
+  }));
+
+  const result = await login('anything');
+  assert.equal(result.authDisabled, true, '任何输入都能「成功」，不能据此放行');
+  assert.equal(calls.length, 1);
+});
+
+test('logout：POST /auth/logout，请服务端清 Cookie', async () => {
   const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
 
-  assert.equal(await checkToken('anything'), 'auth-disabled');
-  // 共两次：真实凭据 + 一次故意错误的探针
-  assert.equal(calls.length, 2);
-  assert.ok(String(calls[1].init.headers.Authorization).includes('invalid-probe-'));
+  await logout();
+
+  assert.equal(calls[0].path, '/api/auth/logout');
+  assert.equal(calls[0].init.method, 'POST');
 });
 
 /* ---------- /tools（tasks 6.1） ---------- */
@@ -452,4 +517,192 @@ test('clearMemory：默认不保留工作记忆', async () => {
 test('记忆接口：401 抛 UnauthorizedError', async () => {
   stubFetch(() => ({ status: 401, body: JSON.stringify({ ok: false, error: '未授权' }) }));
   await assert.rejects(() => fetchMemoryStats(), (error) => error instanceof UnauthorizedError);
+});
+
+/* ---------- /requests/:traceId/context（tasks 5.1） ---------- */
+
+/**
+ * 请求上下文的三个接口。
+ *
+ * 难点不在解析，而在**什么算「业务结果」、什么算「失败」**：
+ * - `disabled: true`（采集关闭 / 存储不可用）是 200，页面要按原因给下一步；
+ * - `kind: 'none'` 是 200，表示这条链路本来就没有上下文，不是故障；
+ * - 410（已超出保留范围）与 404（没有这条链路）**必须**抛出来按状态码区分，
+ *   否则用户会拿着一个拼错的标识去反复"调大保留次数"。
+ */
+
+test('fetchRequestContext：路径带 traceId，段落原样解析', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({
+      ok: true,
+      kind: 'ok',
+      traceId: 't-abc-1',
+      segments: [
+        {
+          seq: 1,
+          kind: 'question',
+          label: '用户原话',
+          meta: {},
+          chars: 4,
+          truncated: false,
+          body: '今天几号',
+          ts: 1700000000000,
+        },
+        {
+          seq: 2,
+          kind: 'input',
+          label: '首次模型输入',
+          meta: { stage: 'stream-first', tools: [] },
+          chars: 90000,
+          truncated: true,
+          body: '── [system] ──\n你是小爱。',
+          ts: 1700000000001,
+        },
+      ],
+    }),
+  }));
+
+  const data = await fetchRequestContext('t-abc-1');
+
+  assert.equal(calls[0].path, '/api/requests/t-abc-1/context');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(data.segments.length, 2);
+  assert.equal(data.segments[1].truncated, true);
+  assert.equal(data.segments[1].chars, 90000, '截断标注要能说原长度');
+});
+
+test('fetchRequestContext：标识里的特殊字符要编码', async () => {
+  const calls = stubFetch(() => ({ status: 200, body: JSON.stringify({ ok: true }) }));
+
+  await fetchRequestContext('t/../x');
+
+  assert.equal(calls[0].path, '/api/requests/t%2F..%2Fx/context');
+});
+
+test('fetchRequestContext：disabled 是业务结果，不是 401', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, disabled: true, reason: 'REQUESTS_CONTEXT_ENABLED=0' }),
+  }));
+
+  const data = await fetchRequestContext('t-1');
+
+  assert.equal(data.disabled, true);
+  assert.match(data.reason, /REQUESTS_CONTEXT_ENABLED=0/, '页面要能照着这一句去开开关');
+  assert.equal(data.segments, undefined);
+});
+
+test('fetchRequestContext：kind: none 是 200，页面据此说「本来就没有」', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, kind: 'none', reason: '这条链路没有上下文记录。', segments: [] }),
+  }));
+
+  const data = await fetchRequestContext('t-1');
+
+  assert.equal(data.kind, 'none');
+  assert.equal(data.disabled, undefined);
+});
+
+test('fetchRequestContext：410 抛出 ApiError，保住服务端原因', async () => {
+  stubFetch(() => ({
+    status: 410,
+    body: JSON.stringify({ ok: false, kind: 'evicted', error: '已超出保留范围，记录已被清理。' }),
+  }));
+
+  await assert.rejects(() => fetchRequestContext('t-old'), (error) => {
+    assert.equal(error instanceof UnauthorizedError, false, '410 若被当成 401 会把人踢回登录页');
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.status, 410);
+    assert.match(error.message, /保留范围/);
+    return true;
+  });
+});
+
+test('deleteRequestContext：走 DELETE，返回删掉的段落数', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, removed: 7 }),
+  }));
+
+  const data = await deleteRequestContext('t-abc-1');
+
+  assert.equal(calls[0].path, '/api/requests/t-abc-1/context');
+  assert.equal(calls[0].init.method, 'DELETE');
+  assert.equal(data.removed, 7);
+});
+
+test('clearRequestContexts：打到 /requests/contexts，回报链路数', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, removed: 3, note: '已清空 3 条链路的上下文。' }),
+  }));
+
+  const data = await clearRequestContexts();
+
+  assert.equal(calls[0].path, '/api/requests/contexts');
+  assert.equal(calls[0].init.method, 'DELETE');
+  // 回报的是**链路数**，不是段落数：页面上说「3 条」要说得对
+  assert.equal(data.removed, 3);
+  assert.match(data.note, /3 条链路/);
+});
+
+test('clearRequestContexts：采集关闭时 disabled 原样返回', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, disabled: true, reason: 'REQUESTS_CONTEXT_ENABLED=0' }),
+  }));
+
+  const data = await clearRequestContexts();
+  assert.equal(data.disabled, true);
+});
+
+test('ask：响应里的 traceId 原样带出（调试页要拿它跳链路）', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, question: '今天几号', answer: '12 月 6 日', spoke: false, traceId: 't-ask-1' }),
+  }));
+
+  const data = await ask('今天几号', false);
+
+  assert.equal(calls[0].path, '/api/ask');
+  assert.equal(data.traceId, 't-ask-1');
+});
+
+test('ask：老版本服务端没有 traceId 时是 undefined，而不是空串', async () => {
+  stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: true, question: 'q', answer: 'a', spoke: false }),
+  }));
+
+  const data = await ask('q', false);
+  assert.equal(data.traceId, undefined, '空串会被渲染成一个点了没反应的按钮');
+});
+
+test('fetchModels：明细走 /api/models，失败原因原样带出', async () => {
+  const calls = stubFetch(() => ({
+    status: 200,
+    body: JSON.stringify({ ok: false, reason: 'not-found', error: '这个地址没有 /models 接口（404）。' }),
+  }));
+
+  const data = await fetchModels();
+  assert.equal(calls[0].path, '/api/models');
+  assert.equal(data.ok, false);
+  assert.equal(data.reason, 'not-found');
+  assert.match(data.error, /没有 \/models 接口/);
+});
+
+test('fetchModels：409 是前置缺失，按 ApiError 抛（页面据此说「先填地址」）', async () => {
+  stubFetch(() => ({
+    status: 409,
+    body: JSON.stringify({ ok: false, reason: 'missing-api-key', error: '还没有填「模型 API Key」。' }),
+  }));
+
+  await assert.rejects(fetchModels, (error) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.status, 409);
+    assert.match(error.message, /模型 API Key/);
+    return true;
+  });
 });

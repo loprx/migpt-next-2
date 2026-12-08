@@ -4,8 +4,15 @@
  * # 这一页要回答什么
  *
  * 「刚才那一声到底发生了什么」——一次提问经过收下、规则判定、工具调用、模型作答、
- * 播报几段，哪一段慢了、哪一段失败、用了哪个工具。所以页面分成三块：列表（哪一次）、
- * 详情（那一次走了哪几步）、工具调用记录（细到每次调用）。
+ * 播报几段，哪一段慢了、哪一段失败、用了哪个工具。列表回答「哪一次」，点开任意一行
+ * 由**侧边抽屉**回答「那一次到底发生了什么」：逐字发给模型的 JSON、用了哪个模型、
+ * 模型输出、每次工具调用的完整入参与结果。
+ *
+ * # 为什么是抽屉，不是跳转
+ *
+ * 列表是「对照着看」的地方：看完第 3 条想再看第 2 条，跳页会把列表滚走；抽屉盖在
+ * 列表上，关掉就回到刚才的位置。调试页的「查看本次调用」打开的是**同一个抽屉**，
+ * 两处看到的字段与顺序由 `trace-drawer.ts` 一处定义。
  *
  * # 四块「没有」必须分开说
  *
@@ -15,35 +22,35 @@
  * 4. **真的还没有任何请求**：说过话才会有。
  * 压成一句「暂无记录」，用户只会照着错的那条去办。
  *
- * # 「已清理」不是「不存在」
+ * # 两区独立失败
  *
- * 两种找不到在服务端是不同状态码（410 / 404）：前者记录被保留上限挤掉了，后者标识
- * 本来就不对。用户点开一条刚看过的记录时撞上前者，页面必须说「已被清理」，同时把
- * 列表里已有的摘要（时间、结局、耗时、工具）继续显示出来——摘要还在，不该丢一个空页。
- *
- * # 三区独立失败
- *
- * 列表、详情、工具调用各发各的请求、各报各的错（spec 明确要求）：详情挂了不能让列表
+ * 列表与工具调用各发各的请求、各报各的错（spec 明确要求）：工具调用挂了不能让列表
  * 跟着消失，因为用户下一步往往就是「换一条看」。
+ *
+ * # 为什么用页签而不是上下摞两张卡
+ *
+ * 两区数据都在，但排查时一次只关心一边：看列表时不希望工具调用把页面撑得老长，
+ * 看调用历史时也不希望翻过一页请求才够得着。页签与调试页共用同一套 `.tabs`：
+ * 两个面板都只建一次、始终挂在 DOM 上，切换只翻 `hidden`——切回来时列表滚动位置、
+ * 筛选状态与已加载的数据都还在，不重新发请求。
  */
 
 import {
-  ApiError,
-  type RequestDetailResponse,
   type RequestListResponse,
   type RequestOutcome,
   type RequestRow,
-  type RequestStep,
   type ToolCallItem,
   type ToolCallsResponse,
   UnauthorizedError,
-  fetchRequest,
   fetchRequests,
   fetchToolCalls,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
 import { formatClock, formatDuration } from '../format.js';
-import { badge, card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
+import { currentTarget, onSubLocation, replaceSub } from '../router.js';
+import { settingLink } from '../setting-links.js';
+import { openTraceDrawer } from '../trace-drawer.js';
+import { badge, card, code, dataTable, empty, loading, notice, refreshButton } from '../ui.js';
 
 /** 单页条数：与服务端默认值一致，翻页偏移按服务端**实际回报**的 limit 计算 */
 const kPageSize = 30;
@@ -52,26 +59,18 @@ const kPageSize = 30;
 const kCallPageSize = 50;
 
 /**
- * 环节的中文名。
+ * 两区页签。
  *
- * 键进了库（`receive` / `rule` / `tool` / `model` / `speak`），所以显示名只能在这一侧
- * 映射：改文案不必动数据，改了键则会破坏已有记录。
+ * 顺序即页签顺序：先看「哪一次」，再看「这段时间调过什么」。页签名就是分区名，
+ * 所以下面两张卡片不再重复写标题——一个页面里同名的标题出现三遍会让人以为
+ * 是三块不同的内容。
  */
-const kStepLabels: Record<string, string> = {
-  receive: '收到请求',
-  rule: '规则判定',
-  tool: '工具调用',
-  model: '模型作答',
-  speak: '播报',
-};
+const kRequestsTabs = [
+  { id: 'list' as const, label: '请求记录' },
+  { id: 'calls' as const, label: '工具调用记录' },
+];
 
-/**
- * 详情里固定按这个顺序展示。
- *
- * 顺序写死而不是按记录里的顺序：一次请求实际只走了其中几段，按固定顺序排才能让
- * 「这次没走联网搜索」表现为「那一格空着」，而不是整行消失得无声无息。
- */
-const kStepOrder = ['receive', 'rule', 'tool', 'model', 'speak'];
+type RequestsTabId = (typeof kRequestsTabs)[number]['id'];
 
 /** 结局的中文名与色调；`interrupted` 既不是成功也不是报错，单独一档 */
 function outcomeOf(outcome: RequestOutcome): { text: string; tone: 'ok' | 'bad' | 'warn' } {
@@ -82,11 +81,12 @@ function outcomeOf(outcome: RequestOutcome): { text: string; tone: 'ok' | 'bad' 
 
 /** 把异常翻译成下一步，而不是只丢一句 message */
 function describeFailure(error: unknown): string {
-  if (error instanceof ApiError && error.status === 0) {
+  if (error instanceof Error && (error as { status?: number }).status === 0) {
     return '请求没有发出：网络或服务连接失败，请确认服务仍在运行。';
   }
-  if (error instanceof ApiError) {
-    return `服务返回 ${error.status}：${error.message}`;
+  const status = (error as { status?: number }).status;
+  if (typeof status === 'number' && status > 0) {
+    return `服务返回 ${status}：${(error as Error).message}`;
   }
   return (error as Error)?.message ?? '未知错误';
 }
@@ -95,6 +95,13 @@ function describeFailure(error: unknown): string {
 function formatStamp(ms: number | undefined): string {
   if (ms === undefined || !Number.isFinite(ms)) return '—';
   return formatClock(ms);
+}
+
+/** 入口：语音与接口提问在列表里必须一眼分得开 */
+function sourceCell(source: RequestRow['source']): Child {
+  return source === 'voice'
+    ? badge('neutral', '语音')
+    : h('span', { class: 'small muted' }, '接口');
 }
 
 /** 工具列：没有调用时必须明说，留空会被读成「还没加载出来」 */
@@ -110,17 +117,51 @@ function toolsCell(tools: string[] | undefined): Child {
 }
 
 /**
- * 列表 / 详情不可用时的说明。
+ * 消息列：用户说了什么、答了什么。
+ *
+ * 以前列表只有时间、结局、耗时——排查时得逐条点开抽屉才知道这一条是哪次提问，
+ * 「刚才那一声」混在一排时间戳里根本认不出来。该列只放摘要（服务端已截断到
+ * 200 字符），逐字正文仍在抽屉的「本次上下文」里。
+ *
+ * 两者都没有时（老版本服务端、或摘要列上线前的记录）**明说**没有，
+ * 而不是留空——空白会被读成「这句话是空的」。
+ */
+function messageCell(row: RequestRow): Child {
+  const question = typeof row.question === 'string' ? row.question.trim() : '';
+  const answer = typeof row.answer === 'string' ? row.answer.trim() : '';
+  if (!question && !answer) {
+    return h('span', { class: 'small muted' }, '未记录内容（旧记录）');
+  }
+  return h(
+    'div',
+    { class: 'cell-msg' },
+    question ? h('div', { class: 'cell-msg__q', title: question }, question) : null,
+    answer
+      ? h(
+          'div',
+          { class: 'cell-msg__a' },
+          h('span', { class: 'cell-msg__tag' }, '答'),
+          h('span', { class: 'cell-msg__text', title: answer }, answer),
+        )
+      : // 有提问没回答：被中断、失败，或摘要在回答前就写完了。不写死原因，
+        // 只说「没有记录到回答」——把「模型没答」与「记录没来得及写」混为一谈
+        // 会让排查走错方向
+        h('div', { class: 'small muted' }, '没有记录到回答'),
+  );
+}
+
+/**
+ * 列表不可用时的说明。
  *
  * `disabled` 的两种来源在服务端用不同的 reason 措辞表达，这里按内容分色而不猜实现：
  * 关掉的走 `info`（是我自己要开的），存储坏了走 `bad`（是要去查的故障）。
  */
-function unavailableCard(data: { reason?: string }, title: string): HTMLElement {
+function unavailableCard(data: { reason?: string }): HTMLElement {
   const reason = data.reason ?? '';
   const isOff = /REQUESTS_RECORDS_ENABLED\s*=\s*0/.test(reason);
 
   return card(
-    { title },
+    {},
     notice(
       isOff ? 'info' : 'bad',
       h(
@@ -132,7 +173,13 @@ function unavailableCard(data: { reason?: string }, title: string): HTMLElement 
           'div',
           { class: 'small', style: 'margin-top:6px' },
           isOff
-            ? '采集关着就不会写任何链路记录，所以这里没有数据可看。对话、工具与播报完全不受影响。要打开，请把 /data/app.yaml 里的 requests.records.enabled 设为 true（或去掉 REQUESTS_RECORDS_ENABLED=0）后重启。'
+            ? h(
+                'div',
+                null,
+                '采集关着就不会写任何链路记录，所以这里没有数据可看。对话、工具与播报完全不受影响。要打开，请到设置页「记录与缓存」组打开',
+                settingLink('requests.enabled', '「请求记录」'),
+                '，保存即生效。',
+              )
             : '记忆目录不可写或运行时缺少 node:sqlite 时会这样。对话本身不受影响；排查目录权限与运行时版本后再重启。',
         ),
       ),
@@ -181,7 +228,10 @@ function listCard(
     // 只有真的查到了空结果才走到这里：disabled 分支在上层已经拦掉了另两种「没有」
     const filtered = actions.outcome !== '';
     return card(
-      { title: '请求记录', actions: head },
+      {
+        desc: filtered ? '已按结局筛选' : undefined,
+        actions: head,
+      },
       empty(
         filtered ? '该条件下没有记录。' : '还没有产生任何请求。',
         h(
@@ -197,66 +247,56 @@ function listCard(
 
   return card(
     {
-      title: '请求记录',
-      desc: `${actions.outcome ? '已按结局筛选；' : ''}按时间倒序，点「查看」看这一次的完整链路`,
+      // 标题由页签承担：卡片里再写一次「请求记录」会出现两个同名标题
+      desc: `${actions.outcome ? '已按结局筛选；' : ''}按时间倒序，点「查看」在右侧抽屉里看这一次的完整调用`,
       actions: head,
       flush: true,
     },
-    h(
-      'div',
-      { class: 'table-wrap' },
-      h(
-        'table',
-        { class: 'table' },
-        h(
-          'thead',
-          null,
-          h(
-            'tr',
-            null,
-            h('th', null, '时间'),
-            h('th', null, '结局'),
-            h('th', null, '总耗时'),
-            h('th', null, '工具'),
-            h('th', null, '说明'),
-            h('th', null, '操作'),
-          ),
-        ),
-        h(
-          'tbody',
-          null,
-          ...rows.map((row) => {
-            const outcome = outcomeOf(row.outcome);
-            return h(
-              'tr',
-              null,
-              h('td', { class: 'mono small' }, formatStamp(row.ts)),
-              // 结局用文字表达，不靠颜色单独传达（spec 明确要求）
-              h('td', null, badge(outcome.tone, outcome.text)),
-              h('td', { class: 'small' }, formatDuration(row.durationMs)),
-              h('td', { class: 'small' }, toolsCell(row.tools)),
-              h(
-                'td',
-                { class: 'small' },
-                row.error ? row.error : h('span', { class: 'muted' }, '—'),
-              ),
-              h(
-                'td',
-                null,
-                h(
-                  'button',
-                  {
-                    class: 'btn btn--outline btn--sm',
-                    type: 'button',
-                    onclick: () => actions.onOpen(row),
-                  },
-                  '查看',
-                ),
-              ),
-            );
-          }),
-        ),
-      ),
+    /*
+     * 列名只在 `columns` 里写一次：表头与窄屏卡片里的列名标签都由它生成。
+     * 两边各写一份的话，改了表头忘了标签，窄屏会显示上一版列名——这种偏差在
+     * 宽屏完全看不出来。
+     */
+    dataTable(
+      [
+        { key: 'ts', label: '时间' },
+        { key: 'source', label: '入口' },
+        { key: 'message', label: '消息' },
+        { key: 'outcome', label: '结局' },
+        { key: 'duration', label: '总耗时' },
+        { key: 'tools', label: '工具' },
+        { key: 'error', label: '说明' },
+        { key: 'action', label: '操作' },
+      ],
+      rows.map((row) => {
+        const outcome = outcomeOf(row.outcome);
+        return {
+          key: `${row.ts}-${row.traceId}`,
+          cells: [
+            { node: formatStamp(row.ts), class: 'mono small' },
+            { node: sourceCell(row.source), class: 'small' },
+            // 消息列排在结局前后：先知道「问了什么」，再看「成没成」
+            { node: messageCell(row), class: 'cell-msg-wrap' },
+            // 结局用文字表达，不靠颜色单独传达（spec 明确要求）
+            badge(outcome.tone, outcome.text),
+            { node: formatDuration(row.durationMs), class: 'small' },
+            { node: toolsCell(row.tools), class: 'small' },
+            {
+              node: row.error ? row.error : h('span', { class: 'muted' }, '—'),
+              class: 'small',
+            },
+            h(
+              'button',
+              {
+                class: 'btn btn--outline btn--sm',
+                type: 'button',
+                onclick: () => actions.onOpen(row),
+              },
+              '查看',
+            ),
+          ],
+        };
+      }),
     ),
   );
 }
@@ -311,195 +351,6 @@ function pager(state: {
   return h('div', { class: 'row', style: 'gap:8px' }, ...parts);
 }
 
-/** 一段环节：成功的给耗时，失败的给原因 */
-function stepItem(step: RequestStep): HTMLElement {
-  return h(
-    'div',
-    { class: 'record' },
-    h(
-      'div',
-      { class: 'record__head' },
-      h('span', null, kStepLabels[step.step] ?? step.step),
-      step.ok ? badge('ok', '完成') : badge('bad', '这一步失败'),
-      h('span', { class: 'small muted' }, formatDuration(step.durationMs)),
-    ),
-    step.detail ? h('div', { class: 'small' }, step.detail) : null,
-  );
-}
-
-/**
- * 链路分段：按固定顺序排，没走到的环节**明说未发生**。
- *
- * 这一条来自 spec（「环节缺失如实标注」）：只画发生过的几段时，用户看到列表里少一行，
- * 分不清是「这次没联网搜索」还是「记录丢了一段」。
- */
-function stepsBlock(steps: RequestStep[]): HTMLElement {
-  const byKey = new Map(steps.map((step) => [step.step, step]));
-  const known = new Set(kStepOrder);
-  // 服务端将来新增的环节照旧显示在末尾，不因为页面不认识就丢掉
-  const extra = steps.filter((step) => !known.has(step.step)).map((step) => step.step);
-  const order = [...kStepOrder, ...extra];
-
-  return h(
-    'div',
-    { class: 'stack', style: 'gap:8px' },
-    ...order.map((key) => {
-      const step = byKey.get(key);
-      if (step) return stepItem(step);
-      return h(
-        'div',
-        { class: 'record' },
-        h(
-          'div',
-          { class: 'record__head' },
-          h('span', { class: 'muted' }, kStepLabels[key] ?? key),
-          stateDot('idle', '未发生'),
-        ),
-        h('div', { class: 'small muted' }, '这一次没有经过这个环节。'),
-      );
-    }),
-  );
-}
-
-/** 请求摘要：详情顶部与「已清理」时都要显示，所以单独抽出来 */
-function summaryBlock(row: RequestRow): HTMLElement {
-  const outcome = outcomeOf(row.outcome);
-  const rows: Array<[string, Child]> = [
-    ['链路标识', code(row.traceId)],
-    ['发生时间', formatStamp(row.ts)],
-    ['结局', badge(outcome.tone, outcome.text)],
-    ['总耗时', formatDuration(row.durationMs)],
-    ['工具', toolsCell(row.tools)],
-  ];
-  if (row.error) rows.push(['失败原因', row.error]);
-  return kv(rows);
-}
-
-/**
- * 详情卡片：摘要 + 按序分段；「已清理 / 不存在 / 读失败」各说各的。
- *
- * `loaded` 也带着列表里那一行：详情响应里可能只有 `disabled`（存储中途不可用），
- * 此时摘要仍要能从列表已有的数据画出来，而不是把整块换成一句「不可用」。
- */
-function detailCard(
-  state:
-    | { kind: 'loading'; row: RequestRow }
-    | { kind: 'error'; row: RequestRow; message: string }
-    | { kind: 'unavailable'; row: RequestRow; reason: string }
-    | { kind: 'evicted'; row: RequestRow; reason: string }
-    | { kind: 'not-found'; row: RequestRow; message: string }
-    | { kind: 'loaded'; row: RequestRow; data: RequestDetailResponse },
-  actions: { onClose: () => void; onRetry: (row: RequestRow) => void },
-): HTMLElement {
-  const row = state.kind === 'loaded' ? (state.data.request ?? state.row) : state.row;
-
-  const head = h(
-    'div',
-    { class: 'row' },
-    h(
-      'button',
-      { class: 'btn btn--ghost btn--sm', type: 'button', onclick: actions.onClose },
-      '返回列表',
-    ),
-    state.kind === 'error' || state.kind === 'not-found' || state.kind === 'unavailable'
-      ? h(
-          'button',
-          {
-            class: 'btn btn--outline btn--sm',
-            type: 'button',
-            onclick: () => actions.onRetry(state.row),
-          },
-          '重试',
-        )
-      : null,
-  );
-
-  let body: Child;
-
-  if (state.kind === 'loading') {
-    body = loading('正在读取这一条链路…');
-  } else if (state.kind === 'error') {
-    body = empty(
-      '读取链路详情失败。',
-      h(
-        'div',
-        null,
-        state.message,
-        h('div', { class: 'small', style: 'margin-top:6px' }, '列表仍然可用，可以换一条看。'),
-      ),
-    );
-  } else if (state.kind === 'unavailable') {
-    // 存储不可用与「已被清理」是两件事：前者要修目录或运行时，后者只能减少保留需求。
-    // 压成「已清理」会让人去调保留条数，白忙一场。
-    body = h(
-      'div',
-      { class: 'stack' },
-      notice(
-        'bad',
-        h(
-          'div',
-          null,
-          h('div', null, '请求记录存储当前不可用，读不到这一条的链路详情。'),
-          h('div', { class: 'small' }, state.reason),
-          h(
-            'div',
-            { class: 'small', style: 'margin-top:6px' },
-            '记忆目录不可写或运行时缺少 node:sqlite 时会这样。记录本身仍在库里的可能性很大，修好存储后点「重试」即可。列表仍然可用。',
-          ),
-        ),
-      ),
-      row ? summaryBlock(row) : null,
-    );
-  } else if (state.kind === 'evicted') {
-    // 410：详情被保留上限挤掉了，但摘要还在，要继续显示——
-    // 只留一句「已清理」会让人以为整条记录都不见了
-    body = h(
-      'div',
-      { class: 'stack' },
-      notice(
-        'warn',
-        h(
-          'div',
-          null,
-          h('div', null, '这一条链路的详情已被清理。'),
-          h('div', { class: 'small' }, state.reason),
-          h(
-            'div',
-            { class: 'small', style: 'margin-top:6px' },
-            '它已超出请求记录的保留范围，分段不再可查；下面的摘要来自列表里仍然保留的那一行。要留得更久，请调大 REQUESTS_MAX_ROWS 后重启。',
-          ),
-        ),
-      ),
-      row ? summaryBlock(row) : null,
-    );
-  } else if (state.kind === 'not-found') {
-    body = empty('没有这条链路的记录。', h('div', null, state.message));
-  } else {
-    const data = state.data;
-    const steps = data.request?.steps ?? [];
-    body = h(
-      'div',
-      { class: 'stack' },
-      summaryBlock(row as RequestRow),
-      h('div', { class: 'field__label' }, '链路分段（按发生顺序）'),
-      stepsBlock(steps),
-      notice(
-        'info',
-        h(
-          'div',
-          { class: 'small' },
-          '记录只存时间、结局、耗时与环节摘要：不存凭据，也不存完整的对话正文与工具响应。',
-        ),
-      ),
-    );
-  }
-
-  return card(
-    { title: '链路详情', desc: row ? formatStamp(row.ts) : undefined },
-    h('div', { class: 'stack' }, head, body),
-  );
-}
-
 /** 一次工具调用：失败的带原因，缓存的标明不是新请求 */
 function callItem(call: ToolCallItem): HTMLElement {
   return h(
@@ -519,7 +370,7 @@ function callItem(call: ToolCallItem): HTMLElement {
   );
 }
 
-/** 工具调用视图：与链路分开的一块，独立失败 */
+/** 工具调用视图：与列表分开的一块，独立失败 */
 function callsCard(state: {
   kind: 'loading' | 'disabled' | 'error' | 'list';
   message?: string;
@@ -539,7 +390,9 @@ function callsCard(state: {
         'div',
         null,
         state.reason ? `${state.reason}。` : '',
-        '工具照常执行，只是不留痕。要打开记录，请把 /data/app.yaml 里的 tools.records.enabled 设为 true（或去掉 TOOLS_RECORDS_ENABLED=0）后重启。',
+        '工具照常执行，只是不留痕。要打开记录，请到设置页「记录与缓存」组打开',
+        settingLink('tools.records.enabled', '「工具调用记录」'),
+        '，保存即生效。',
       ),
     );
   } else if (state.kind === 'error') {
@@ -552,11 +405,12 @@ function callsCard(state: {
 
   return card(
     {
-      title: '工具调用记录',
+      // 标题由页签承担；desc 还是保留「最近 N 条 / 共 M 条」——那是数据状态，
+      // 不是分区名，切回来看一眼就知道手上这份数是哪一版
       desc:
         state.kind === 'list'
-          ? `最近 ${state.calls?.length ?? 0} 条 / 共 ${state.total ?? 0} 条（只存摘要，不存入参正文）`
-          : '只存摘要，不存入参正文',
+          ? `最近 ${state.calls?.length ?? 0} 条 / 共 ${state.total ?? 0} 条（只存摘要，完整入参与结果在抽屉里）`
+          : '只存摘要，完整入参与结果在抽屉里',
     },
     body,
   );
@@ -568,8 +422,10 @@ export async function renderRequests(
 ) {
   const listSlot = h('div');
   const pagerSlot = h('div');
-  const detailSlot = h('div');
   const callsSlot = h('div');
+  const headSlot = h('div');
+  /** 「刷新」进行中：列表与工具调用两段都完成才复位 */
+  let refreshing = false;
 
   /** 列表状态 */
   let listState:
@@ -592,18 +448,6 @@ export async function renderRequests(
   let limit = kPageSize;
   let busy = false;
 
-  /** 详情状态；`undefined` 表示没选中任何记录 */
-  let detail:
-    | undefined
-    | { kind: 'loading'; row: RequestRow }
-    | { kind: 'error'; row: RequestRow; message: string }
-    | { kind: 'unavailable'; row: RequestRow; reason: string }
-    | { kind: 'evicted'; row: RequestRow; reason: string }
-    | { kind: 'not-found'; row: RequestRow; message: string }
-    // `loaded` 也带着列表里那一行：详情响应里的 `request` 有可能缺失（存储中途不可用），
-    // 那时摘要仍要能画出来，见 `detailCard` 里 `state.data.request ?? state.row`
-    | { kind: 'loaded'; row: RequestRow; data: RequestDetailResponse };
-
   const paintList = () => {
     if (listState.kind === 'loading') {
       render(listSlot, loading('正在读取请求记录…'));
@@ -612,21 +456,7 @@ export async function renderRequests(
     }
 
     if (listState.kind === 'error') {
-      render(
-        listSlot,
-        card(
-          { title: '请求记录' },
-          empty(
-            '读取请求记录失败。',
-            h(
-              'div',
-              null,
-              listState.message,
-              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新」重试。'),
-            ),
-          ),
-        ),
-      );
+      render(listSlot, card({}, empty('读取请求记录失败。', h('div', null, listState.message))));
       render(pagerSlot, null);
       return;
     }
@@ -635,7 +465,7 @@ export async function renderRequests(
 
     // 关闭 / 存储不可用：都不是「还没有请求」
     if (data.disabled) {
-      render(listSlot, unavailableCard(data, '请求记录'));
+      render(listSlot, unavailableCard(data));
       render(pagerSlot, null);
       return;
     }
@@ -650,7 +480,7 @@ export async function renderRequests(
           // 换筛选条件等于换了一份列表：偏移必须归零，否则会落在空页上
           void load(0);
         },
-        onOpen: (row) => void open(row),
+        onOpen: (row) => openTrace(row),
       }),
     );
 
@@ -670,23 +500,6 @@ export async function renderRequests(
     } else {
       render(pagerSlot, null);
     }
-  };
-
-  const paintDetail = () => {
-    if (!detail) {
-      render(detailSlot, null);
-      return;
-    }
-    render(
-      detailSlot,
-      detailCard(detail, {
-        onClose: () => {
-          detail = undefined;
-          paintDetail();
-        },
-        onRetry: (row) => void open(row),
-      }),
-    );
   };
 
   const paintCalls = () => {
@@ -741,39 +554,9 @@ export async function renderRequests(
     }
   };
 
-  const open = async (row: RequestRow) => {
-    detail = { kind: 'loading', row };
-    paintDetail();
-    try {
-      const data = await fetchRequest(row.traceId);
-      if (data.disabled) {
-        // 存储不可用 ≠ 详情被清理：前者要修存储，后者只能调保留上限
-        detail = { kind: 'unavailable', row, reason: data.reason ?? '请求记录存储当前不可用。' };
-      } else {
-        detail = { kind: 'loaded', row, data };
-      }
-    } catch (error) {
-      if (error instanceof UnauthorizedError) {
-        options.onUnauthorized();
-        return;
-      }
-      // 410 与 404 的处置完全不同：前者是「详情被清理」，后者是「标识不对」
-      if (error instanceof ApiError && error.status === 410) {
-        detail = { kind: 'evicted', row, reason: error.message };
-      } else if (error instanceof ApiError && error.status === 404) {
-        detail = { kind: 'not-found', row, message: error.message };
-      } else {
-        detail = { kind: 'error', row, message: describeFailure(error) };
-      }
-    }
-    paintDetail();
-  };
-
-  render(
-    container,
-    h(
-      'div',
-      { class: 'stack' },
+  const paintHead = () => {
+    render(
+      headSlot,
       h(
         'div',
         { class: 'page-head' },
@@ -786,35 +569,136 @@ export async function renderRequests(
         h(
           'div',
           { class: 'row' },
-          h(
-            'button',
-            {
-              class: 'btn btn--outline',
-              type: 'button',
-              onclick: () => {
-                void load(offset);
-                void loadCalls();
-              },
-            },
-            '刷新',
-          ),
+          refreshButton({ busy: refreshing, onclick: () => void refresh() }),
         ),
       ),
-      listSlot,
-      pagerSlot,
-      detailSlot,
-      callsSlot,
+    );
+  };
+
+  /** 刷新：两段并行，都结束才复位；失败原因由各自的分区显示 */
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    paintHead();
+    try {
+      await Promise.allSettled([load(offset), loadCalls()]);
+    } finally {
+      refreshing = false;
+      paintHead();
+    }
+  };
+
+  /**
+   * 打开一条链路：侧边抽屉，不离开列表。
+   *
+   * 把列表这一行一起传进去：详情读不到时（410 / 存储不可用），抽屉里的摘要仍能
+   * 从列表已知的数据画出来，比一片空白诚实。
+   */
+  const openTrace = (row: RequestRow) => {
+    openTraceDrawer({
+      traceId: row.traceId,
+      row,
+      onUnauthorized: options.onUnauthorized,
+    });
+  };
+
+  /* ---------- 页签 ---------- */
+
+  /**
+   * 首屏页签：地址栏里的子定位（`#/requests/calls`）优先，认不出就用「请求记录」。
+   * 与调试页同一条规则——选中态写进 URL 才能「复制链接」与「刷新后停在同一页」。
+   */
+  const firstTabId: RequestsTabId = kRequestsTabs[0]?.id ?? 'list';
+  const subFromUrl = (sub: string | undefined): RequestsTabId =>
+    kRequestsTabs.find((tab) => tab.id === sub)?.id ?? firstTabId;
+  let active: RequestsTabId = subFromUrl(currentTarget().sub);
+
+  /**
+   * 两个面板只构建一次、始终挂在 DOM 上，切换只翻 `hidden`。
+   *
+   * 与调试页同一条理由：切走再切回时，列表的筛选、翻页位置与已经取回的数据都还在，
+   * 不会因为「看了一眼工具调用」就重新发一轮请求、把用户刚翻到的那一页冲掉。
+   */
+  const panels = [
+    {
+      id: 'list' as const,
+      el: h('div', { hidden: active !== 'list', 'data-panel': 'list' }, listSlot, pagerSlot),
+    },
+    {
+      id: 'calls' as const,
+      el: h('div', { hidden: active !== 'calls', 'data-panel': 'calls' }, callsSlot),
+    },
+  ];
+
+  const tabList = h('div', { class: 'tabs', role: 'tablist', 'aria-label': '记录视图' });
+
+  const paintTabs = () => {
+    render(
+      tabList,
+      ...kRequestsTabs.map((tab) =>
+        h(
+          'button',
+          {
+            class: 'tabs__item',
+            type: 'button',
+            role: 'tab',
+            'aria-selected': tab.id === active ? 'true' : 'false',
+            'data-tab': tab.id,
+            onclick: () => {
+              active = tab.id;
+              // 选中态同步进地址栏；默认页签不带子段，保持 `#/requests` 干净
+              replaceSub('requests', tab.id === firstTabId ? undefined : tab.id);
+              paintTabs();
+            },
+          },
+          tab.label,
+        ),
+      ),
+    );
+
+    for (const panel of panels) panel.el.hidden = panel.id !== active;
+  };
+  paintTabs();
+
+  /**
+   * 页面已在屏幕上时，别处 `navigate('requests', false, 'calls')` 只切页签、不整页重画。
+   * 与调试页、设置页同一条回调协议。
+   */
+  onSubLocation((sub) => {
+    const next = subFromUrl(sub);
+    if (next === active) return;
+    active = next;
+    paintTabs();
+  });
+
+  render(
+    container,
+    h(
+      'div',
+      { class: 'stack' },
+      headSlot,
+      h('div', { class: 'row' }, tabList),
+      ...panels.map((panel) => panel.el),
       notice(
         'info',
         h(
           'div',
           { class: 'small' },
-          '记录只存时间、结局、耗时与环节摘要，不存凭据、完整对话正文或完整工具响应；条数按 REQUESTS_MAX_ROWS 上限淘汰最旧的。只读，不可编辑。',
+          h(
+            'div',
+            null,
+            '摘要按',
+            settingLink('requests.maxRows', '「请求记录保留条数」'),
+            '保留最近若干条；「本次上下文」保存逐字提示词与工具入参，按',
+            settingLink('requests.context.maxTraces', '「上下文保留次数」'),
+            '条链路淘汰，可在抽屉里逐条删除。',
+          ),
         ),
       ),
     ),
   );
 
-  // 三区各发各的：任一失败只影响自己
+  paintHead();
+  // 两区各发各的：任一失败只影响自己
   await Promise.all([load(0), loadCalls()]);
 }

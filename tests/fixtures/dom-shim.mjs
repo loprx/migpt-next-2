@@ -79,12 +79,25 @@ class FakeElement extends FakeNode {
     /** 表单类元素的可写属性，页面会直接读它们 */
     this.value = '';
     this.disabled = false;
-    this.className = '';
     /**
-     * 主题切换直接用 `classList.toggle('dark', …)`。这里给一个最小实现而不是让
-     * 被测代码改写成 `className`：改被测代码去迁就测试桩，测的就不是线上那份了。
+     * `className` 与 `classList` 共用一份集合。
+     *
+     * 浏览器里两者是同一个东西；桩里若各存一份，`classList.add('x')` 之后
+     * `el.className.includes('x')` 会是 false——测试就会误判「高亮没加上」。
+     * 这里按原样同步，被测代码不需要为测试改写写法。
      */
     const classes = new Set();
+    Object.defineProperty(this, 'className', {
+      get: () => [...classes].join(' '),
+      set: (value) => {
+        classes.clear();
+        for (const name of String(value ?? '').split(/\s+/)) {
+          if (name) classes.add(name);
+        }
+      },
+      enumerable: true,
+      configurable: true,
+    });
     this.classList = {
       add: (name) => classes.add(name),
       remove: (name) => classes.delete(name),
@@ -110,6 +123,46 @@ class FakeElement extends FakeNode {
     return this.attributes[key] ?? null;
   }
 
+  hasAttribute(key) {
+    return Object.hasOwn(this.attributes, key);
+  }
+
+  /**
+   * 抽屉开关靠 `removeAttribute('inert')` 还原背景可交互。
+   *
+   * 测试桩必须实现它，否则「关闭后 inert 消失」这条断言没有可读的落点：被测代码
+   * 若把移除写错，桩会静默忽略，测试反而通过。
+   */
+  removeAttribute(key) {
+    delete this.attributes[key];
+  }
+
+  /**
+   * 焦点被外壳用来做「打开抽屉 → 焦点移入 → 关闭后还给汉堡按钮」的往返。
+   * 桩只记录「谁是当前焦点」，没有真实的焦点环，够断言调用顺序。
+   */
+  focus() {
+    if (this.disabled) return;
+    const current = globalThis.document?.activeElement;
+    if (current && current !== this) current.__focused = false;
+    this.__focused = true;
+    if (globalThis.document) globalThis.document.activeElement = this;
+  }
+
+  /** 与 `focus()` 配套：外部把焦点移到别处时用 */
+  blur() {
+    this.__focused = false;
+    if (globalThis.document?.activeElement === this) {
+      globalThis.document.activeElement = null;
+    }
+  }
+
+  /**
+   * 选中输入框内容。浏览器里是原生方法，页面在「凭据无效」后调它让用户直接重输。
+   * 桩里只需存在且不抛错：断言不依赖选区，依赖的是「没有把错误吞成别的分支」。
+   */
+  select() {}
+
   addEventListener(type, handler) {
     (this.listeners[type] ??= []).push(handler);
   }
@@ -121,6 +174,31 @@ class FakeElement extends FakeNode {
   /** 由测试显式触发某个事件（没有冒泡，因此不会替被测代码补出额外调用） */
   fire(type, event = {}) {
     for (const handler of this.listeners[type] ?? []) handler({ target: this, ...event });
+  }
+
+  /**
+   * `querySelector` 的极小子集：只认 `[data-path="x"]`，在子树里深度优先找。
+   *
+   * 设置页的字段级子定位（跳到某一项并滚动）靠它取目标节点。桩不实现选择器引擎，
+   * 但也**不能返回 null 了事**：那样「跳到具体项」在测试里永远走不到，等于没测。
+   * 实现最小可用的一份，比给页面开测试专用分支更接近线上行为。
+   */
+  querySelector(selector) {
+    const match = /^\[data-path="(.+)"\]$/.exec(selector);
+    if (!match) return null;
+    const want = match[1];
+    const walk = (node) => {
+      for (const child of node.childNodes ?? []) {
+        if (!(child instanceof FakeElement)) continue;
+        if (child.dataset?.path === want || child.getAttribute?.('data-path') === want) {
+          return child;
+        }
+        const found = walk(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    return walk(this);
   }
 
   /** 便捷方法：测试里点按钮 */
@@ -137,9 +215,15 @@ class FakeElement extends FakeNode {
  */
 export function installDom() {
   globalThis.Node = FakeNode;
-  // 主题模块会读写 `document.documentElement.classList` 与 `localStorage`；
-  // 页面测试不测主题时也必须让它们存在（否则模块一导入就抛）
+
+  /**
+   * `document.body` 与 `document.activeElement` 是外壳模块（抽屉的滚动锁与焦点往返）
+   * 需要的两个成员。`body` 必须是真元素：外壳会在它上面 `classList.toggle`。
+   */
+  const body = new FakeElement('body');
   const root = new FakeElement('html');
+  const documentListeners = {};
+
   globalThis.document = {
     createElement: (tag) => new FakeElement(tag),
     /**
@@ -152,6 +236,38 @@ export function installDom() {
     querySelector: () => null,
     getElementById: () => null,
     documentElement: root,
+    body,
+    /** 谁当前持有焦点；`FakeElement.focus()` 会写它 */
+    activeElement: null,
+    /**
+     * `document` 级监听：外壳只在抽屉打开期间挂 Esc 监听。
+     * `fire()` 由测试显式调用，不会自动冒泡——这正是我们要的，它证明监听确实挂上了。
+     */
+    addEventListener(type, handler) {
+      (documentListeners[type] ??= []).push(handler);
+    },
+    removeEventListener(type, handler) {
+      documentListeners[type] = (documentListeners[type] ?? []).filter((item) => item !== handler);
+    },
+    fire(type, event = {}) {
+      for (const handler of [...(documentListeners[type] ?? [])]) handler({ target: body, ...event });
+    },
+    /** 看某个类型的监听还剩几个：断言「关闭后 Esc 监听已摘掉」 */
+    listenerCount(type) {
+      return (documentListeners[type] ?? []).length;
+    },
+  };
+
+  /**
+   * 路由模块读写 `location.hash` 与 `history.replaceState`；页面函数会经过它。
+   * 给一个最小可写版本，免得每个页面测试都各自补一遍（拾取 hash 的规则由
+   * `console-routes.test.mjs` 单独断言）。
+   */
+  globalThis.location = { hash: '' };
+  globalThis.history = {
+    replaceState: (_data, _title, target) => {
+      globalThis.location.hash = target;
+    },
   };
   return { FakeElement, FakeText, FakeNode };
 }
@@ -184,6 +300,16 @@ export function findButton(root, text) {
   return findElement(root, (el) => el.tagName === 'BUTTON' && el.textContent.includes(text));
 }
 
+/**
+ * 抽屉根节点。
+ *
+ * 抽屉会按状态追加 `--open` / `--closing`，所以只能按「class 列表包含 trace-drawer」
+ * 判断，不能全等——全等的断言在加上动效类之后会集体失效。
+ */
+export function isDrawerRoot(el) {
+  return typeof el.className === 'string' && el.className.split(/\s+/).includes('trace-drawer');
+}
+
 /** 按标签名找 */
 export function findByTag(root, tag) {
   const upper = tag.toUpperCase();
@@ -198,6 +324,18 @@ export function textOf(root) {
 /** 造一个可以被页面函数挂载的容器 */
 export function makeContainer() {
   return new FakeElement('div');
+}
+
+/**
+ * 把地址栏重置成「刚打开控制台」的样子。
+ *
+ * 页签的选中态现在会写进 hash（`#/settings/appearance`、`#/requests/calls`），
+ * 而 hash 是模块级全局：一个用例点了页签，下一个用例渲染同一页时就会从那个子定位
+ * 起步——看起来像「默认页签写错了」。每个用例开头清一次，等价于真实的「重新打开
+ * 一个页面」，不是给测试开特例。
+ */
+export function resetLocation() {
+  if (globalThis.location) globalThis.location.hash = '';
 }
 
 export { FakeElement, FakeNode, FakeText };

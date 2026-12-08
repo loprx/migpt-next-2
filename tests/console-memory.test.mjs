@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { findButton, findByTag, findElement, installDom, makeContainer, textOf } from './fixtures/dom-shim.mjs';
+import {
+  findAll,
+  findButton,
+  findByTag,
+  findElement,
+  installDom,
+  makeContainer,
+  textOf,
+} from './fixtures/dom-shim.mjs';
 
 /**
  * 记忆页。
@@ -75,6 +83,8 @@ const statsBody = (over = {}) =>
     negatives: 1,
     distill: { enabled: true, usedToday: 3, dailyBudget: 20 },
     dir: '/data/memory',
+    // 「重启后接回的静默窗口」由服务端下发（`memory.ttlSeconds`），页面不写死
+    ttlSeconds: 600,
     ...over,
   });
 
@@ -139,7 +149,7 @@ test('存储不可用：与「关闭」用不同文案', async () => {
   assert.match(text, /不会带上任何记忆/, '要说清当下的实际后果');
 });
 
-test('某层未启用：给该层自己的开关名，不显示 0 条', async () => {
+test('某层未启用：给该层自己的开关项名（可点），不显示 0 条', async () => {
   stubHealthy(
     statsBody({ episodes: 0, facts: 0, layers: { turns: true, episode: false, facts: false } }),
     emptyFactsBody,
@@ -149,8 +159,13 @@ test('某层未启用：给该层自己的开关名，不显示 0 条', async ()
   await renderMemory(container, { onUnauthorized: () => {} });
 
   const text = textOf(container);
-  assert.match(text, /未启用（MEMORY_EPISODE_ENABLED）/);
-  assert.match(text, /未启用（MEMORY_FACTS_ENABLED）/);
+  assert.match(text, /未启用（情节检索）/);
+  assert.match(text, /未启用（长期事实）/);
+  assert.doesNotMatch(text, /MEMORY_EPISODE_ENABLED|MEMORY_FACTS_ENABLED/, '不要露变量名');
+  const links = findAll(container, (el) => el.getAttribute('data-setting-link') !== null);
+  const paths = links.map((el) => el.getAttribute('data-setting-link'));
+  assert.ok(paths.includes('memory.episode.enabled'), '「情节检索」要可点，落到设置页那一项');
+  assert.ok(paths.includes('memory.facts.enabled'), '「长期事实」要可点');
   // 工作记忆是开着的，且确实有内容：它照常显示条数
   assert.match(text, /12 条/);
   // 情节为 0 是因为没开，不能落成「0 条（还没有内容）」
@@ -183,9 +198,11 @@ test('四类内容各自成区，不合并成一个「记忆条数」', async ()
   for (const label of ['工作记忆', '情节', '长期事实', '否定样本']) {
     assert.ok(text.includes(label), `缺少「${label}」分区：${text}`);
   }
-  // 三套保留期不同，各有各的说法
-  assert.match(text, /600 秒/, '工作记忆要说明自己的过期语义');
-  assert.match(text, /按天保留/, '情节要说明自己的保留语义');
+  // 保留语义各不相同，每类都要说明自己的那一句
+  assert.match(text, /静默窗口/, '工作记忆要说明「重启只接回一小段」的语义');
+  // 窗口来自服务端 `ttlSeconds`，不是写死的「默认 10 分钟」：600 秒要显示成「10 分钟」
+  assert.match(text, /静默窗口（10 分钟）/, '窗口数字要跟随服务端下发的 ttlSeconds');
+  assert.match(text, /历史对话保留/, '情节要说明保留期跟随统一设置');
   assert.match(text, /不过期/, '事实要说明自己不过期');
 });
 

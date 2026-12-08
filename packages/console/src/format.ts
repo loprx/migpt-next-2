@@ -49,3 +49,21 @@ export function formatDuration(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(1)} s`;
 }
+
+/**
+ * 秒数 → 「45 秒」「1 分 30 秒」「10 分钟」「2 小时」。
+ *
+ * 服务端下发的时长类配置（静默间隔、静默窗口）用它显示：直接写「600」既不直观，
+ * 写死「10 分钟」又会在设置被改过后变成假话。
+ */
+export function formatSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '—';
+  const s = Math.round(seconds);
+  if (s < 60) return `${s} 秒`;
+  const minutes = Math.floor(s / 60);
+  const restSeconds = s % 60;
+  if (minutes < 60) return restSeconds > 0 ? `${minutes} 分 ${restSeconds} 秒` : `${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const restMinutes = minutes % 60;
+  return restMinutes > 0 ? `${hours} 小时 ${restMinutes} 分` : `${hours} 小时`;
+}

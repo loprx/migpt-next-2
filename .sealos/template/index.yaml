@@ -7,7 +7,7 @@ spec:
   url: ''
   gitRepo: ''
   author: ''
-  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。凭据与行为配置在部署后的应用「设置」页填写（存 /data/settings.db），部署表单不再注入这些环境变量。
+  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。部署完成后请立刻打开控制台完成登录凭据设置（第一次进入时填写）；行为配置在应用「设置」页填写（存 /data/settings.db），部署表单不再注入这些环境变量。
   readme: ''
   icon: ''
   templateType: inline
@@ -20,9 +20,6 @@ spec:
     app_host:
       type: string
       value: api-${{ random(8) }}
-    api_token:
-      type: string
-      value: ${{ random(32) }}
   inputs:
     mi_did:
       description: 小爱音箱在米家里显示的名称
@@ -90,8 +87,6 @@ spec:
         image: harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:${{ inputs.image_tag }}
         imagePullPolicy: IfNotPresent
         env:
-        - name: API_TOKEN
-          value: ${{ defaults.api_token }}
         - name: MI_DID
           value: ${{ inputs.mi_did }}
         - name: MI_PASSWORD

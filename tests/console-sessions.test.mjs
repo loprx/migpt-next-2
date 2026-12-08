@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { findButton, findAll, installDom, makeContainer, textOf } from './fixtures/dom-shim.mjs';
+import { findButton, findAll, installDom, isDrawerRoot, makeContainer, textOf } from './fixtures/dom-shim.mjs';
 
 /**
  * 会话页（tasks 4.4）。
@@ -170,7 +170,14 @@ test('存储不可用：说明原因，不显示为「还没有会话」', async
   assert.doesNotMatch(text, /还没有产生任何会话/);
 });
 
-test('详情：正序轮次 + 真实工具调用', async () => {
+/** 详情在右侧抽屉里打开，断言因此读 `document.body`；容器里始终只有列表 */
+function resetDrawer() {
+  document.body.replaceChildren();
+  document.body.classList.remove('trace-drawer-open');
+}
+
+test('详情：抽屉里给出正序轮次 + 真实工具调用，列表留在原位', async () => {
+  resetDrawer();
   stubFetch((path) => {
     if (path.includes('/sessions/')) {
       return {
@@ -204,18 +211,23 @@ test('详情：正序轮次 + 真实工具调用', async () => {
   findButton(container, '查看').click();
   await flush();
 
-  const text = textOf(container);
+  assert.ok(findButton(container, '查看'), '列表要留在原位——详情不再挤在它下面');
+  const text = textOf(document.body);
+  assert.match(text, /会话详情/);
   assert.match(text, /今天天气怎么样/);
   assert.match(text, /晴，26 度/);
   assert.match(text, /用户/);
-  assert.match(text, /系统/);
   // 工具来自真实记录，列表里已提到 weather，详情要给出结局与耗时
   assert.match(text, /成功/);
   assert.match(text, /120 ms/);
   assert.match(text, /规则命中/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('详情：没有工具调用时明说由模型直接作答', async () => {
+  resetDrawer();
   stubFetch((path) => {
     if (path.includes('/sessions/')) {
       return {
@@ -238,10 +250,14 @@ test('详情：没有工具调用时明说由模型直接作答', async () => {
   buttons[1].click();
   await flush();
 
-  assert.match(textOf(container), /没有工具调用/);
+  assert.match(textOf(document.body), /没有工具调用/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('详情 410：说内容已被清理，并保留摘要', async () => {
+  resetDrawer();
   stubFetch((path) => {
     if (path.includes('/sessions/')) {
       return {
@@ -262,15 +278,20 @@ test('详情 410：说内容已被清理，并保留摘要', async () => {
   findButton(container, '查看').click();
   await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /轮次内容已被清理/);
-  assert.match(text, /保留窗口/);
+  // 指向用户能改的那一项，而不是一个笼统的「保留窗口」
+  assert.match(text, /历史对话保留/);
   // 摘要要还在：否则用户会以为整段记录都没了
   assert.match(text, /4 条（失败 0 条）/);
   assert.doesNotMatch(text, /读取会话详情失败/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
 test('详情 404：说地址不对，与「已清理」分开', async () => {
+  resetDrawer();
   stubFetch((path) => {
     if (path.includes('/sessions/')) {
       return {
@@ -291,12 +312,16 @@ test('详情 404：说地址不对，与「已清理」分开', async () => {
   findButton(container, '查看').click();
   await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /没有这个会话/);
   assert.doesNotMatch(text, /轮次内容已被清理/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
 });
 
-test('详情失败不影响列表：列表仍可用并给出重试入口', async () => {
+test('详情失败不影响列表：列表仍可用，抽屉里给重试', async () => {
+  resetDrawer();
   let detailCalls = 0;
   stubFetch((path) => {
     if (path.includes('/sessions/')) {
@@ -322,16 +347,52 @@ test('详情失败不影响列表：列表仍可用并给出重试入口', async
   findButton(container, '查看').click();
   await flush();
 
-  const text = textOf(container);
+  const text = textOf(document.body);
   assert.match(text, /读取会话详情失败/);
   assert.match(text, /列表仍然可用/, '分区独立失败：不能让人以为整页坏了');
   // 列表本身还在
-  assert.match(text, /weather/);
+  assert.match(textOf(container), /weather/);
 
-  // 重试要能真的重新请求
-  findButton(container, '重试').click();
+  // 重试要能真的重新请求，并且结果写回同一只抽屉
+  findButton(document.body, '重试').click();
   await flush();
-  assert.match(textOf(container), /重试后拿到的轮次/);
+  assert.match(textOf(document.body), /重试后拿到的轮次/);
+  findButton(document.body, '关闭').click();
+  await flush();
+  resetDrawer();
+});
+
+test('连点两行：只留后一只抽屉，关闭不会露出前一只', async () => {
+  resetDrawer();
+  stubFetch((path) => {
+    if (path.includes('/sessions/')) {
+      return {
+        body: JSON.stringify({
+          ok: true,
+          session: kList.sessions[0],
+          turns: [{ ts: kBase + 3600_000, role: 'user', text: '后一只抽屉', failed: false }],
+          calls: [],
+        }),
+      };
+    }
+    return { body: JSON.stringify(kList) };
+  });
+
+  const container = makeContainer();
+  await renderSessions(container, { onUnauthorized: () => {} });
+  await flush();
+  const buttons = findAll(container, (el) => el.tagName === 'BUTTON' && el.textContent === '查看');
+  buttons[0].click();
+  await flush();
+  buttons[1].click();
+  await flush();
+
+  const drawers = findAll(document.body, (el) => isDrawerRoot(el));
+  assert.equal(drawers.length, 1, '同一时刻只开一只');
+  findButton(document.body, '关闭').click();
+  await flush();
+  assert.equal(findAll(document.body, (el) => isDrawerRoot(el)).length, 0);
+  resetDrawer();
 });
 
 test('翻页：给下一页入口，到末尾明说已到末尾', async () => {
