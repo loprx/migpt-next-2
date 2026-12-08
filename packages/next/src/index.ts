@@ -83,12 +83,38 @@ class MiJiaEngine extends MiGPTEngine {
     }
   }
 
-  async start(config: MiGPTConfig) {
+  /**
+   * 启动并进入消息轮询。
+   *
+   * `start()` **不会返回**（直到 `stop()` 把状态改掉），所以「已经能用了」这件事
+   * 必须由 `onReady` 告诉调用方——登录成功、轮询即将开始的那一刻。没有它，调用方
+   * 只能猜时间，或者误以为 `start().then(...)` 会在就绪时触发（它不会）。
+   *
+   * 重启时调用方应先 `stop()`、等上一次 `start()` 的 Promise 结束、清掉
+   * `MiService` 的登录态，再调一次本方法——否则会同时有两条轮询在拉消息。
+   */
+  async start(config: MiGPTConfig, options: { onReady?: () => void } = {}) {
     await super.start(deepMerge(kDefaultMiGPTConfig, config));
 
-    await MiService.init(this.config as any);
+    /**
+     * 登录失败**抛出去**，不在这里退出进程。
+     *
+     * 调用方是 `channel.spawn()`，它把这个异常记成 `failed` 与失败原因；页面据此
+     * 显示「启动失败 + 原因」并给出「重试启动」。以前这里会 `process.exit`，
+     * 结果是「账号填错一次，整个服务连同控制台一起没了」，连改回凭据的入口都没有。
+     *
+     * 失败时把状态退回 `stopped`：`super.start()` 已经置成 `running`，但并没有
+     * 轮询线程在跑，留着会给后续判断一个假信号。
+     */
+    try {
+      await MiService.init(this.config as any);
+    } catch (cause) {
+      this.status = 'stopped';
+      throw cause;
+    }
 
     log.info('服务已启动');
+    options.onReady?.();
 
     // 轮询间隔最小 1 秒
     const heartbeat = Math.max(500, this.config.speaker!.heartbeat!);

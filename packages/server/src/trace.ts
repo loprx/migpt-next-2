@@ -22,9 +22,29 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
-/** 存储的形状：现在只有标识，将来要加「开始时间」「分段」也只改这里 */
+/**
+ * 该请求的上下文采集器。
+ *
+ * 定义在这里而不是从 `requests-context.ts` 导入：`trace.ts` 是最底层，
+ * 谁都可以依赖它，它不该反过来依赖存储。采集实现只要满足这个形状就能挂上来。
+ */
+/** 链路结局。与 `requests.ts` 的 `RequestOutcome` 同值，在这里声明是为了不反向依赖存储。 */
+export type TraceOutcome = 'ok' | 'failed' | 'interrupted';
+
+export interface TraceCapture {
+  step(name: string, options?: { ok?: boolean; durationMs?: number; detail?: string }): void;
+  finish(options?: { outcome?: TraceOutcome; error?: string }): void;
+}
+
+/**
+ * 存储的形状。
+ *
+ * `capture` 可空：采集关闭、存储不可用、或某些内部调用根本不在对话请求里时
+ * 都是 `undefined`，调用方按「这次不采集」处理，绝不因此新建一条链路。
+ */
 interface TraceContext {
   traceId: string;
+  capture?: TraceCapture;
 }
 
 const storage = new AsyncLocalStorage<TraceContext>();
@@ -97,4 +117,32 @@ export function runWithTrace<T>(run: () => T, incoming?: unknown): T {
 /** 当前链路标识；不在任何链路里时返回 `undefined`（不是新造一个） */
 export function currentTraceId(): string | undefined {
   return storage.getStore()?.traceId;
+}
+
+/**
+ * 给当前链路挂上采集器。
+ *
+ * **只对当前 `run` 生效**，不影响别的并发请求。不在任何链路里时是安全空操作：
+ * 采集是增强项，挂不上最多是这次没留痕，绝不能因此抛错打断请求。
+ *
+ * 调用方通常紧跟在进入 `runWithTrace` 之后挂、在 `finally` 里 `finish()`。
+ */
+export function attachCapture(capture: TraceCapture | undefined): void {
+  const store = storage.getStore();
+  if (!store) return;
+  store.capture = capture;
+}
+
+/**
+ * 当前链路的采集器；不在链路里、或这次没挂采集时返回 `undefined`。
+ *
+ * 下游代码（`@mi-gpt/openai` 的采集回调、工具执行）用它把证据归到发起它的
+ * 那次请求上——不传参数，也不依赖时间窗猜测。
+ *
+ * 泛型参数给调用方用：挂上去的实现在 `trace.ts` 眼里只是 `TraceCapture`，
+ * 但调用方（`index.ts`）知道自己挂的是 `RequestCapture`，要调 `toolCall` /
+ * `modelCall`。让调用方显式说出期望类型，比在每一处 `as` 更清楚。
+ */
+export function currentCapture<T extends TraceCapture = TraceCapture>(): T | undefined {
+  return storage.getStore()?.capture as T | undefined;
 }

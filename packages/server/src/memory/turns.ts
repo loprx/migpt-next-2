@@ -55,8 +55,20 @@ export interface MemoryStoreOptions {
   dir: string;
   /** 作用域，通常是 `MI_DID` */
   scope: string;
-  /** 静默时长（秒）：超过它的记录在恢复时丢弃 */
+  /**
+   * 静默时长（秒）：恢复时只把这么久以内的历史接回上下文。
+   *
+   * 它**不删库里的行**——删除由 `retentionDays` 决定。两者分开是「历史对话保留」
+   * 这个设置的全部意义：保留 90 天，但重启后仍只接回最近 10 分钟的那几句。
+   */
   ttlSeconds: number;
+  /**
+   * 历史保留天数：超过它的行被清理；0 表示永久保留（不按时间删）。
+   *
+   * 缺省取 `ttlSeconds`（旧调用方的语义：清理窗口与恢复窗口一致），新调用方
+   * 一律显式传入统一保留期。
+   */
+  retentionDays?: number;
   /** 恢复的历史条数上限（含 user 与 assistant） */
   maxTurns: number;
   log?: MemoryLogger;
@@ -85,18 +97,36 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore | un
   const { db } = memory;
 
   const ttlMs = Math.max(1, ttlSeconds) * 1000;
+  /**
+   * 清理窗口。未给 `retentionDays` 时退回旧语义（与恢复窗口同一个数）——那是
+   * 本设置引入之前的行为，老调用方与测试不必跟着改。
+   */
+  const retentionMs =
+    options.retentionDays === undefined
+      ? ttlMs
+      : options.retentionDays > 0
+        ? options.retentionDays * 24 * 60 * 60 * 1000
+        : 0;
 
   /**
    * 清掉过期与超量的行。
    *
-   * 正文与标记分开裁：正文只保留模型窗口内的最近 `limit` 条（喂给 `ChatBot` 比
-   * 上限更多会让 `_addMessage` 的追加静默失效），标记则保留最近 `kMaxMarks` 条
-   * 供 P1 使用。两者都按 `scope` 限定，换音箱不会互相影响。
+   * 正文只按**保留期**裁，不再按模型窗口裁：窗口上限由 `restore()` / 内存里那份
+   * 历史负责。以前这里按 `limit` 删行，那会让「保留 30 天」在第十一轮对话时
+   * 就只剩十行——会话页与情节索引随即查不到本该还在的内容。标记仍按条数封顶
+   * （`kMaxMarks`）：它只是「这轮没答上」的证据，不需要跟正文一样留很久。
+   *
+   * 两者都按 `scope` 限定，换音箱不会互相影响。
+   *
+   * 时间裁剪用 `retentionMs` 而不是 `ttlMs`：后者只是恢复窗口，拿它删行会让
+   * 「保留 30 天」在第一次写入第 17 行时就悄悄失效。
    */
   const prune = () => {
     try {
-      const cutoff = Date.now() - ttlMs;
-      db.prepare('DELETE FROM turns WHERE scope = ? AND ts < ?').run(scope, cutoff);
+      if (retentionMs > 0) {
+        const cutoff = Date.now() - retentionMs;
+        db.prepare('DELETE FROM turns WHERE scope = ? AND ts < ?').run(scope, cutoff);
+      }
       db.prepare(
         `DELETE FROM turns
           WHERE scope = ? AND text = ''
@@ -104,13 +134,6 @@ export function createMemoryStore(options: MemoryStoreOptions): MemoryStore | un
               SELECT id FROM turns WHERE scope = ? AND text = '' ORDER BY ts DESC LIMIT ?
             )`,
       ).run(scope, scope, kMaxMarks);
-      db.prepare(
-        `DELETE FROM turns
-          WHERE scope = ? AND text <> ''
-            AND id NOT IN (
-              SELECT id FROM turns WHERE scope = ? AND text <> '' ORDER BY ts DESC LIMIT ?
-            )`,
-      ).run(scope, scope, limit);
     } catch (error) {
       // 清理失败不影响读写：下一次追加会再试一遍
       log?.warn('工作记忆清理失败，本次跳过', { error: (error as Error).message });

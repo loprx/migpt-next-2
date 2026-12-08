@@ -187,10 +187,6 @@ await MiGPT.start({
 ```typescript
 await MiGPT.start({
   openai: {
-    /**
-     * 是否开启系统代理
-     */
-    enableProxy: true,
     extra: {
       /**
        * 自定义 /chat/completions 请求参数

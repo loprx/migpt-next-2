@@ -9,7 +9,11 @@
  *
  * # 每项要回答的四个问题
  *
- * 1. **现在是什么值**：`value`（密钥类不给，只给 `masked`）。
+ * 1. **现在是什么值**：普通项直接回；密钥类**在启用登录凭据后回明文**，否则只给
+ *    `masked`。回明文是刻意的：页面上的密钥输入框要预填当前值，用户才核对得了
+ *    「存进去的到底是不是那一串」——只给末四位时，打错一位只能等到 401 才发现。
+ *    前提是这道门真的关着（`API_TOKEN` 已设、请求已在 `index.ts` 被校验过）；
+ *    没设凭据时任何能打开页面的人都等同管理员，此时不能把 Key 交出去。
  * 2. **这个值从哪来**：`source` = `env` / `store` / `default` / `missing`。
  *    只报「当前值」是不够的：页面里改过、却被环境变量压住时，用户需要看到究竟是谁
  *    说了算，否则会一直以为自己的保存没生效。
@@ -91,6 +95,17 @@ function readBody(req: IncomingMessage, limit = 1024 * 256): Promise<string> {
   });
 }
 
+/**
+ * 密钥是否回明文（`/settings` 与 `/settings/tool-env` 共用这一处判断）。
+ *
+ * 开关是鉴权门：门关着时「谁都能打开控制台」，回明文等于把全部 Key 交出去；门开着时
+ * 请求已经过 `index.ts` 的 `Authorization` 校验，登录者本就等同管理员——此时继续藏
+ * 末四位只会让用户核对不了自己刚填的 Key。
+ */
+function echoSecrets(snapshot: SettingsSnapshot): boolean {
+  return !!snapshot.settings.apiToken;
+}
+
 /** 一项当前取值的来源 */
 type ValueSource = 'env' | 'store' | 'default' | 'missing';
 
@@ -114,6 +129,8 @@ export interface SettingsSnapshot {
 }
 
 export interface SettingsSecretPort {
+  /** 当前生效值（环境变量 > 库内值 > 空串）。门开着时回显全部密钥，见文件头 */
+  get(name: string): string;
   describe(name: string): {
     name: string;
     configured: boolean;
@@ -135,6 +152,8 @@ export interface SettingsSecretPort {
  * 路径在类型上就能写到密钥表里去。
  */
 export interface SettingsToolEnvPort {
+  /** 取一个变量的值；没有返回空串。仅供 `revealValues()` 为真时回显 */
+  get(name: string): string;
   describe(name: string): {
     name: string;
     configured: boolean;
@@ -157,6 +176,13 @@ export interface SettingsToolEnvOptions {
    * 「刚加的工具、填它的变量却被拒」。
    */
   refs(): Map<string, string[]>;
+  /**
+   * 是否回明文（与 `/settings` 的密钥同一条规则，见 `echoSecrets`）。
+   *
+   * 必须是函数而不是布尔：登录凭据可以在页面上被设上/清掉，拿一份快照会出现
+   * 「刚设完凭据，变量还是掩码」。
+   */
+  revealValues?(): boolean;
 }
 
 export interface SettingsWriteResult {
@@ -182,6 +208,15 @@ export interface SettingsRouteOptions {
   onSecretsChanged?(): void | Promise<void>;
   /** 鉴权是否通过（生产路径恒为 true，见文件头） */
   authorized?: boolean;
+  /**
+   * 「还没设登录密码」时的窄通道：只接受 `set.apiToken` 一项。
+   *
+   * `index.ts` 在没有凭据时把 `POST /settings` 交给本路由（否则永远设不上密码，
+   * 自锁）。但那条豁免不能顺带把「改模型地址、改提示词」也放出去——那等于
+   * 「没设置 = 谁都能改配置」。这里逐项拒绝：只要请求里出现 `apiToken` 之外的路径，
+   * 整次写入拒绝，且不落盘任何一项。
+   */
+  tokenSetupOnly?: boolean;
   /** 工具变量：不传表示本进程不提供这条入口 */
   toolEnv?: SettingsToolEnvOptions;
 }
@@ -301,6 +336,17 @@ function validateValue(
     case 'secret':
     case 'credential':
       if (typeof raw !== 'string') return { ok: false, error: '应为字符串' };
+      /**
+       * 登录密码有长度下限，其余密钥没有。
+       *
+       * 模型 Key 由服务商决定格式，页面另加规则只会误伤；登录密码是用户自己选的
+       * 口令，短值在公网上几分钟就能撞开。这条与首次设置页的校验保持一致（同一个
+       * 8 位），否则「首次设不了 4 位、设置页却能设」会让人以为绕过了什么。
+       * 空串除外：它表示清空 = 关闭鉴权，是明确的动作，不是「设了一个太短的密码」。
+       */
+      if (field.path === 'apiToken' && raw.trim().length > 0 && raw.trim().length < 8) {
+        return { ok: false, error: '至少 8 个字符。' };
+      }
       return { ok: true, value: raw };
 
     default: {
@@ -329,8 +375,20 @@ const kGateExempt = new Set(['apiToken']);
 /** 门关上时跟着禁写的**配置项**（密钥类另外判断） */
 const kGatedPaths = new Set(['openai.baseURL']);
 
+/**
+ * 设置页里「页面说了算」的密钥：登录密码。
+ *
+ * 它由使用者在页面亲自设定，环境变量只是升级前的初始值（见 `secrets.ts` 的
+ * `kStoreFirstNames`）。所以它永远是可编辑的普通 password 框——不标「来自环境变量」、
+ * 不锁成只读。页面若把它也按环境变量固定，用户就会遇到「密码能改却改不动」，
+ * 而那条恢复路径（改环境变量）反而被藏进了部署配置里。
+ */
+const kStoreFirstPaths = new Set(['apiToken']);
+
 /** 该项此刻的取值是否被环境变量固定住 */
 function isFixedByEnv(field: SettingField, secrets: SettingsSecretPort): boolean {
+  // 页面说了算的项（登录密码）：环境变量只是初始值，不构成「固定」
+  if (kStoreFirstPaths.has(field.path)) return false;
   if (field.storage === 'config') {
     return field.env !== undefined && (process.env[field.env] ?? '').trim().length > 0;
   }
@@ -348,7 +406,7 @@ function lockedReasonOf(
   }
   if (!options.gateOpen && !kGateExempt.has(field.path)) {
     if (isSecretLike(field) || kGatedPaths.has(field.path)) {
-      return '服务未设置控制台登录凭据（API_TOKEN），此时不允许改写密钥与模型地址：任何知道地址的人都能把对话引到自己服务器上。请先设置登录凭据。';
+      return '服务未设置控制台登录密码，此时不允许改写密钥与模型地址：任何知道地址的人都能把对话引到自己服务器上。请先设置登录密码。';
     }
   }
   return undefined;
@@ -395,6 +453,7 @@ const kWordlistKeys: Record<string, WordlistClass | undefined> = {
 function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot) {
   const invalid = snapshot.config.invalid ?? [];
   const gateOpen = !!snapshot.settings.apiToken;
+  const reveal = echoSecrets(snapshot);
 
   const fields = kAllSettingFields.map((field) => {
     const described = field.env ? options.secrets.describe(field.env) : undefined;
@@ -415,11 +474,12 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
     const invalidReason = matchInvalid(field, invalid);
 
     /**
-     * 词表的值从库里的原始行取，不走 `readAtPath(settings, …)`：
-     * 词表不是 `AppSettings` 字段，`readAtPath` 读到的永远是 `undefined`，
-     * 页面会显示成「一条都没有」，与真正生效的内置清单对不上。
+     * 值分三类：
+     * - 词表从库里的原始行取（不是 `AppSettings` 字段，`readAtPath` 永远读不到）；
+     * - 密钥类**在门开着时**回明文，否则 `null` —— 见文件头第 1 条；
+     * - 其余按路径读当前生效值。
      *
-     * `value: null` 表示「库里没有这一类」（= 沿用内置）；`[]` 表示显式关闭。
+     * `value: null` 对词表表示「库里没有这一类」（= 沿用内置）；`[]` 表示显式关闭。
      * 这两种状态前端要分开渲染，所以不能用「空数组」兼表两者。
      */
     const wordlistValue = isWordlist(field)
@@ -428,15 +488,24 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
 
     return {
       ...field,
-      // 密钥类不回当前值：能登录控制台不等于能拿走所有 Key
+      /**
+       * 回显条件：`revealValue`（地址不是秘密）或鉴权门已开（`reveal`）。
+       *
+       * 门关着 = 没设 `API_TOKEN`，此时任何能打开控制台的人都能读，等于把 Key
+       * 交给所有人；退回掩码。写入侧的门同样拒写，两处一致。
+       */
       value: isSecretLike(field)
-        ? null
+        ? field.revealValue || reveal
+          ? options.secrets.get(field.env ?? '')
+          : null
         : isWordlist(field)
           ? wordlistValue
           : (readAtPath(snapshot.settings, field.path) ?? null),
       /** 词表类：代码内置清单，页面用它回填与「改为默认」 */
       defaults: isWordlist(field) ? wordlistDefaults(field.path) : undefined,
-      masked: field.type === 'secret' ? described?.masked : undefined,
+      // 回显值的项不给掩码：给了前端就会在占位文字里显示掩码而不是真实值
+      masked:
+        field.type === 'secret' && !(field.revealValue || reveal) ? described?.masked : undefined,
       configured: described?.configured,
       inStore: described?.inStore,
       source,
@@ -447,6 +516,20 @@ function buildPayload(options: SettingsRouteOptions, snapshot: SettingsSnapshot)
       invalidReason,
       /** 该值已被代码里的硬上限钳过（例如请求记录条数） */
       cappedBy: field.cappedBy,
+      /**
+       * 保存后还需要点「启动通道」才生效（小米账号凭据与音箱名称）。
+       *
+       * 页面据此在项下写一行「已保存，尚未应用」而不是「立即生效」——混成后者
+       * 会让人以为保存完就换好了账号。
+       */
+      needsChannelRestart: field.needsChannelRestart,
+      /**
+       * 归属工具；空数组 = 平台项，留在设置页。
+       *
+       * 工具页据此按「工具 → 展开面板」筛选，不需要页面自己维护一份变量↔工具的
+       * 对照表——那会与字段清单分叉，正是这次问题（两个名字指同一份配置）的根因。
+       */
+      tools: field.tools ?? [],
     };
   });
 
@@ -528,6 +611,27 @@ async function applyWrite(
         error: '没有要改的项：请给 set（路径→值）或 unset（要恢复默认的路径列表）',
       },
     };
+  }
+
+  /**
+   * 首次设置通道：只允许写登录密码。
+   *
+   * 这一条必须在任何落盘之前判定（整批拒绝），而不是跳过非密码项继续写——后者会
+   * 让未设置密码的实例被半截提交改掉配置，正是这条窄通道要避免的事。
+   */
+  if (options.tokenSetupOnly) {
+    const foreign = [...entries.map(([path]) => path), ...removals].filter(
+      (path) => path !== 'apiToken',
+    );
+    if (foreign.length > 0) {
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: `还没设置登录密码：现在只能设置密码，不能改其它项（收到 ${foreign.join('、')}）。请先设置密码再保存其它设置。`,
+        },
+      };
+    }
   }
 
   const snapshot = options.read();
@@ -742,12 +846,25 @@ async function handleToolEnv(
   }
 
   const { store, refs } = options.toolEnv;
+  /**
+   * 变量取值是否回明文。
+   *
+   * 与 `/settings` 的密钥同一条规则：门开着才回。`store.describe()` 不带取值，
+   * 所以回显要单独从 `store.get()` 取——这也是为什么这条路径不能只靠 `describe`。
+   */
+  const reveal = options.toolEnv.revealValues?.() === true;
 
   /** 当前清单里的引用关系；每次现算，刚加的工具填变量不会被拒 */
   const describeAll = () => {
     const map = refs();
     const vars = [...map.entries()]
-      .map(([name, tools]) => ({ ...store.describe(name), tools }))
+      .map(([name, tools]) => {
+        const entry = store.describe(name);
+        // 回显时把明文填进 `value`，掩码一并去掉：两个都给会让页面拿不准该显示哪个
+        return reveal
+          ? { ...entry, value: store.get(name), masked: undefined, tools }
+          : { ...entry, value: null, tools };
+      })
       // 变量名排序：页面列出来时位置稳定，不因清单顺序变动而跳
       .sort((a, b) => a.name.localeCompare(b.name));
     return vars;
@@ -879,7 +996,10 @@ export async function handleSettings(
 ): Promise<boolean> {
   if (rel === '/settings/tool-env') {
     if (options.authorized === false) {
-      json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+      json(res, 401, {
+        ok: false,
+        error: '未授权：请先登录控制台，或提供 Authorization: Bearer <API_TOKEN> / 登录 Cookie',
+      });
       return true;
     }
     await handleToolEnv(req, res, options);
@@ -889,7 +1009,10 @@ export async function handleSettings(
   if (rel !== '/settings') return false;
 
   if (options.authorized === false) {
-    json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+    json(res, 401, {
+      ok: false,
+      error: '未授权：请先登录控制台，或提供 Authorization: Bearer <API_TOKEN> / 登录 Cookie',
+    });
     return true;
   }
 

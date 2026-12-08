@@ -151,6 +151,8 @@ test('GET /memory/stats：返回各层条数与内存目录', async () => {
     assert.equal(body.dir, dir);
     // 蒸馏默认关闭：这里要能看出「没开」，而不是只看 usedToday=0
     assert.equal(body.distill.enabled, false);
+    // 「重启后接回多久」是可热改的设置，页面按它写说明，不能自己写死一个 10 分钟
+    assert.equal(body.ttlSeconds, settings.memory.ttlSeconds);
   });
 });
 

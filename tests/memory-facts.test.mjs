@@ -205,7 +205,8 @@ test('接入端口：事实进得了注入片段（P1 的落地路径）', () =>
       ttlSeconds: 600,
       maxTurns: 10,
       // 情节关掉：这里只验事实这一条路径，别让召回的结果混进断言
-      episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 2000, budgetChars: 400 },
       facts: {
         enabled: true,
         maxEntries: 200,
@@ -273,7 +274,8 @@ test('接入端口：用户否定后事实被删掉，且下一次蒸馏写不�
       scope: kScope,
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 2000, budgetChars: 400 },
       facts: {
         enabled: true,
         maxEntries: 200,
@@ -310,7 +312,8 @@ test('只认用户自己的话：助手复述那个值不算纠正', () => {
       scope: kScope,
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 2000, budgetChars: 400 },
       facts: {
         enabled: true,
         maxEntries: 200,
@@ -343,7 +346,8 @@ test('清除：事实、摘要与工作记忆全部清空，注入片段回到�
       scope: kScope,
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: true, maxEntries: 2000, budgetChars: 400 },
       facts: {
         enabled: true,
         maxEntries: 200,
@@ -380,7 +384,8 @@ test('清除但保留工作记忆：只清事实与摘要', () => {
       scope: kScope,
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 2000, budgetChars: 400 },
       facts: {
         enabled: true,
         maxEntries: 200,

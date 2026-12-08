@@ -81,7 +81,8 @@ export function createEpisodeIndex(options: EpisodeIndexOptions): EpisodeIndex |
   if (!memory) return undefined;
   const { db } = memory;
 
-  const retentionMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
+  /** 0 = 永久：不做时间裁剪，只按条数上限淘汰 */
+  const retentionMs = retentionDays > 0 ? retentionDays * 24 * 60 * 60 * 1000 : 0;
   const limit = Math.max(1, maxEntries);
 
   /**
@@ -92,11 +93,13 @@ export function createEpisodeIndex(options: EpisodeIndexOptions): EpisodeIndex |
    */
   const prune = (now: number) => {
     try {
-      const cutoff = now - retentionMs;
-      db.prepare(
-        'DELETE FROM episodes_fts WHERE rowid IN (SELECT id FROM episodes WHERE scope = ? AND ts < ?)',
-      ).run(scope, cutoff);
-      db.prepare('DELETE FROM episodes WHERE scope = ? AND ts < ?').run(scope, cutoff);
+      if (retentionMs > 0) {
+        const cutoff = now - retentionMs;
+        db.prepare(
+          'DELETE FROM episodes_fts WHERE rowid IN (SELECT id FROM episodes WHERE scope = ? AND ts < ?)',
+        ).run(scope, cutoff);
+        db.prepare('DELETE FROM episodes WHERE scope = ? AND ts < ?').run(scope, cutoff);
+      }
       db.prepare(
         `DELETE FROM episodes_fts WHERE rowid IN (
            SELECT id FROM episodes WHERE scope = ?
@@ -141,8 +144,9 @@ export function createEpisodeIndex(options: EpisodeIndexOptions): EpisodeIndex |
 
       // 保留期在**查询侧**也要过一遍，不能只靠写入时的清理：一个只读的部署
       // （或刚重启、还没人说话）永远不会触发 `prune()`，那时超期条目仍会被召回——
-      // 「三天前的对话还算往事」正是保留期要排除的情况。
-      const freshSince = Date.now() - retentionMs;
+      // 「三天前的对话还算往事」正是保留期要排除的情况。永久保留时退化为 0，
+      // 「ts >= 0」对任何真实时间戳都成立。
+      const freshSince = retentionMs > 0 ? Date.now() - retentionMs : 0;
       let rows: Array<{ text: string; ts: number; score: number }>;
       try {
         rows = db

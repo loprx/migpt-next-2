@@ -38,9 +38,9 @@ const kRegistryFile = 'packages/openai/src/tools/registry.yaml';
 /**
  * 构建期那份清单原文。
  *
- * 服务端要拿它当**种子**：首次启动时复制到持久卷上的 `tools.yaml`（`ensureSeeded`
- * 同款语义）。导出原文而不是解析结果，是为了让种子带着原有的注释——那些注释解释
- * 了「为什么天气排在地点后面」，丢掉它们等于丢掉改这份文件时最需要的上下文。
+ * 服务端要拿它当**兜底清单**：设置库里没有覆盖时就用这一份（与四类词表同一条规则）。
+ * 导出原文而不是解析结果，是为了让这份默认清单带着原有的注释——那些注释解释了
+ * 「为什么天气排在地点后面」，丢掉它们等于丢掉改清单时最需要的上下文。
  */
 export const kRegistryYaml: string = registryYaml;
 
@@ -433,8 +433,8 @@ export function isToolDisabled(name: string): boolean {
 /**
  * 启动日志用：清单来自哪里、注册了哪些工具。
  *
- * `source` 由调用方传：清单现在可能在持久卷上（运行期文件）、也可能还是镜像里
- * 那份（种子/内置）。这一层只知道自己手上是什么，不知道文件是从哪读来的。
+ * `source` 由调用方传：清单现在可能在设置库里、也可能还是镜像里那份（内置）。
+ * 这一层只知道自己手上是什么，不知道它是从哪读来的。
  */
 export function describeRegistry(source = 'tools/registry.yaml（内置）') {
   return {
@@ -454,6 +454,40 @@ export interface ToolState {
   available: boolean;
   /** 不可用的具体原因；可用时为 undefined */
   reason?: string;
+  /**
+   * 这条工具的参数声明：`describe(ctx).function.parameters` 原样。
+   *
+   * 为什么不在这里重新拼一份：参数定义的唯一来源就是模型看到的那份 JSON Schema。
+   * 内置工具没有声明对象、只有 `describe()`；声明式工具由 `describeHttpTool` 从
+   * `params` 生成。控制台拿它画「试调用」表单，画出来的必须与模型看到的一致——
+   * 两处各写一套，迟早出现「页面说能填、真实调用不认」。
+   *
+   * `describe()` 抛错或形状不对时整个字段缺席（不是空对象）：页面据此说「这条工具
+   * 没有给出参数定义」，而不是把它当成「不需要参数」。
+   */
+  params?: ToolParameters;
+}
+
+/** JSON Schema 的一小部分：够画标量表单即可，原样转交，不在这里收窄 */
+export interface ToolParameters {
+  type?: string;
+  properties?: Record<string, Record<string, unknown>>;
+  required?: string[];
+  [key: string]: unknown;
+}
+
+/** 取一个工具声明的参数；拿不到就返回 undefined 而不是 {}（两者含义不同） */
+function toolParameters(tool: AgentTool, ctx: ToolContext): ToolParameters | undefined {
+  let described: unknown;
+  try {
+    described = tool.describe(ctx);
+  } catch {
+    return undefined;
+  }
+  const parameters = (described as { function?: { parameters?: unknown } } | undefined)?.function
+    ?.parameters;
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return undefined;
+  return parameters as ToolParameters;
 }
 
 /**
@@ -495,6 +529,15 @@ export function describeToolStates(
    */
   return activeEntries.map((tool, position) => {
     const source = declarative.has(tool.name) ? 'declarative' : 'builtin';
+    /**
+     * 参数声明每次只取一次，三个分支共用。
+     *
+     * 不传 `ctx` 给 `describe` 的替代方案都不可行：地图类工具的说明会写进用户位置，
+     * 而用户位置就在 `ctx` 里。热加载后 `GET /tools` 本来就会重新合成，所以「这次
+     * 请求的上下文」与「这条工具此刻的参数」是对得上的。
+     */
+    const params = toolParameters(tool, ctx);
+    const withParams = params ? { params } : {};
 
     // 清单关掉的优先：此时它自己的 enabled() 可能仍为 true，但这次就是不参与分发
     if (activeDisabled.has(tool.name)) {
@@ -504,13 +547,16 @@ export function describeToolStates(
         order: position + 1,
         available: false,
         reason: '已在清单中关闭',
+        ...withParams,
       };
     }
 
     const enabled = tool.enabled?.(ctx) ?? true;
 
     // 可用时不要 reason：界面上「可用 + 一个原因」会让人以为还有隐患
-    if (enabled) return { name: tool.name, source, order: position + 1, available: true };
+    if (enabled) {
+      return { name: tool.name, source, order: position + 1, available: true, ...withParams };
+    }
 
     const reason = tool.unavailableReason?.(ctx);
     return {
@@ -520,6 +566,7 @@ export function describeToolStates(
       available: false,
       // 实现没给原因的，说明它只是被配置关掉了
       reason: reason ?? '已在清单中关闭',
+      ...withParams,
     };
   });
 }

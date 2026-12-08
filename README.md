@@ -108,7 +108,7 @@ docker run -d --restart=always \
 
 各参数的含义：
 - `-v migpt-data:/data`：保存小米登录凭证缓存，重启后不用重新登录（**建议保留**）；
-- `API_TOKEN`：调用 `/api/say`、`/api/ask` 时需要带 `Authorization: Bearer <口令>`；不设则不鉴权，公网部署务必设一个；
+- `API_TOKEN`：调用 `/api/say`、`/api/ask` 时需要带 `Authorization: Bearer <口令>`；不设则不鉴权，公网部署务必设一个。控制台登录成功后服务端会种一条 `HttpOnly` Cookie（默认 7 天免重登），页面不再持有凭据值；
 - 想用 `passToken` 登录（密码登录触发安全验证时）：去掉 `MI_USER_ID` / `MI_PASSWORD`，改传 `-e MI_PASS_TOKEN="..."`。
 
 **第 3 步：确认它在正常工作**

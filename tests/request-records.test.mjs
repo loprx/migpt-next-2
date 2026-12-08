@@ -82,6 +82,58 @@ test('往返：收尾写一行，结局/耗时/分段都能读回来', () => {
   });
 });
 
+test('原话与回答摘要随记录落库：列表不必点开抽屉就知道问了什么、答了什么', () => {
+  withTempDir((dir) => {
+    const store = createRequestStore({ dir, maxRows: 100, log: kLog });
+
+    const trace = createRequestTrace(store, { traceId: 't-msg-1', ts: kNow });
+    trace.ask('合肥今天天气怎么样');
+    trace.reply('今天晴，最高 18 度。');
+    trace.step('model', { durationMs: 300 });
+    trace.finish();
+
+    const [item] = store.list().requests;
+    assert.equal(item.question, '合肥今天天气怎么样', '列表要带原话摘要');
+    assert.equal(item.answer, '今天晴，最高 18 度。', '列表要带回答摘要');
+    // 详情同源：列表与详情各查各的 SQL，漏一列就会出现「列表有、抽屉没有」
+    const detail = store.read('t-msg-1').request;
+    assert.equal(detail.question, '合肥今天天气怎么样');
+    assert.equal(detail.answer, '今天晴，最高 18 度。');
+
+    // 没有原话/回答时不凭空多出空字段：页面据此区分「没记录」与「记录为空」
+    const quiet = createRequestTrace(store, { traceId: 't-msg-2', ts: kNow + 1000 });
+    quiet.finish();
+    const quietItem = store.list().requests.find((row) => row.traceId === 't-msg-2');
+    assert.equal('question' in quietItem, false);
+    assert.equal('answer' in quietItem, false);
+
+    // 摘要列有上限：一段两千字的回答不能把列表行撑成整页宽度
+    const long = createRequestTrace(store, { traceId: 't-msg-3', ts: kNow + 2000 });
+    long.ask('q'.repeat(5000));
+    long.finish();
+    const longItem = store.list().requests.find((row) => row.traceId === 't-msg-3');
+    assert.equal(longItem.question.length, 201, '200 字符 + 一个省略号');
+  });
+});
+
+test('收尾只落一行：摘要与上下文都调 finish 时也不重复', () => {
+  withTempDir((dir) => {
+    const store = createRequestStore({ dir, maxRows: 100, log: kLog });
+
+    // 真实调用点曾同时调 trace.finish() 与 capture.finish()（后者内部转发一次）
+    const trace = createRequestTrace(store, { traceId: 't-once-1', ts: kNow });
+    trace.ask('问一句');
+    trace.reply('答一句');
+    trace.finish({ outcome: 'ok' });
+    trace.finish({ outcome: 'ok' });
+
+    assert.equal(store.size(), 1, '一次请求只能留一行；重复会让列表里出现两条一样的记录');
+    const [item] = store.list().requests;
+    assert.equal(item.question, '问一句');
+    assert.equal(item.answer, '答一句');
+  });
+});
+
 test('工具集合来自 tool_calls 的真实调用，而不是回答文本', () => {
   withTempDir((dir) => {
     const store = createRequestStore({ dir, maxRows: 100, log: kLog });

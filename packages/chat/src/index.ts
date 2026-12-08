@@ -55,6 +55,8 @@ export class _ChatBot {
     OpenAI.setToolCache(config?.toolCache ?? undefined);
     // 调用记录：未注入等于「不记录」，工具行为完全不受影响。
     OpenAI.setRecordToolCall(config?.recordToolCall ?? undefined);
+    // 模型输入输出采集：未注入等于「不采集」，回答内容完全不受影响。
+    OpenAI.setRecordPrompt(config?.recordPrompt ?? undefined);
     StreamResponse.init(config?.stream);
     this._memory = config?.memory?.();
     this._restoreHistory();

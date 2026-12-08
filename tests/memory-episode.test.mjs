@@ -204,7 +204,8 @@ test('组合端口：情节关闭时没有往事，工作记忆照常', () => {
       scope: 'did-episode-off',
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: false, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 2000, budgetChars: 400 },
       ...kPortRest,
     });
     assert.ok(port, '情节关闭不该让整个记忆端口失效');
@@ -228,7 +229,8 @@ test('组合端口：写入的对话会进索引，能被 fragment 召回', () =
       scope: 'did-episode-on',
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: true, maxEntries: 2000, budgetChars: 400 },
       ...kPortRest,
     };
     const port = createMemoryPort(options);

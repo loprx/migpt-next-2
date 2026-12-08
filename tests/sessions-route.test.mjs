@@ -60,6 +60,7 @@ function call(rel, options = {}) {
     {
       enabled: options.enabled ?? true,
       sessions: options.sessions,
+      silenceSeconds: options.silenceSeconds ?? 60,
     },
   );
   return {
@@ -158,6 +159,20 @@ test('列表：倒序返回并带分页信息', () => {
     assert.equal(body.total, 3);
     assert.equal(body.sessions.length, 3);
     assert.ok(body.sessions[0].start > body.sessions[2].start, '最新的在最前');
+  });
+});
+
+test('列表回报生效的静默阈值：页面按它写「多久算一段」，不写死 60 秒', () => {
+  withTempDir((dir) => {
+    const base = 1_700_000_000_000;
+    addTurn(dir, 'did-a', base, '一');
+
+    const { body } = call('/sessions', {
+      silenceSeconds: 90,
+      sessions: () => sessionsAt(dir, { now: () => base + kMinute }),
+    });
+
+    assert.equal(body.silenceSeconds, 90, '它要跟着设置走，不能是路由里写死的数');
   });
 });
 

@@ -40,6 +40,14 @@ export interface RequestStep {
   detail?: string;
 }
 
+/**
+ * 一次请求从哪进的门。
+ *
+ * `http` 覆盖 `/ask` 与调试页（同一个接口）；`voice` 是音箱直接说话那一轮。
+ * 以前两者在记录里长得一模一样，用户看到两条记录分不出哪条是「刚才那一声」。
+ */
+export type RequestSource = 'http' | 'voice';
+
 /** 一条记录（写入用） */
 export interface RequestEntry {
   traceId: string;
@@ -47,7 +55,12 @@ export interface RequestEntry {
   outcome: RequestOutcome;
   durationMs: number;
   steps: RequestStep[];
+  source?: RequestSource;
   error?: string;
+  /** 用户原话摘要（截断，只用于在列表里认出「这一条是哪次提问」） */
+  question?: string;
+  /** 最终回答摘要（截断；保留小爱原生回答时是它的原话） */
+  answer?: string;
 }
 
 /** 一条记录（读出用） */
@@ -57,7 +70,12 @@ export interface RequestItem {
   outcome: RequestOutcome;
   durationMs: number;
   tools: string[];
+  source: RequestSource;
   error?: string;
+  /** 用户原话摘要：列表直接展示，不必再打开抽屉才知道这一条问了什么 */
+  question?: string;
+  /** 最终回答摘要：与 `question` 一起构成「这一轮到底说了什么」 */
+  answer?: string;
 }
 
 export interface RequestDetail extends RequestItem {
@@ -156,6 +174,27 @@ function normalizeSteps(steps: RequestStep[] | undefined): RequestStep[] {
   return out;
 }
 
+/** 行 → 列表项形状：列表与详情共用，避免两处漏字段（例如只有列表带原话） */
+function rowToItem(row: Record<string, unknown>): RequestItem {
+  const error = row.error;
+  const question = row.question;
+  const answer = row.answer;
+  return {
+    traceId: String(row.trace_id ?? ''),
+    ts: toNumber(row.ts),
+    outcome: (String(row.outcome ?? 'failed') as RequestOutcome) ?? 'failed',
+    durationMs: toNumber(row.duration_ms),
+    tools: String(row.tools ?? '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    source: row.source === 'voice' ? 'voice' : 'http',
+    ...(typeof error === 'string' && error ? { error } : {}),
+    ...(typeof question === 'string' && question ? { question } : {}),
+    ...(typeof answer === 'string' && answer ? { answer } : {}),
+  };
+}
+
 /**
  * 建一个请求记录存储。
  *
@@ -251,8 +290,8 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
         const tools = toolsInWindow(ts, ts + durationMs);
 
         db.prepare(
-          `INSERT INTO requests (trace_id, ts, outcome, duration_ms, tools, steps, error)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO requests (trace_id, ts, outcome, duration_ms, tools, steps, source, error, question, answer)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           clip(entry.traceId, 64) || '(无标识)',
           ts,
@@ -260,7 +299,10 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
           durationMs,
           tools.join(','),
           JSON.stringify(normalizeSteps(entry.steps)),
+          entry.source === 'voice' ? 'voice' : 'http',
           entry.error ? clip(entry.error) : null,
+          entry.question ? clip(entry.question) : null,
+          entry.answer ? clip(entry.answer) : null,
         );
 
         writeFailing = false;
@@ -288,7 +330,8 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
       if (!db) return { limit, offset, total: 0, requests: [] };
 
       try {
-        const head = 'SELECT trace_id, ts, outcome, duration_ms, tools, error FROM requests';
+        const head =
+          'SELECT trace_id, ts, outcome, duration_ms, tools, source, error, question, answer FROM requests';
         const items = outcome
           ? (db
               .prepare(`${head} WHERE outcome = ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`)
@@ -307,20 +350,7 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
           limit,
           offset,
           total: toNumber(countRow?.n),
-          requests: items.map((row) => {
-            const error = row.error;
-            return {
-              traceId: String(row.trace_id ?? ''),
-              ts: toNumber(row.ts),
-              outcome: (String(row.outcome ?? 'failed') as RequestOutcome) ?? 'failed',
-              durationMs: toNumber(row.duration_ms),
-              tools: String(row.tools ?? '')
-                .split(',')
-                .map((item) => item.trim())
-                .filter(Boolean),
-              ...(typeof error === 'string' && error ? { error } : {}),
-            };
-          }),
+          requests: items.map((row) => rowToItem(row)),
         };
       } catch (error) {
         log?.warn('请求记录读取失败', { error: (error as Error).message });
@@ -339,7 +369,7 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
       try {
         const row = db
           .prepare(
-            'SELECT trace_id, ts, outcome, duration_ms, tools, steps, error FROM requests WHERE trace_id = ? ORDER BY ts DESC LIMIT 1',
+            'SELECT trace_id, ts, outcome, duration_ms, tools, steps, source, error, question, answer FROM requests WHERE trace_id = ? ORDER BY ts DESC LIMIT 1',
           )
           .all(id)[0] as Record<string, unknown> | undefined;
 
@@ -352,21 +382,9 @@ export function createRequestStore(options: RequestStoreOptions): RequestStore {
             // 老记录或半行写入：分段读不出来也不该让整条详情失败
             steps = [];
           }
-          const error = row.error;
           return {
             kind: 'ok',
-            request: {
-              traceId: String(row.trace_id ?? ''),
-              ts: toNumber(row.ts),
-              outcome: String(row.outcome ?? 'failed') as RequestOutcome,
-              durationMs: toNumber(row.duration_ms),
-              tools: String(row.tools ?? '')
-                .split(',')
-                .map((item) => item.trim())
-                .filter(Boolean),
-              steps,
-              ...(typeof error === 'string' && error ? { error } : {}),
-            },
+            request: { ...rowToItem(row), steps },
           };
         }
 
@@ -412,19 +430,44 @@ export interface RequestTrace {
   readonly traceId: string;
   /** 记一个环节；同名环节会被合并（取最后一次），避免长循环里刷出几十段 */
   step(name: string, options?: { ok?: boolean; durationMs?: number; detail?: string }): void;
+  /** 记用户原话（只留摘要；逐字正文在 `request_contexts`） */
+  ask(text: string): void;
+  /** 记最终回答（只留摘要；保留小爱原生回答时传它的原话） */
+  reply(text: string): void;
   /** 收尾并落库；`outcome` 省略按「有 error 就失败」推断 */
   finish(options?: { outcome?: RequestOutcome; error?: string }): void;
 }
 
 export function createRequestTrace(
   store: RequestStore,
-  entry: { traceId: string; ts?: number },
+  entry: { traceId: string; ts?: number; source?: RequestSource },
 ): RequestTrace {
   const ts = Math.floor(Number(entry.ts) || Date.now());
   const steps: RequestStep[] = [];
+  /** 原话与回答只留摘要：列表要一眼看出「这条问了什么、答了什么」 */
+  let question: string | undefined;
+  let answer: string | undefined;
+  /**
+   * 只落一次。
+   *
+   * 调用方有两种写法：只 `trace.finish()`，或只 `capture.finish()`（后者会转发到这里）。
+   * 两个都调时，一次请求会写两行——列表里出现两条一模一样、只差毫秒的记录，
+   * 用户会以为是「问了两遍」。以前 `/ask` 与 `/say` 的 `finally` 恰好两个都调。
+   */
+  let done = false;
 
   return {
     traceId: entry.traceId,
+
+    ask(text) {
+      const clipped = clip(text);
+      if (clipped) question = clipped;
+    },
+
+    reply(text) {
+      const clipped = clip(text);
+      if (clipped) answer = clipped;
+    },
 
     step(name, options = {}) {
       const key = clip(name, 40);
@@ -442,6 +485,8 @@ export function createRequestTrace(
     },
 
     finish(options = {}) {
+      if (done) return;
+      done = true;
       const error = options.error ? clip(options.error) : undefined;
       const outcome: RequestOutcome = options.outcome ?? (error ? 'failed' : 'ok');
       store.record({
@@ -450,7 +495,10 @@ export function createRequestTrace(
         outcome,
         durationMs: Date.now() - ts,
         steps,
+        ...(entry.source ? { source: entry.source } : {}),
         ...(error ? { error } : {}),
+        ...(question !== undefined ? { question } : {}),
+        ...(answer !== undefined ? { answer } : {}),
       });
     },
   };

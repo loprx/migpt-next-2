@@ -60,9 +60,11 @@ const kOkList = {
 
 /* ---------- 鉴权 ---------- */
 
-test('鉴权：未设 API_TOKEN 时放行任何请求', () => {
-  assert.equal(authorized({ headers: {} }, {}), true);
-  assert.equal(authorized({ headers: {} }, { apiToken: '' }), true);
+test('鉴权：未设 API_TOKEN 时同样拒绝任何请求', () => {
+  // 「没设置就不鉴权」会把未设置的实例交给公网。现在门关着就拒绝，
+  // 唯一放行的是「设置密码」那一发（`index.ts` 的窄通道）。
+  assert.equal(authorized({ headers: {} }, {}), false);
+  assert.equal(authorized({ headers: {} }, { apiToken: '' }), false);
 });
 
 test('鉴权：设了 token 就必须逐字匹配 Bearer', () => {

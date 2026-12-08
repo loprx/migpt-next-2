@@ -89,6 +89,25 @@ test('重载来源的每一种标识都有可读名', () => {
   assert.equal(describeReloadReason('something-new'), undefined, '未知标识不编造名词');
 });
 
+test('缺失项带「补完怎么生效」：channel 与 model 分开', () => {
+  const body = buildHealth(
+    input({
+      missing: ['MI_USER_ID', 'OPENAI_API_KEY'],
+      missingDetail: [
+        { name: 'MI_USER_ID', fix: 'channel' },
+        { name: 'OPENAI_API_KEY', fix: 'model' },
+      ],
+    }),
+  );
+  assert.deepEqual(body.missingEnv, ['MI_USER_ID', 'OPENAI_API_KEY']);
+  assert.deepEqual(body.missingDetail, [
+    { name: 'MI_USER_ID', fix: 'channel' },
+    { name: 'OPENAI_API_KEY', fix: 'model' },
+  ]);
+  // 一个都不能混进取值
+  assert.doesNotMatch(JSON.stringify(body.missingDetail), /sk-/);
+});
+
 test('/health 不含任何密钥取值或掩码', () => {
   const body = buildHealth(
     input({
@@ -111,6 +130,8 @@ test('/health 的 ok 取决于「配置齐全 + 音箱就绪」，两者分别�
   assert.equal(missing.ok, false);
   assert.equal(missing.configured, false);
   assert.deepEqual(missing.missingEnv, ['OPENAI_API_KEY']);
+  // 老字段与带分类的新字段并存：老调用方只读 missingEnv
+  assert.deepEqual(missing.missingDetail, []);
 
   const noSpeaker = buildHealth(input({ speakerReady: false, speakerError: '连接失败' }));
   assert.equal(noSpeaker.ok, false);

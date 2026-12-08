@@ -13,7 +13,13 @@ import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
  * 不能让用户以为自己配上了。
  */
 
-const kMemoryEnv = ['MEMORY_ENABLED', 'MEMORY_DIR', 'MEMORY_TTL_SECONDS', 'MEMORY_MAX_TURNS'];
+const kMemoryEnv = [
+  'MEMORY_ENABLED',
+  'MEMORY_DIR',
+  'MEMORY_TTL_SECONDS',
+  'MEMORY_MAX_TURNS',
+  'MEMORY_HISTORY_RETENTION_DAYS',
+];
 
 /** 把一段 YAML 当作设置库覆盖装载，并清掉干扰判定的环境变量 */
 function withConfig(yaml, run) {
@@ -52,8 +58,11 @@ test('默认值：开启、落在持久卷、静默 600 秒、条数跟随历史
       ttlSeconds: 600,
       // 0 = 跟随 context.historyMaxLength，两个口径必须一致
       maxTurns: 0,
-      // 情节检索（P3）与工作记忆是两套保留期：这里按天，上面的 ttlSeconds 按分钟
-      episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+      // 历史对话保留：会话页可见范围 / turns 清理 / 情节召回共用一个数。
+      // 默认 7 天 = 引入本设置之前的情节保留期，不悄悄把数据留久。
+      historyRetention: '7d',
+      // 情节检索（P3）不再有自己的保留期：maxEntries 与预算仍在
+      episode: { enabled: true, maxEntries: 2000, budgetChars: 400 },
       // 长期事实（P1）：默认开启也不花钱——写入只发生在蒸馏产出时，而蒸馏默认关闭
       facts: { enabled: true, maxEntries: 200, minConfidence: 0.5 },
       // 注入预算（design D8）：事实 ≤400 + 情节 ≤400，合计硬上限 800
@@ -83,6 +92,7 @@ test('环境变量覆盖：MEMORY_* 全部生效', () => {
         MEMORY_DIR: '/tmp/mem-test',
         MEMORY_TTL_SECONDS: '120',
         MEMORY_MAX_TURNS: '6',
+        MEMORY_HISTORY_RETENTION_DAYS: '30',
       },
       () => {
         const settings = loadAppSettings();
@@ -90,9 +100,30 @@ test('环境变量覆盖：MEMORY_* 全部生效', () => {
         assert.equal(settings.memory.dir, '/tmp/mem-test');
         assert.equal(settings.memory.ttlSeconds, 120);
         assert.equal(settings.memory.maxTurns, 6);
+        // 环境变量写纯天数最自然：`30` 与 `30d` 等价
+        assert.equal(settings.memory.historyRetention, '30d');
       },
     ),
   );
+});
+
+test('历史保留期的两种写法：token 与纯天数都认，「0」表示永久', () => {
+  for (const [raw, expected] of [
+    ['90d', '90d'],
+    ['90', '90d'],
+    ['forever', 'forever'],
+    ['0', 'forever'],
+  ]) {
+    withConfig(`memory:\n  historyRetention: ${raw}\n`, (settings) => {
+      assert.equal(settings.memory.historyRetention, expected, `${raw} 应解析为 ${expected}`);
+    });
+  }
+
+  // 认不出来就回落默认 + 留痕：静默按 7 天跑会让人以为「永久」没生效
+  withConfig(`memory:\n  historyRetention: 3w\n`, (settings) => {
+    assert.equal(settings.memory.historyRetention, '7d');
+    assert.match(settings.invalid.join('\n'), /memory\.historyRetention/);
+  });
 });
 
 test('设置库也能改，且环境变量优先级更高', () => {
@@ -132,7 +163,8 @@ test('非法值回落默认并记入 invalid，而不是让服务起不来', () 
         dir: '/data/memory',
         ttlSeconds: 600,
         maxTurns: 0,
-        episode: { enabled: true, days: 7, maxEntries: 2000, budgetChars: 400 },
+        historyRetention: '7d',
+        episode: { enabled: true, maxEntries: 2000, budgetChars: 400 },
         facts: { enabled: true, maxEntries: 200, minConfidence: 0.5 },
         budget: { factsChars: 400, totalChars: 800 },
         distill: {

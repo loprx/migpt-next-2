@@ -3,14 +3,21 @@ import { createHash } from 'node:crypto';
 import { playStream } from '@mi-gpt/engine/playback';
 import { type MiGPTConfig, MiService } from '@mi-gpt/next';
 import { OpenAI, detectDeviceQuery } from '@mi-gpt/openai';
-import type { ToolCallRecord } from '@mi-gpt/openai/tools/types';
+import type { PromptRecord, ToolCallRecord } from '@mi-gpt/openai/tools/types';
 import type { LogSettings } from '@mi-gpt/utils/log';
 
 import { normalizeBasePath } from './base-path.js';
 import { type ComposedMemoryPort, createMemoryPort } from './memory/port.js';
+import {
+  type HistoryRetention,
+  historyRetentionDays,
+  kDefaultHistoryRetention,
+  normalizeHistoryRetention,
+} from './memory/retention.js';
 import { createToolResultCache } from './memory/toolcache.js';
+import type { RequestCapture } from './requests-context.js';
 import { type SecretSource, getSecretResolver } from './settings/secrets.js';
-import { runWithTrace } from './trace.js';
+import { currentTraceId, runWithTrace } from './trace.js';
 
 /**
  * 判断小爱这次的回答是不是「答不上来」的兜底话术。
@@ -49,7 +56,6 @@ const kEnv = {
   logMaxField: 'LOG_MAX_FIELD',
   logLlmDump: 'LOG_LLM_DUMP',
   openaiModel: 'OPENAI_MODEL',
-  openaiProxy: 'OPENAI_ENABLE_PROXY',
   openaiTimeout: 'OPENAI_TIMEOUT_MS',
   location: 'LOCATION',
   webSearchEnabled: 'WEB_SEARCH_ENABLED',
@@ -87,7 +93,7 @@ const kEnv = {
   memoryTtl: 'MEMORY_TTL_SECONDS',
   memoryMaxTurns: 'MEMORY_MAX_TURNS',
   memoryEpisodeEnabled: 'MEMORY_EPISODE_ENABLED',
-  memoryEpisodeDays: 'MEMORY_EPISODE_DAYS',
+  memoryHistoryRetention: 'MEMORY_HISTORY_RETENTION_DAYS',
   memoryEpisodeMax: 'MEMORY_EPISODE_MAX',
   memoryEpisodeBudget: 'MEMORY_EPISODE_BUDGET',
   memoryFactsEnabled: 'MEMORY_FACTS_ENABLED',
@@ -101,12 +107,15 @@ const kEnv = {
   memoryDistillMaxTurns: 'MEMORY_DISTILL_MAX_TURNS',
   memoryDistillMinConfidence: 'MEMORY_DISTILL_MIN_CONFIDENCE',
   memoryDistillModel: 'MEMORY_DISTILL_MODEL',
+  authCookieDays: 'AUTH_COOKIE_DAYS',
   memoryCacheEnabled: 'TOOL_CACHE_ENABLED',
-  toolsFile: 'TOOLS_FILE',
   toolsRecordsEnabled: 'TOOLS_RECORDS_ENABLED',
   toolsRecordsMaxRows: 'TOOLS_RECORDS_MAX_ROWS',
   requestsRecordsEnabled: 'REQUESTS_RECORDS_ENABLED',
   requestsRecordsMaxRows: 'REQUESTS_MAX_ROWS',
+  requestsContextEnabled: 'REQUESTS_CONTEXT_ENABLED',
+  requestsContextMaxTraces: 'REQUESTS_CONTEXT_MAX_TRACES',
+  requestsContextMaxChars: 'REQUESTS_CONTEXT_MAX_CHARS',
   maxReplyLength: 'MAX_REPLY_LENGTH',
   minReplyLength: 'MIN_REPLY_LENGTH',
   streamPlayback: 'STREAM_PLAYBACK',
@@ -170,6 +179,25 @@ const kRequestsMaxRowsCap = 5000;
  * 静默改小同样不可接受：用户写 1000000 是希望留得久，被悄悄改成 2000 之后他会以为
  * 记录丢了。所以钳制的行为是「按上限生效 + 在 `/health` 说明」。
  */
+const kContextMaxTracesCap = 200;
+const kContextMaxCharsCap = 100000;
+
+function clampContextMaxTraces(value: number, reader: { invalid: string[] }): number {
+  if (value <= kContextMaxTracesCap) return value;
+  reader.invalid.push(
+    `requests.context.maxTraces 不能超过 ${kContextMaxTracesCap}，实际是 ${value}，已按 ${kContextMaxTracesCap} 生效`,
+  );
+  return kContextMaxTracesCap;
+}
+
+function clampContextMaxChars(value: number, reader: { invalid: string[] }): number {
+  if (value <= kContextMaxCharsCap) return value;
+  reader.invalid.push(
+    `requests.context.maxChars 不能超过 ${kContextMaxCharsCap}，实际是 ${value}，已按 ${kContextMaxCharsCap} 生效`,
+  );
+  return kContextMaxCharsCap;
+}
+
 function clampRequestsMaxRows(value: number, reader: { invalid: string[] }): number {
   if (value <= kRequestsMaxRowsCap) return value;
   reader.invalid.push(
@@ -287,6 +315,33 @@ function createReader(overrides: ReadonlyMap<string, unknown>) {
       fail(path, `以下之一 ${allowed.join(' / ')}`, raw);
       return fallback;
     },
+
+    /**
+     * 历史保留期：库里/环境变量里可写 `7d`、`30`、`forever`（见 `memory/retention.ts`）。
+     *
+     * 与 `oneOf` 分开是因为它要接受两种写法（token 与纯天数），而 `oneOf` 的
+     * 比对是逐字相等。认不出来时回落默认并记入 `invalid`：选「永久」却静默
+     * 按 7 天跑，是这里最不该发生的失败。
+     */
+    retention(envName: string, path: string, fallback: HistoryRetention): HistoryRetention {
+      const fromEnv = envName ? env(envName) : undefined;
+      const stored = at(path);
+      // 库里手写成 `90`（数字）也认：YAML 里不加引号就是数字，不值得因此回落默认
+      const raw =
+        fromEnv ??
+        (typeof stored === 'string'
+          ? stored
+          : typeof stored === 'number' && Number.isFinite(stored)
+            ? String(stored)
+            : undefined);
+      if (raw === undefined) return fallback;
+      const token = normalizeHistoryRetention(raw);
+      if (token === undefined) {
+        fail(path, '7d / 30d / 60d / 90d / 180d / 365d / 730d / forever（或天数 / 0）', raw);
+        return fallback;
+      }
+      return token;
+    },
   };
 
   return reader;
@@ -296,6 +351,13 @@ function createReader(overrides: ReadonlyMap<string, unknown>) {
 export interface AppSettings {
   port: number;
   apiToken?: string;
+  /**
+   * 登录会话（与会话 Cookie）的有效期（天），默认 7。
+   *
+   * 只在登录成功时写进 `Max-Age`：之后浏览器自己带着它来，服务端不再查表。改小会让
+   * 下一次登录起生效；已经种下的 Cookie 仍按它当时拿到的那份有效期走。
+   */
+  authCookieDays: number;
   /**
    * 整站挂载前缀，默认 `/`。
    *
@@ -307,7 +369,6 @@ export interface AppSettings {
   log: LogSettings;
   openai: {
     model?: string;
-    enableProxy: boolean;
     timeoutMs: number;
     webSearch: {
       enabled: boolean;
@@ -373,6 +434,14 @@ export interface AppSettings {
   prompt: { system: string };
   context: { historyMaxLength: number };
   /**
+   * 小米账号与音箱绑定。
+   *
+   * 账号、密码、登录令牌是**凭据**，不进 `AppSettings`（在 `secrets` 表里，见
+   * `settings/secrets.ts`）；只有音箱名称 `did` 在这里，因为它是普通配置项：
+   * 记忆作用域、设备页、工具页都要显示它，不是秘密，改它也只是「下次启动换一台」。
+   */
+  mi: { did: string };
+  /**
    * 工作记忆：把最近若干轮对话落盘，跨重启恢复。
    *
    * 默认**开启**且不改变任何对外行为——它只是让「进程重启后接不住上一句」
@@ -382,20 +451,31 @@ export interface AppSettings {
     enabled: boolean;
     /** 落盘根目录；默认在持久卷上 */
     dir: string;
-    /** 静默时长（秒）：超过它的历史在恢复时丢弃，与既有 session 语义一致 */
+    /**
+     * 静默时长（秒）：重启后把多久以内的历史接回上下文。
+     *
+     * 它**不再**决定数据保留多久——那是 `historyRetention`。两个数分开是因为
+     * 「留着」与「每次都喂给模型」是两件事：保留 90 天不代表每轮都塞进 90 天的
+     * 对话，模型窗口仍由 `maxTurns` 与这个静默窗口决定。
+     */
     ttlSeconds: number;
     /** 恢复的历史条数上限；为 0 表示跟随 `context.historyMaxLength` */
     maxTurns: number;
     /**
+     * 历史对话保留期：会话页可见范围、`turns` 清理、情节召回共用这一个数。
+     *
+     * 取值见 `memory/retention.ts`（7d / 30d / … / forever）。`forever` 不按时间
+     * 删任何行，条数上限仍然生效。
+     */
+    historyRetention: HistoryRetention;
+    /**
      * 情节检索：隔天问「上次说的那家店」时把更早的对话召回进提示词。
      *
-     * 与工作记忆是**两套保留期**，这点必须分清：工作记忆只看最近 600 秒，
-     * 启动时还会把更早的行裁掉；情节则按天保留，是「隔天还能想起来」的唯一来源。
+     * 保留期不再是它自己的配置：召回跟着 `historyRetention` 走，否则「会话页
+     * 看得见 90 天、情节只召回 7 天」会变成一处查不出的不一致。
      */
     episode: {
       enabled: boolean;
-      /** 保留天数：超过的条目不再参与召回 */
-      days: number;
       /** 总条数上限，超出淘汰最旧的 */
       maxEntries: number;
       /** 注入字符预算：与事实/摘要共享总预算时，这只是情节自己那一段的上限 */
@@ -461,12 +541,12 @@ export interface AppSettings {
   /**
    * 工具清单与调用记录。
    *
-   * `file` 是运行期清单的位置（默认持久卷上的 `/data/tools.yaml`），
-   * `TOOLS_FILE` 可把它指向别处（那种来源是只读的）。
+   * 清单本身存在设置库（与四类词表一致），不再是配置项：没有「清单文件路径」这一说了。
+   * `TOOLS_FILE` 环境变量仍然被识别，但只在**挂载一份现成清单**时用，而且按只读处理
+   * （见 `tools-store.ts`）。
    * `records` 控制调用记录：关掉之后工具照常执行，只是不留痕。
    */
   tools: {
-    file: string;
     records: { enabled: boolean; maxRows: number };
   };
   /**
@@ -480,6 +560,20 @@ export interface AppSettings {
     enabled: boolean;
     /** 保留条数上限。必须有限：记的是每一次提问，没有上限就会把持久卷写满 */
     maxRows: number;
+    /**
+     * 上下文采集（逐字提示词、工具入参与结果、模型输出）。
+     *
+     * 与上面的摘要记录**分开**：摘要一条约 300 字节，上下文一次请求可到上百 KB，
+     * 保留策略也差着量级（按次 vs 按条）。合成一个开关就只能同时关掉或同时留，
+     * 而「只想看摘要、不想存正文」是最常见的隐私诉求。
+     */
+    context: {
+      enabled: boolean;
+      /** 保留的**链路数**（不是行数）：一次请求会落 6–8 段 */
+      maxTraces: number;
+      /** 单段正文的字符上限；超出保头保尾 */
+      maxChars: number;
+    };
   };
   /**
    * 设备只读查询（控制台「设备」页）。
@@ -600,6 +694,8 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
     port: reader.number(kEnv.port, 'server.port', 3000, 1),
     // 控制台登录凭据也走解析链：环境变量优先，其次库里那份（设置页写入）
     apiToken: secrets.get(kEnv.apiToken) || undefined,
+    // 登录会话的有效期：7 天是「一周内免重登」与「共享电脑上别留太久」的折中
+    authCookieDays: reader.number(kEnv.authCookieDays, 'server.authCookieDays', 7, 1),
     /**
      * 挂载前缀：页面在 `<basePath>/`，接口在 `<basePath>/api/…`。
      *
@@ -628,7 +724,6 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
     },
     openai: {
       model: env(kEnv.openaiModel) || reader.string('', 'openai.model', '') || undefined,
-      enableProxy: reader.boolean(kEnv.openaiProxy, 'openai.enableProxy', false),
       timeoutMs: reader.number(kEnv.openaiTimeout, 'openai.timeoutMs', 60000, 1),
       webSearch: {
         enabled: reader.boolean(kEnv.webSearchEnabled, 'openai.webSearch.enabled', true),
@@ -728,6 +823,11 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
     profile: {
       location: reader.string(kEnv.location, 'profile.location', ''),
     },
+    mi: {
+      // 环境变量优先（逃生口），其次设置页写进 config 表的 MI_DID。
+      // 空串表示「未配置」：`missingEnv` 据此报缺、`createConfig` 据此拒绝启动。
+      did: reader.string('MI_DID', 'mi.did', ''),
+    },
     prompt: {
       system: reader.string('', 'prompt.system', kDefaultPromptSystem),
     },
@@ -742,10 +842,19 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
       // 0 表示「跟随 context.historyMaxLength」：两个上限本来就该一致，
       // 让用户只需调一个地方，但显式配了就以它为准。
       maxTurns: reader.number(kEnv.memoryMaxTurns, 'memory.maxTurns', 0, 0),
+      /**
+       * 默认 7 天：与引入本设置之前的情节保留期相同，不悄悄把数据留久。
+       *
+       * 设置库里的键沿用 `memory.episode.days` 的旧名没有意义——旧键是数字天数、
+       * 新值是 token，混读会让「7」被误当成非法值；换新键，旧的库内值自然被忽略。
+       */
+      historyRetention: reader.retention(
+        kEnv.memoryHistoryRetention,
+        'memory.historyRetention',
+        kDefaultHistoryRetention,
+      ),
       episode: {
         enabled: reader.boolean(kEnv.memoryEpisodeEnabled, 'memory.episode.enabled', true),
-        // 7 天：足够覆盖「上次」「前几天」这类指代，又不至于把半年前的对话捞回来
-        days: reader.number(kEnv.memoryEpisodeDays, 'memory.episode.days', 7, 1),
         maxEntries: reader.number(kEnv.memoryEpisodeMax, 'memory.episode.maxEntries', 2000, 1),
         // 400 字符：与 design D8 给情节层的配额一致
         budgetChars: reader.number(kEnv.memoryEpisodeBudget, 'memory.episode.budgetChars', 400, 1),
@@ -803,8 +912,6 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
       enabled: reader.boolean(kEnv.memoryCacheEnabled, 'toolCache.enabled', true),
     },
     tools: {
-      // 运行期清单的位置。`TOOLS_FILE` 指向的路径按只读处理（见 tools-store.ts）。
-      file: reader.string(kEnv.toolsFile, 'tools.file', '/data/tools.yaml'),
       records: {
         enabled: reader.boolean(kEnv.toolsRecordsEnabled, 'tools.records.enabled', true),
         // 保留上限：一条记录约 200 字节，5000 行约 1 MB，相对 1Gi 持久卷可忽略。
@@ -830,6 +937,22 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
         reader.number(kEnv.requestsRecordsMaxRows, 'requests.records.maxRows', 2000, 1),
         reader,
       ),
+      context: {
+        /**
+         * 默认**开**：这正是本功能存在的理由（排查「为什么这么答」），关着等于没做。
+         * 代价用上限与页面上的删除入口控制，而不是靠默认关掉让人想不起来去开。
+         */
+        enabled: reader.boolean(kEnv.requestsContextEnabled, 'requests.context.enabled', true),
+        // 20 次请求：一次 6–8 段 × ≤20k 字符，量级在几百 KB 到 3 MB 之间
+        maxTraces: clampContextMaxTraces(
+          reader.number(kEnv.requestsContextMaxTraces, 'requests.context.maxTraces', 20, 1),
+          reader,
+        ),
+        maxChars: clampContextMaxChars(
+          reader.number(kEnv.requestsContextMaxChars, 'requests.context.maxChars', 20000, 100),
+          reader,
+        ),
+      },
     },
     devices: {
       // 默认关闭：读属性是向米家发真实 RPC，而设备页只是偶尔看一眼（design D6）
@@ -872,24 +995,44 @@ export function loadAppSettings(overrides: ReadonlyMap<string, unknown> = new Ma
  *
  * 让服务在凭据未配置时照常启动并对外报告缺什么，而不是崩溃重启。
  *
- * 模型两项也查密钥库：页面上配好了 Key、健康信息却还在报「缺 OPENAI_API_KEY」，
- * 用户只会以为页面没生效。小米账号那几项**不查库**——它们刻意不进设置页
- * （登录态与设备绑定，而且首次启动就要用）。
+ * 每一项都查解析链（环境变量 > 设置库）：页面能配的东西，配好了这里就必须认，
+ * 否则「页面显示已填、健康信息还在报缺」会把人引向一个并不存在的问题。
+ *
+ * `fix` 说明这一项**补完之后做什么才生效**：`channel` 项（小米账号与音箱名称）
+ * 落库后还要点「启动通道」；`model` 项保存即生效。页面据此分组与给入口，不必自己
+ * 维护一份「哪些变量属于哪类」的表——那样迟早与这里的判据分叉。
  */
-export function missingEnv(): string[] {
-  const missing: string[] = [];
-  const passToken = env('MI_PASS_TOKEN');
+export type MissingFix = 'channel' | 'model' | 'tool';
+
+export interface MissingItem {
+  name: string;
+  fix: MissingFix;
+}
+
+/** 当前缺失项及各自的生效方式（只返回名字，不含任何值） */
+export function describeMissing(settings?: AppSettings): MissingItem[] {
+  const missing: MissingItem[] = [];
   const secrets = getSecretResolver();
 
+  const passToken = secrets.get('MI_PASS_TOKEN');
   if (!passToken) {
-    if (!env('MI_USER_ID')) missing.push('MI_USER_ID');
-    if (!env('MI_PASSWORD')) missing.push('MI_PASSWORD');
+    if (!secrets.get('MI_USER_ID')) missing.push({ name: 'MI_USER_ID', fix: 'channel' });
+    if (!secrets.get('MI_PASSWORD')) missing.push({ name: 'MI_PASSWORD', fix: 'channel' });
   }
-  if (!env('MI_DID')) missing.push('MI_DID');
-  if (!secrets.has('OPENAI_BASE_URL')) missing.push('OPENAI_BASE_URL');
-  if (!secrets.has('OPENAI_API_KEY')) missing.push('OPENAI_API_KEY');
+  // 音箱名称是普通配置项（`mi.did`），同样是「补完点启动」那一档。
+  // 传了快照就按快照判（页面里填的也算）；没传则只认环境变量——这个退路留给
+  // 启动早期（设置库还没加载完）与单测。
+  const did = settings ? settings.mi.did : env('MI_DID');
+  if (!did) missing.push({ name: 'MI_DID', fix: 'channel' });
+  if (!secrets.has('OPENAI_BASE_URL')) missing.push({ name: 'OPENAI_BASE_URL', fix: 'model' });
+  if (!secrets.has('OPENAI_API_KEY')) missing.push({ name: 'OPENAI_API_KEY', fix: 'model' });
 
   return missing;
+}
+
+/** 只取名字：既有调用方（`/health`、`assertConfigured`）的形状保持不变 */
+export function missingEnv(settings?: AppSettings): string[] {
+  return describeMissing(settings).map((item) => item.name);
 }
 
 /**
@@ -991,7 +1134,7 @@ export function createMemoryPortForSettings(
   settings: AppSettings,
   log: MessageLogger,
 ): ComposedMemoryPort | undefined {
-  const did = env('MI_DID') ?? '';
+  const did = settings.mi.did;
   return createMemoryPort({
     enabled: settings.memory.enabled,
     dir: settings.memory.dir,
@@ -1000,11 +1143,12 @@ export function createMemoryPortForSettings(
     // 0 表示跟随模型可见历史的上限：两个口径必须一致，否则多出来的部分喂进去
     // 会让 `_addMessage` 的追加逻辑静默失效。
     maxTurns: settings.memory.maxTurns || settings.context.historyMaxLength,
-    // 情节检索与工作记忆是两套保留期：前者按天，后者只看最近几分钟。
-    // 分开配，改一个不会动另一个。
+    // 保留期是一个数：`turns` 清理与情节召回都跟它走。`ttlSeconds` 只管
+    // 「重启后接回多少」，两处分开后才会出现「保留 90 天但每轮只记得 10 分钟」。
+    retentionDays: historyRetentionDays(settings.memory.historyRetention),
+    // 情节检索的保留期不再是独立配置：与 `turns` 共用 `retentionDays`。
     episode: {
       enabled: settings.memory.episode.enabled,
-      days: settings.memory.episode.days,
       maxEntries: settings.memory.episode.maxEntries,
       budgetChars: settings.memory.episode.budgetChars,
     },
@@ -1053,27 +1197,45 @@ export function createConfig(
    * `index.ts` 里判过——这里只负责把它送进引擎配置，不重复判断。
    */
   recordToolCall?: (record: ToolCallRecord) => void,
+  /**
+   * 模型输入输出的采集回调。
+   *
+   * 与 `recordToolCall` 完全同一条路，区别只在采什么：那个记「工具被调用」，
+   * 这个记「模型收到了什么、答了什么」。未传入等于「不采集」。
+   */
+  recordPrompt?: (record: PromptRecord) => void,
+  /**
+   * 语音入口的采集器工厂。
+   *
+   * 由 `index.ts` 注入而不是这里直接 import 存储：`createConfig` 只管装配方式，
+   * 存储的开关、目录与上限都在 `index.ts` 判过。返回 `undefined` 等于「这次不采集」。
+   */
+  openCapture?: (traceId: string) => RequestCapture | undefined,
 ): MiGPTConfig {
-  const passToken = env('MI_PASS_TOKEN');
-  const userId = env('MI_USER_ID');
-  const password = env('MI_PASSWORD');
+  /**
+   * 小米凭据也走解析链，与模型 Key 同一条规则：环境变量优先，其次设置页写入的
+   * `secrets` 表。这样「配完点启动通道」才成立——否则页面里填了也读不到。
+   */
+  const secrets = getSecretResolver();
+  const passToken = secrets.get('MI_PASS_TOKEN');
+  const userId = secrets.get('MI_USER_ID');
+  const password = secrets.get('MI_PASSWORD');
 
   if (!passToken && !(userId && password)) {
     throw new Error('缺少小米账号配置：请设置 MI_USER_ID + MI_PASSWORD，或 MI_PASS_TOKEN');
   }
 
-  const did = env('MI_DID');
+  const did = settings.mi.did;
   if (!did) {
     throw new Error('缺少音箱名称：请设置 MI_DID（米家里显示的名字）');
   }
 
   /**
-   * 模型三项走解析链：环境变量优先，其次设置页写进密钥库的那份。
+   * 模型三项走同一条解析链。
    *
    * 这里现取而不是从 `settings` 里读：`AppSettings` 是配置快照，密钥不在其中
    * （见 `settings/secrets.ts` 的说明）——快照里根本没有密钥字段，想泄漏都没得漏。
    */
-  const secrets = getSecretResolver();
   const apiKey = secrets.get('OPENAI_API_KEY');
   const baseURL = secrets.get('OPENAI_BASE_URL');
   const model = settings.openai.model;
@@ -1099,8 +1261,6 @@ export function createConfig(
       baseURL,
       apiKey,
       model,
-      // 云端直连，默认不走代理；需要时设 HTTP_PROXY 并把此项设为 true
-      enableProxy: settings.openai.enableProxy,
       webSearch: {
         enabled: webSearch.enabled,
         // 决定「要不要搜」：hybrid（规则强制 + 模型兜底，默认）/ rule / tools / auto
@@ -1209,6 +1369,7 @@ export function createConfig(
      * 不影响已经开着的库。
      */
     recordToolCall,
+    recordPrompt,
     stream: {
       maxReplyLength: settings.stream.maxReplyLength,
       // 不传这一项的话 `StreamResponse` 会用自己的默认值 8——两边保持一致时看不出差别，
@@ -1240,178 +1401,247 @@ export function createConfig(
        * 代码照旧零改动（design D5）。
        */
       return runWithTrace(async () => {
-        const xiaoAIAnswer =
-          typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
         /**
-         * 设备读数类问法必须**绕过**「保留小爱原生回答」。
+         * 语音入口的请求记录（tasks 3.3）。
          *
-         * 小爱对「现在功耗多少」这种问法通常会给一句它自己编的兜底话术（有时
-         * 甚至不像失败话术），保留它就等于整条设备工具链路永远轮不到执行，
-         * 用户听到的是随口一个数字。所以先判设备意图：命中就照常往下走 LLM。
-         */
-        const deviceQuery = settings.openai.homeDevice.enabled && !!detectDeviceQuery(msg.text);
-        if (deviceQuery) {
-          log.info('设备相关问法，跳过小爱原生回答', {
-            text: msg.text,
-            nativeAnswer: xiaoAIAnswer || undefined,
-          });
-        } else if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
-          log.info('保留小爱原生回答', { answer: xiaoAIAnswer });
-          return { handled: true };
-        }
-        if (xiaoAIAnswer) {
-          log.info('小爱无法回答，切换外接 LLM', { answer: xiaoAIAnswer });
-        }
-
-        const stopped = await engine.speaker.abortXiaoAI();
-        if (!stopped) {
-          log.warn('未能确认已停止小爱原生播报，继续切换外接 LLM');
-        }
-
-        // 优先走 MiNA TTS：不同型号的 MIoT 指令集不同，
-        // xiaomi.wifispeaker.lx06 上 doAction(5, 3) 会返回 -704220025（指令不存在）。
-        //
-        // `blocking: true` 让 `speaker.play` 等到**设备真的念完**才返回（见
-        // `packages/next/src/speaker.ts`）：逐句播报必须串行，直接连发会互相打断。
-        // `stream.playbackTimeoutMs` 是每段等待的上限，设备状态不可观测时靠它兜底。
-        const say = async (text: string, options?: { blocking?: boolean }) => {
-          const played = options?.blocking
-            ? await engine.speaker.play({
-                text,
-                blocking: true,
-                timeout: settings.stream.playbackTimeoutMs,
-              })
-            : await engine.speaker.play({ text });
-          if (played) return true;
-          try {
-            return await engine.MiOT.doAction(5, 3, text);
-          } catch {
-            return false;
-          }
-        };
-        /** 串行播报用：每段都等它念完；失败不外抛，交给调用方按「这轮没播出去」处理 */
-        const sayBlocking = async (text: string) => {
-          await say(text, { blocking: true });
-        };
-
-        await say('正在思考中');
-
-        /**
-         * 打断判据（design 决策 7）：用户说了新问题，或引擎已经停了。
+         * 以前这里只开了链路标识、从不落库，所以请求记录页永远看不到「刚才那一声」。
+         * 挂在 `runWithTrace` 内部、用 `currentTraceId()` 取标识：与 HTTP 入口
+         * 走同一套归属，下游（工具、模型）不必区分这一轮是从哪进来的。
          *
-         * 每播一段之前都问一次；命中就取消流、丢弃剩余分片，并停掉设备侧当前播放。
-         * 只清队列不停设备，会出现「已经取消但设备还在念上一句」。
+         * 分段只用固定键（`receive` / `tool` / `model` / `speak`），与 `/ask` 一致——
+         * 页面按同一份 `kStepOrder` 渲染，两种入口的记录读起来是一样的。
          */
-        let stoppedByUser = false;
-        const shouldStop = () => {
-          if (stoppedByUser) return true;
-          const latest = (engine as { lastMsg?: { timestamp?: number } }).lastMsg;
-          if ((latest?.timestamp ?? 0) > msg.timestamp) {
-            stoppedByUser = true;
-            return true;
-          }
-          if ((engine as { status?: string }).status === 'stopped') {
-            stoppedByUser = true;
-            return true;
-          }
-          return false;
-        };
-        const stopDevice = async () => {
-          log.info('播报被打断，停止剩余分句');
-          await engine.speaker.abortXiaoAI().catch(() => false);
-        };
-
-        /**
-         * 回退：流式请求失败时改用非流式补全并整段播报（design 决策 6）。
-         *
-         * 这条覆盖「服务商不支持 stream + tools」：报错时用户的预期是「照常听到
-         * 回答」，而不是一句沉默。补问答不上才报告失败，绝不出现空回复。
-         */
-        const fallback = async (reason: string) => {
-          log.warn('流式播报回退为整段播报', { reason });
-          try {
-            const text = await engine.askAI(msg, { stream: false });
-            if (text.text) {
-              log.info('音箱播报模型回答（回退）', { text: text.text });
-              await say(text.text);
-            }
-          } catch (error) {
-            log.warn('回退整段播报也失败', {
-              error: error instanceof Error ? error.message : String(error),
+        const capture = openCapture?.(currentTraceId() ?? '');
+        const startedAt = Date.now();
+        let voiceError: string | undefined;
+        /** 这一轮是否真的把回答交给了用户（外接模型或小爱原生） */
+        let answered = false;
+        /** 这一轮是否真的调了外接模型；小爱原生回答时不该出现「模型作答」分段 */
+        let usedModel = false;
+        capture?.step('receive', { durationMs: 0 });
+        capture?.question(msg.text);
+        try {
+          const xiaoAIAnswer =
+            typeof msg.metadata?.xiaoAIAnswer === 'string' ? msg.metadata.xiaoAIAnswer.trim() : '';
+          /**
+           * 设备读数类问法必须**绕过**「保留小爱原生回答」。
+           *
+           * 小爱对「现在功耗多少」这种问法通常会给一句它自己编的兜底话术（有时
+           * 甚至不像失败话术），保留它就等于整条设备工具链路永远轮不到执行，
+           * 用户听到的是随口一个数字。所以先判设备意图：命中就照常往下走 LLM。
+           */
+          const deviceQuery = settings.openai.homeDevice.enabled && !!detectDeviceQuery(msg.text);
+          if (deviceQuery) {
+            log.info('设备相关问法，跳过小爱原生回答', {
+              text: msg.text,
+              nativeAnswer: xiaoAIAnswer || undefined,
             });
+          } else if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
+            log.info('保留小爱原生回答', { answer: xiaoAIAnswer });
+            /**
+             * 小爱自己答上了：这一轮没有走外接模型，但用户确实听到了一句回答。
+             * 记成 `native` 而不是 `model`——列表里「答了什么」要能显示它，
+             * 而把它记成模型作答会在排查时误导「为什么模型没被调用」。
+             *
+             * 结局记为成功：这一轮确实答上了，只是答的人是小爱。以前标成
+             * 「被中断」，列表里看起来像出了问题——而它恰恰是正常的一次唤醒。
+             */
+            capture?.answer(xiaoAIAnswer, 'native');
+            answered = true;
+            return { handled: true };
           }
-        };
+          if (xiaoAIAnswer) {
+            log.info('小爱无法回答，切换外接 LLM', { answer: xiaoAIAnswer });
+          }
 
-        // 走流式：模型出一个短句就播一句，用户不必等整段生成完。
-        // 真正要联网搜索时先播一句提示，避免长时间静默。
-        //
-        // `stream.playback=false` 时显式要非流式：完全回到旧行为（等整段生成完再
-        // 一次播），不靠「流式但只播一段」去模拟——那是两条路径，迟早不一致。
-        const reply = await engine.askAI(
-          msg,
-          settings.stream.playback
-            ? webSearch.notice
-              ? {
-                  onSearchStart: async () => {
-                    log.info('播报搜索提示', { notice: webSearch.notice });
-                    await say(webSearch.notice);
-                  },
-                }
-              : undefined
-            : {
-                stream: false,
-                ...(webSearch.notice
-                  ? {
-                      onSearchStart: async () => {
-                        log.info('播报搜索提示', { notice: webSearch.notice });
-                        await say(webSearch.notice);
-                      },
-                    }
-                  : {}),
+          const stopped = await engine.speaker.abortXiaoAI();
+          if (!stopped) {
+            log.warn('未能确认已停止小爱原生播报，继续切换外接 LLM');
+          }
+
+          // 优先走 MiNA TTS：不同型号的 MIoT 指令集不同，
+          // xiaomi.wifispeaker.lx06 上 doAction(5, 3) 会返回 -704220025（指令不存在）。
+          //
+          // `blocking: true` 让 `speaker.play` 等到**设备真的念完**才返回（见
+          // `packages/next/src/speaker.ts`）：逐句播报必须串行，直接连发会互相打断。
+          // `stream.playbackTimeoutMs` 是每段等待的上限，设备状态不可观测时靠它兜底。
+          const say = async (text: string, options?: { blocking?: boolean }) => {
+            const played = options?.blocking
+              ? await engine.speaker.play({
+                  text,
+                  blocking: true,
+                  timeout: settings.stream.playbackTimeoutMs,
+                })
+              : await engine.speaker.play({ text });
+            if (played) return true;
+            try {
+              return await engine.MiOT.doAction(5, 3, text);
+            } catch {
+              return false;
+            }
+          };
+          /** 串行播报用：每段都等它念完；失败不外抛，交给调用方按「这轮没播出去」处理 */
+          const sayBlocking = async (text: string) => {
+            await say(text, { blocking: true });
+          };
+
+          await say('正在思考中');
+
+          /**
+           * 打断判据（design 决策 7）：用户说了新问题，或引擎已经停了。
+           *
+           * 每播一段之前都问一次；命中就取消流、丢弃剩余分片，并停掉设备侧当前播放。
+           * 只清队列不停设备，会出现「已经取消但设备还在念上一句」。
+           */
+          let stoppedByUser = false;
+          const shouldStop = () => {
+            if (stoppedByUser) return true;
+            const latest = (engine as { lastMsg?: { timestamp?: number } }).lastMsg;
+            if ((latest?.timestamp ?? 0) > msg.timestamp) {
+              stoppedByUser = true;
+              return true;
+            }
+            if ((engine as { status?: string }).status === 'stopped') {
+              stoppedByUser = true;
+              return true;
+            }
+            return false;
+          };
+          const stopDevice = async () => {
+            log.info('播报被打断，停止剩余分句');
+            await engine.speaker.abortXiaoAI().catch(() => false);
+          };
+
+          /**
+           * 回退：流式请求失败时改用非流式补全并整段播报（design 决策 6）。
+           *
+           * 这条覆盖「服务商不支持 stream + tools」：报错时用户的预期是「照常听到
+           * 回答」，而不是一句沉默。补问答不上才报告失败，绝不出现空回复。
+           */
+          const fallback = async (reason: string) => {
+            log.warn('流式播报回退为整段播报', { reason });
+            try {
+              usedModel = true;
+              const text = await engine.askAI(msg, { stream: false });
+              if (text.text) {
+                log.info('音箱播报模型回答（回退）', { text: text.text });
+                await say(text.text);
+                // 回退这条是用户最终真正听到的那句：回答要记下来，
+                // 否则记录里会显示「走到模型，但没有回答」
+                capture?.answer(text.text, 'model');
+              }
+            } catch (error) {
+              log.warn('回退整段播报也失败', {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          };
+
+          // 走流式：模型出一个短句就播一句，用户不必等整段生成完。
+          // 真正要联网搜索时先播一句提示，避免长时间静默。
+          //
+          // `stream.playback=false` 时显式要非流式：完全回到旧行为（等整段生成完再
+          // 一次播），不靠「流式但只播一段」去模拟——那是两条路径，迟早不一致。
+          usedModel = true;
+          const reply = await engine.askAI(
+            msg,
+            settings.stream.playback
+              ? webSearch.notice
+                ? {
+                    onSearchStart: async () => {
+                      log.info('播报搜索提示', { notice: webSearch.notice });
+                      await say(webSearch.notice);
+                    },
+                  }
+                : undefined
+              : {
+                  stream: false,
+                  ...(webSearch.notice
+                    ? {
+                        onSearchStart: async () => {
+                          log.info('播报搜索提示', { notice: webSearch.notice });
+                          await say(webSearch.notice);
+                        },
+                      }
+                    : {}),
+                },
+          );
+
+          if (reply.stream) {
+            // 按分句消费流：每句单独播是必须的——小爱对单条 TTS 文本长度有限制
+            // （见 stream.maxReplyLength）。循环本身用 `playStream`（design 决策 4）：
+            // 引擎默认播报与这里共用同一份实现，才不会出现两条路径各自演进。
+            const result = await playStream({
+              stream: reply.stream,
+              play: sayBlocking,
+              shouldStop,
+              onCancel: stopDevice,
+              onChunk: (text, index) => {
+                log.info('音箱播报模型回答', { text, index: index + 1 });
               },
-        );
+            });
 
-        if (reply.stream) {
-          // 按分句消费流：每句单独播是必须的——小爱对单条 TTS 文本长度有限制
-          // （见 stream.maxReplyLength）。循环本身用 `playStream`（design 决策 4）：
-          // 引擎默认播报与这里共用同一份实现，才不会出现两条路径各自演进。
-          const result = await playStream({
-            stream: reply.stream,
-            play: sayBlocking,
-            shouldStop,
-            onCancel: stopDevice,
-            onChunk: (text, index) => {
-              log.info('音箱播报模型回答', { text, index: index + 1 });
-            },
-          });
-
-          // 结局只有三种，必须分开处理：
-          // - `canceled`：用户打断或引擎停止——不再补播，否则会把刚被打断的话再念一遍；
-          // - `empty`：一个分片都没收到——回退成整段播报，总比沉默好；
-          // - `played`：把流念完了。若生成以报错收尾，已经念出去的部分保持原样。
-          if (result.status === 'empty') {
-            const outcome = await reply.stream.done;
-            if (!outcome.ok) {
-              await fallback(outcome.error.message);
-            } else {
-              await fallback('流式没有返回任何分片');
+            // 结局只有三种，必须分开处理：
+            // - `canceled`：用户打断或引擎停止——不再补播，否则会把刚被打断的话再念一遍；
+            // - `empty`：一个分片都没收到——回退成整段播报，总比沉默好；
+            // - `played`：把流念完了。若生成以报错收尾，已经念出去的部分保持原样。
+            if (result.status === 'empty') {
+              const outcome = await reply.stream.done;
+              if (!outcome.ok) {
+                await fallback(outcome.error.message);
+              } else {
+                await fallback('流式没有返回任何分片');
+              }
+            } else if (result.status === 'played') {
+              const outcome = await reply.stream.done;
+              if (!outcome.ok) {
+                // 已经播出去一部分再报错：补问会产生两段语义不连贯的回答，
+                // 只记日志。用户至少听到了一些内容，比再念一遍更好。
+                log.warn('流式生成中途报错，保留已播出内容', { error: outcome.error.message });
+              }
             }
-          } else if (result.status === 'played') {
-            const outcome = await reply.stream.done;
-            if (!outcome.ok) {
-              // 已经播出去一部分再报错：补问会产生两段语义不连贯的回答，
-              // 只记日志。用户至少听到了一些内容，比再念一遍更好。
-              log.warn('流式生成中途报错，保留已播出内容', { error: outcome.error.message });
-            }
+            /**
+             * 记下真正播出去的内容（按分片顺序拼回整段）。
+             *
+             * 三个分支都要记：`canceled` 也把已经念出去的部分留下——那是用户
+             * 实际听到的话；`empty` 时回退分支自己会记，这里不重复。
+             */
+            const spoken = result.chunks.join('');
+            if (spoken) capture?.answer(spoken, 'model');
+          } else if (reply.text) {
+            // 非流式分支（显式 `stream: false` 或供应商不支持流）照旧整段播。
+            log.info('音箱播报模型回答', { text: reply.text });
+            await say(reply.text);
+            capture?.answer(reply.text, 'model');
           }
-        } else if (reply.text) {
-          // 非流式分支（显式 `stream: false` 或供应商不支持流）照旧整段播。
-          log.info('音箱播报模型回答', { text: reply.text });
-          await say(reply.text);
-        }
 
-        // 阻止引擎再走默认的 MiNA TTS 链路。
-        return { handled: true };
+          // 阻止引擎再走默认的 MiNA TTS 链路。
+          answered = true;
+          return { handled: true };
+        } catch (caught) {
+          voiceError = (caught as Error)?.message ?? String(caught);
+          throw caught;
+        } finally {
+          /**
+           * 收尾一律走 `finally`：失败时最需要这条记录，写在成功路径上就恰好把它漏掉。
+           *
+           * 没走到「回答」这一步（保留小爱原生回答、或中途抛错）时如实标注：
+           * 前者不是失败，是这次根本没走外接模型；后者才标失败。
+           *
+           * `step` 必须写在 `finish` **之前**：`finish` 会把分段落库，之后再打点只有
+           * 内存里的数组会变，库里那一条永远停在「走到一半」——以前就是这样。
+           *
+           * 只有真调过外接模型才打 `model` 段：小爱原生回答那一轮没有模型参与，
+           * 给它画一段「模型作答」会让页面显示一个根本没发生的环节。
+           */
+          if (!voiceError && usedModel)
+            capture?.step('model', { durationMs: Date.now() - startedAt });
+          capture?.finish(
+            voiceError
+              ? { outcome: 'failed', error: voiceError }
+              : { outcome: answered ? 'ok' : 'interrupted' },
+          );
+        }
       });
     },
   };

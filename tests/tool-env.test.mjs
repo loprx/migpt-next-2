@@ -6,7 +6,12 @@ import test from 'node:test';
 
 import * as Root from '../packages/openai/dist/index.js';
 import { handleSettings } from '../packages/server/dist/settings-route.js';
-import { closeAllSettingsDbs } from '../packages/server/dist/settings/db.js';
+import {
+  closeAllSettingsDbs,
+  closeSettingsDb,
+  openSettingsDb,
+  settingsDbPathIn,
+} from '../packages/server/dist/settings/db.js';
 import { createToolEnvStore } from '../packages/server/dist/settings/tool-env.js';
 import { envRefsByTool } from '../packages/server/dist/settings/tools.js';
 import { ToolsStore } from '../packages/server/dist/tools-store.js';
@@ -166,11 +171,31 @@ test('PUT：写入后立刻进 env() 视图，工具因此变为可用', async (
       Root.setToolEnvView(undefined);
     }
 
-    // 3) 回读是掩码，不是明文
+    // 3) 没设登录凭据（门关着）：回读是掩码，不是明文
     assert.equal(body.vars[0].configured, true);
     assert.equal(body.vars[0].source, 'store');
     assert.match(body.vars[0].masked, /^••••/);
+    assert.equal(body.vars[0].value, null, '门关着时不回明文');
     assert.ok(!res.state.body.includes('token-abc123'), '响应正文里出现了明文');
+  });
+});
+
+test('设了登录凭据后变量回显明文，且不带掩码', async () => {
+  await withHarness(async (dir) => {
+    const store = createToolEnvStore({ file: join(dir, 'settings.db') });
+    const options = {
+      store,
+      toolEnv: {
+        store,
+        refs: () => envRefsByTool(kYaml),
+        revealValues: () => true,
+      },
+    };
+    const { res, body } = await call('PUT', options, { set: { SENSOR_TOKEN: 'token-abc123' } });
+
+    assert.equal(res.state.status, 200, JSON.stringify(body));
+    assert.equal(body.vars[0].value, 'token-abc123', '门开着时回明文供页面预填核对');
+    assert.equal(body.vars[0].masked, undefined, '回显时不带掩码');
   });
 });
 
@@ -224,19 +249,19 @@ test('取值不出现在工具清单与 /tools 的响应内容里', async () => 
     const options = makeOptions(dir);
     await call('PUT', options, { set: { SENSOR_TOKEN: 'secret-token-9f8e' } });
 
-    const file = join(dir, 'tools.yaml');
-    const store = new ToolsStore({ file, seedContent: kYaml, debounceMs: 10 });
-    try {
-      // `/tools` 回来的东西就是这几样拼起来的：原文 + 每个工具的状态
-      const payload = JSON.stringify({
-        content: store.describe().content,
-        tools: Root.describeToolStates({}),
-      });
-      assert.ok(!payload.includes('secret-token-9f8e'), '取值必须是另一个存储，不进清单');
-      assert.match(payload, /SENSOR_TOKEN/, '声明里只有变量名引用，这是对的');
-    } finally {
-      store.stopWatching();
-    }
+    const store = new ToolsStore({
+      db: openSettingsDb({ file: settingsDbPathIn(dir) }),
+      seedContent: kYaml,
+    });
+    store.write(kYaml);
+    // `/tools` 回来的东西就是这几样拼起来的：原文 + 每个工具的状态
+    const payload = JSON.stringify({
+      content: store.describe().content,
+      tools: Root.describeToolStates({}),
+    });
+    assert.ok(!payload.includes('secret-token-9f8e'), '取值必须是另一个存储，不进清单');
+    assert.match(payload, /SENSOR_TOKEN/, '声明里只有变量名引用，这是对的');
+    closeSettingsDb(settingsDbPathIn(dir));
   });
 });
 

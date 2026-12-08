@@ -151,11 +151,12 @@ test('生效时机：basePath 与 apiToken 是立即生效但有打断，不是�
   assert.ok(apiToken?.interrupt?.includes('登录'), 'apiToken 必须说明已登录浏览器会被退回');
 });
 
-test('生效时机：只有进程启动期只读一次的三项是需重启，且都不允许在页面改', () => {
-  const restart = kSettingFields.filter((field) => field.level === 'restart').map((f) => f.path);
-  // port 由容器与 Ingress 决定；memory.dir 热改会让记忆与请求记录分裂成两个库；
-  // tools.file 只在 ToolsStore 构造时读一次（`index.ts` 的 `new ToolsStore({file})`）
-  assert.deepEqual(restart.sort(), ['memory.dir', 'port', 'tools.file']);
+test('生效时机：需重启的三项不允许在页面改；要启动通道的项可改但写明代价', () => {
+  const restart = kSettingFields
+    .filter((field) => field.level === 'restart' && !field.needsChannelRestart)
+    .map((f) => f.path);
+  // port 由容器与 Ingress 决定；memory.dir 热改会让记忆与请求记录分裂成两个库
+  assert.deepEqual(restart.sort(), ['memory.dir', 'port']);
 
   for (const path of restart) {
     const field = findSetting(path);
@@ -165,6 +166,24 @@ test('生效时机：只有进程启动期只读一次的三项是需重启，�
 
   // memory.dir 的理由要能解释「为什么不能热改」：两个库会分裂
   assert.ok(findSetting('memory.dir')?.reason?.includes('两个不同的库'));
+
+  /**
+   * 「要启动通道」是第四种时机：不需要重启进程，但保存本身也不生效。
+   * 它必须可编辑（账号与音箱名称正是要搬进页面的东西），并由页面在标签旁给出
+   * (i) 提示（`needsChannelRestart` → `tipIcon`）——否则用户保存完发现不生效，
+   * 只会以为页面坏了。文案只在一处（页面），schema 只负责标出这一档。
+   */
+  const channel = kAllSettingFields.filter((field) => field.needsChannelRestart);
+  assert.deepEqual(channel.map((field) => field.path).sort(), [
+    'MI_PASSWORD',
+    'MI_PASS_TOKEN',
+    'MI_USER_ID',
+    'mi.did',
+  ]);
+  for (const field of channel) {
+    assert.equal(field.editable, true, `${field.path} 要能在这里配，否则入口不存在`);
+    assert.equal(field.needsChannelRestart, true, `${field.path} 要标出「点启动通道才生效」`);
+  }
 });
 
 test('不可编辑的项都写了原因；可编辑的项都没有残留原因', () => {
@@ -177,26 +196,41 @@ test('不可编辑的项都写了原因；可编辑的项都没有残留原因',
   }
 });
 
-test('小米账号凭据只显示配没配：类型是 credential，且不回掩码', () => {
-  const credentials = kAllSettingFields.filter((field) => field.type === 'credential');
+test('小米账号凭据可在页面填，门开着时回显，并要点启动通道', () => {
+  const miFields = kAllSettingFields.filter((field) => field.env?.startsWith('MI_'));
   assert.deepEqual(
-    credentials.map((field) => field.env).sort(),
+    miFields.map((field) => field.env).sort(),
     ['MI_DID', 'MI_PASSWORD', 'MI_PASS_TOKEN', 'MI_USER_ID'],
   );
-  for (const field of credentials) {
-    assert.equal(field.storage, 'env');
-    assert.equal(field.editable, false);
-    // 理由要能回答「为什么它不归页面」：账号凭据是部署时的登录态
-    assert.ok(field.reason && field.reason.length > 10, `${field.path} 缺少不可编辑的原因`);
-    // 来源说明里必须点明「只从环境变量读」，否则用户会去页面里找输入框
-    assert.ok(field.desc?.includes('环境变量'), `${field.path} 的说明要写明只从环境变量读`);
+  for (const field of miFields) {
+    // 可写：账号与音箱名称正是要搬进页面的东西
+    assert.equal(field.editable, true);
+    // 但保存不自动生效：写明要点启动通道
+    assert.equal(field.needsChannelRestart, true, `${field.path} 要标注启动通道后才生效`);
+    // 账号相关项归「音箱与设备」这一组：它们是核心模块，不该散在别处
+    assert.equal(field.group, 'speaker', `${field.path} 要归到「音箱与设备」组`);
+    // 密码/令牌仍是 secret（门关着时只回掩码）；音箱名称不是秘密，用普通字符串项
+    if (field.path === 'mi.did') {
+      assert.equal(field.type, 'string');
+      assert.equal(field.storage, 'config');
+    } else {
+      assert.equal(field.type, 'secret');
+      assert.equal(field.storage, 'store');
+    }
+  }
+});
+
+test('音箱与设备组：通道心跳与设备页开关都在这里，不再散在别的组', () => {
+  const find = (path) => kAllSettingFields.find((field) => field.path === path);
+  for (const path of ['speaker.heartbeat', 'devices.enabled', 'devices.minIntervalSeconds']) {
+    assert.equal(find(path)?.group, 'speaker', `${path} 应归「音箱与设备」`);
   }
 });
 
 test('分组顺序与分组标题齐全，且每个字段都属于已有分组', () => {
   assert.deepEqual(
     kSettingGroups.map((group) => group.id),
-    ['model', 'services', 'memory', 'records', 'prompt', 'appearance'],
+    ['model', 'speaker', 'services', 'memory', 'records', 'prompt', 'appearance'],
   );
   const ids = new Set(kSettingGroups.map((group) => group.id));
   for (const field of kAllSettingFields) {
@@ -207,19 +241,76 @@ test('分组顺序与分组标题齐全，且每个字段都属于已有分组',
   assert.deepEqual(appearance, []);
 });
 
-test('密钥项的落点分两类：可改的进库、账号凭据只认环境变量', () => {
+test('密钥项一律落设置库；小米凭据也进库（环境变量仍优先）', () => {
   const secretFields = kAllSettingFields.filter((field) => field.type === 'secret');
   assert.ok(secretFields.length >= 4, '可改写的密钥项应当有模型、地址、Exa、高德、登录凭据');
   for (const field of secretFields) {
-    // 密钥明文不进 app.yaml：它会被挂成 ConfigMap，谁都能看
+    // 密钥明文不进任何随镜像或 ConfigMap 公开的载体
     assert.equal(field.storage, 'store', `${field.path} 是密钥，落点应当是设置库`);
     // 环境变量是逃生口：库坏了、页面进不去时仍能靠它把服务拉起来
     assert.ok(field.env, `${field.path} 必须能经环境变量给出（逃生口）`);
   }
 
-  // 账号凭据刻意不进库：它是部署时的登录态，与 API Key 的语义不同（design Non-Goals）
+  // 小米账号三件套改为可写：它不再有「只能部署时给出」的理由，接手的是显式启动通道
+  const miSecrets = secretFields.filter((field) => field.env?.startsWith('MI_'));
+  assert.deepEqual(miSecrets.map((field) => field.path).sort(), [
+    'MI_PASSWORD',
+    'MI_PASS_TOKEN',
+    'MI_USER_ID',
+  ]);
+  for (const field of miSecrets) {
+    assert.equal(field.needsChannelRestart, true, `${field.path} 要标注「点启动通道后生效」`);
+  }
+  // 已经没有只读的 credential 项：那个类型留给「确实不给页面」的凭据，
+  // 目前一条都没有——有的话必须写明原因。
   const credentials = kAllSettingFields.filter((field) => field.type === 'credential');
   for (const field of credentials) {
-    assert.equal(field.storage, 'env', `${field.path} 是账号凭据，不能进设置库`);
+    assert.equal(field.editable, false, `${field.path} 必须是只读项`);
+    assert.ok(field.reason, `${field.path} 只读就要写出原因`);
+  }
+});
+
+/* ---------- 工具归属（tasks 3.1） ---------- */
+
+test('每个字段的 tools 归属都指向真实存在的工具：写错就是永远空着的面板', async () => {
+  const { kToolImplementations } = await import('../packages/openai/dist/tools/registry.js');
+  const names = new Set(kToolImplementations.map((tool) => tool.name));
+
+  const owned = kAllSettingFields.filter((field) => field.tools !== undefined);
+  assert.ok(owned.length > 0, '至少应有一批字段登记了工具归属');
+
+  for (const field of owned) {
+    assert.ok(Array.isArray(field.tools), `${field.path} 的 tools 应为数组`);
+    assert.ok(field.tools.length > 0, `${field.path} 的 tools 不该为空数组——平台项就别写这一项`);
+    for (const name of field.tools) {
+      assert.ok(
+        names.has(name),
+        `${field.path} 归属的工具「${name}」不存在，工具页永远不会有这个面板`,
+      );
+    }
+  }
+});
+
+test('工具归属的覆盖范围：联网/高德/行情/设备都登记了，平台项不登记', () => {
+  const amap = kAllSettingFields.filter((field) => field.path.startsWith('openai.amap.'));
+  assert.ok(amap.length > 0);
+  for (const field of amap) {
+    assert.deepEqual(
+      field.tools,
+      ['search_places', 'search_weather', 'search_route'],
+      `${field.path} 三条高德工具共用同一个值`,
+    );
+  }
+  for (const prefix of ['openai.webSearch.', 'openai.market.', 'openai.homeDevice.']) {
+    const fields = kAllSettingFields.filter((field) => field.path.startsWith(prefix));
+    assert.ok(fields.length > 0);
+    for (const field of fields) {
+      assert.ok(field.tools && field.tools.length > 0, `${field.path} 应登记工具归属`);
+    }
+  }
+
+  // 平台项不登记：端口、前缀、登录凭据、小米账号、词表
+  for (const path of ['port', 'basePath', 'apiToken', 'mi.did', 'log.level']) {
+    assert.equal(findSetting(path).tools, undefined, `${path} 是平台项，不该出现在工具面板`);
   }
 });

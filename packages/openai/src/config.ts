@@ -5,12 +5,6 @@ import type { ChatCompletionCreateParamsBase } from 'openai/resources/chat/compl
 
 export type OpenAIConfig = DeepPartial<{
   /**
-   * 是否启用代理
-   *
-   * 默认：false
-   */
-  enableProxy: boolean;
-  /**
    * 你的大模型服务提供商的接口地址
    *
    * 支持兼容 OpenAI 接口的大模型服务，比如：DeepSeek V3 等
@@ -207,7 +201,6 @@ export type OpenAIConfig = DeepPartial<{
 }>;
 
 export const kDefaultOpenAIConfig: OpenAIConfig = {
-  enableProxy: false,
   baseURL: 'https://api.openai.com/v1',
   model: 'gpt-4o-mini',
   apiKey: 'sk-1234567890',

@@ -35,6 +35,13 @@ export interface SessionsRouteOptions {
   enabled: boolean;
   /** 取会话查询器；`enabled` 为 false 时不调用 */
   sessions: () => Sessions;
+  /**
+   * 生效的静默阈值（秒），随列表一起回报。
+   *
+   * 页面的空态说明要写「超过多久算分段」，这个数来自 `memory.distill.silenceSeconds`
+   * 且可热改——在页面里写死一个「默认 60 秒」会在改过设置后变成假话。
+   */
+  silenceSeconds: number;
 }
 
 /**
@@ -80,7 +87,7 @@ export function handleSessions(
       json(res, 200, { ok: true, disabled: true, reason: result.reason });
       return true;
     }
-    json(res, 200, { ok: true, ...result });
+    json(res, 200, { ok: true, ...result, silenceSeconds: options.silenceSeconds });
     return true;
   }
 

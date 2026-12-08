@@ -32,7 +32,14 @@
  */
 import type { AppSettings } from '../config.js';
 
-export type SettingGroup = 'model' | 'services' | 'memory' | 'records' | 'prompt' | 'appearance';
+export type SettingGroup =
+  | 'model'
+  | 'speaker'
+  | 'services'
+  | 'memory'
+  | 'records'
+  | 'prompt'
+  | 'appearance';
 
 /** 生效时机三档；顺序即严重程度，便于前端按档位排版 */
 export type EffectiveLevel = 'instant' | 'instant-interrupts' | 'restart';
@@ -49,7 +56,7 @@ export type SettingType =
   | 'stringArray'
   /** 词表：页面上是一组可增删的条目，语义见 `wordlists.*` 的字段说明 */
   | 'wordlist'
-  /** 密钥：页面只回掩码 */
+  /** 密钥：没设登录凭据时只回掩码；设了则回明文供页面预填核对 */
   | 'secret'
   /** 只从环境变量来的凭据：只回「配没配」，连掩码都不回 */
   | 'credential';
@@ -86,12 +93,51 @@ export interface SettingField {
   /** `instant-interrupts` 必须写清后果 */
   interrupt?: string;
   options?: string[];
+  /**
+   * 枚举项的中文显示名：`options` 是存进库里的值（稳定、可被环境变量书写），
+   * 页面显示这一份。不写就用原值——像 `text` / `json` 这种本身就够清楚。
+   */
+  optionLabels?: Record<string, string>;
   min?: number;
   max?: number;
   /** 数值项的单位，页面直接跟在输入框后面 */
   unit?: string;
   /** 该值有硬上限时说明它是多少（例如请求记录条数） */
   cappedBy?: number;
+  /**
+   * 这一项保存后还需要点「启动通道」才生效（小米账号凭据）。
+   *
+   * 与 `level: 'restart'` 的区别：`restart` 指「进程重启」，而这一项**不需要**重启
+   * 进程——只要用户按下启动/重启通道。混成同一档会让文案说成「要重启服务」，
+   * 而用户其实点一下就够。
+   */
+  needsChannelRestart?: boolean;
+  /**
+   * 这一项存在密钥表里，但**不是秘密、无条件回显当前值**。
+   *
+   * 只有 `openai.baseURL` 用：它会写进 `secrets` 表，只是因为解析链（环境变量 >
+   * 库内值）和 Key 共用一套，而不是因为它需要保密。
+   *
+   * 与「设了登录凭据就回明文」（`echoSecrets`）的区别：那一档的前提是登录者通过了
+   * 鉴权；这一项连没人登录时也要回显，因为地址本身不是凭据，而它写错的后果恰恰是
+   * 「对话被发往别的服务器」，用户必须能核对。
+   *
+   * 置真的效果：`value` 照常回显、输入框预填当前值、不显示掩码；写入路径与鉴权门
+   * 不变（仍走密钥表、仍受 `API_TOKEN` 那道门保护）。
+   */
+  revealValue?: boolean;
+  /**
+   * 这一项属于哪些工具（工具清单里的 `name`）。
+   *
+   * 不填 = 平台项（端口、前缀、登录凭据、小米账号、词表），留在设置页；填了则由
+   * 工具页按「工具 → 展开面板」渲染，设置页的 `services` 组跳过它。共用字段
+   * （`openai.amap.*` 同时属于三条高德工具）自然在多个面板出现，面板据此补一句
+   * 「与 X、Y 共用同一个值」。
+   *
+   * 名字必须存在于内置清单里，否则面板永远不出现——`tests/settings-schema.test.mjs`
+   * 逐项核对，防止写错变成静默的空面板。
+   */
+  tools?: string[];
 }
 
 /**
@@ -101,20 +147,24 @@ export interface SettingField {
  * `app.yaml`。它列在这里是为了让「分组顺序」只有一处定义——页面按这个顺序渲染，
  * 外观卡片自己填进去即可。
  */
-export const kSettingGroups: Array<{ id: SettingGroup; title: string; desc: string }> = [
-  { id: 'model', title: '大模型', desc: '模型地址、密钥与请求开销' },
-  { id: 'services', title: '联网与外部服务', desc: '联网搜索、高德、行情、设备与访问控制' },
-  { id: 'memory', title: '记忆', desc: '工作记忆、情节检索、长期事实与蒸馏' },
-  { id: 'records', title: '记录与缓存', desc: '请求记录、工具调用记录、日志与缓存' },
-  { id: 'prompt', title: '提示词与地区', desc: '系统提示词、地区与唤醒词' },
-  { id: 'appearance', title: '外观', desc: '浅色 / 深色 / 跟随系统' },
+export const kSettingGroups: Array<{ id: SettingGroup; title: string }> = [
+  // 不写 groups 的 desc：它只能把下面一屏字段的标签再念一遍（「模型地址、密钥与请求开销」），
+  // 而字段就在同一张卡里。留一句只在特定状态下才成立的话才有价值，那种话归字段自己。
+  { id: 'model', title: '大模型' },
+  { id: 'speaker', title: '音箱与设备' },
+  { id: 'services', title: '联网与外部服务' },
+  { id: 'memory', title: '记忆' },
+  { id: 'records', title: '记录与缓存' },
+  { id: 'prompt', title: '提示词与地区' },
+  { id: 'appearance', title: '外观' },
 ];
 
-/** 小米账号相关的变量：只从环境变量读，页面只显示「配没配」 */
-const kCredentialEnv = ['MI_USER_ID', 'MI_PASSWORD', 'MI_PASS_TOKEN', 'MI_DID'] as const;
+/** 小米账号相关的变量：可在页面填写，保存后要点启动通道才生效 */
+const kCredentialEnv = ['MI_USER_ID', 'MI_PASSWORD', 'MI_PASS_TOKEN'] as const;
 
 const kInterruptBasePath = '改完立即生效，但当前地址当场失效：请用新地址重新打开页面。';
-const kInterruptApiToken = '改完立即生效，但所有已登录的浏览器会立刻被退回登录页。';
+const kInterruptApiToken =
+  '改完立即生效，但除当前这个浏览器外，其它已登录的浏览器会立刻被退回登录页。';
 
 /** 字段清单。顺序即页面内同一分组里的展示顺序。 */
 export const kSettingFields: SettingField[] = [
@@ -123,12 +173,14 @@ export const kSettingFields: SettingField[] = [
     path: 'openai.baseURL',
     group: 'model',
     label: '模型请求地址',
-    desc: '以 /v1 结尾，不含 /chat/completions。换成别的主机等于把对话发往对方服务器。',
+    desc: '以 /v1 结尾，不含 /chat/completions。',
     type: 'secret',
     level: 'instant',
     editable: true,
     storage: 'store',
     env: 'OPENAI_BASE_URL',
+    // 地址不是秘密：存密钥表只因与 Key 共用解析链，页面必须能看清现在连的是哪台
+    revealValue: true,
   },
   {
     path: 'openai.apiKey',
@@ -145,23 +197,30 @@ export const kSettingFields: SettingField[] = [
     path: 'openai.model',
     group: 'model',
     label: '模型名',
-    desc: '例如 deepseek-chat。留空会让对话不可用。',
     type: 'string',
     level: 'instant',
     editable: true,
     storage: 'config',
     env: 'OPENAI_MODEL',
   },
+  /**
+   * 蒸馏用的模型与前三个"模型"项共用同一台主机与同一个 Key，只是换一个更便宜的
+   * 模型名。所以它归在「大模型」组里紧挨着「模型名」，不留在「记忆」组：那边看
+   * 不到请求地址与 Key，单看一个模型名会让人以为还要另配一套连接。
+   *
+   * 默认 `deepseek-chat`（蒸馏只把一段对话压成 JSON，小模型足够，见 config.ts）；
+   * 想跟主模型走就把值清空——空值表示"沿用「模型名」"。
+   */
   {
-    path: 'openai.enableProxy',
+    path: 'memory.distill.model',
     group: 'model',
-    label: '走 HTTP 代理',
-    desc: '只有设了 HTTP_PROXY 时才需要打开。',
-    type: 'boolean',
+    label: '蒸馏用模型',
+    desc: '记忆蒸馏专用；默认 deepseek-chat，清空则沿用上面的「模型名」。',
+    type: 'string',
     level: 'instant',
     editable: true,
     storage: 'config',
-    env: 'OPENAI_ENABLE_PROXY',
+    env: 'MEMORY_DISTILL_MODEL',
   },
   {
     path: 'openai.timeoutMs',
@@ -205,7 +264,6 @@ export const kSettingFields: SettingField[] = [
     path: 'stream.playback',
     group: 'model',
     label: '边生成边播报',
-    desc: '关闭后等整段回答生成完再一次性播报，与旧版本一致。',
     type: 'boolean',
     level: 'instant',
     editable: true,
@@ -227,7 +285,7 @@ export const kSettingFields: SettingField[] = [
   },
   {
     path: 'speaker.heartbeat',
-    group: 'model',
+    group: 'speaker',
     label: '音箱通道心跳',
     type: 'number',
     level: 'instant',
@@ -261,6 +319,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'WEB_SEARCH_ENABLED',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.strategy',
@@ -273,6 +332,7 @@ export const kSettingFields: SettingField[] = [
     storage: 'config',
     env: 'WEB_SEARCH_STRATEGY',
     options: ['auto', 'hybrid', 'rule', 'tools'],
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.provider',
@@ -285,6 +345,7 @@ export const kSettingFields: SettingField[] = [
     storage: 'config',
     env: 'WEB_SEARCH_PROVIDER',
     options: ['exa', 'local', 'responses'],
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.notice',
@@ -296,6 +357,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'WEB_SEARCH_NOTICE',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.exa.apiKey',
@@ -306,6 +368,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'store',
     env: 'EXA_API_KEY',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.exa.limit',
@@ -318,6 +381,7 @@ export const kSettingFields: SettingField[] = [
     env: 'EXA_LIMIT',
     min: 1,
     unit: '条',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.exa.timeout',
@@ -331,6 +395,7 @@ export const kSettingFields: SettingField[] = [
     env: 'EXA_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.exa.maxSnippetLength',
@@ -344,16 +409,17 @@ export const kSettingFields: SettingField[] = [
     env: 'EXA_MAX_CHARS',
     min: 1,
     unit: '字',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.localSearch.endpoint',
     group: 'services',
     label: '本地搜索地址',
-    desc: 'local 方式抓取的搜索页地址。',
     type: 'string',
     level: 'instant',
     editable: true,
     storage: 'config',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.localSearch.limit',
@@ -366,6 +432,7 @@ export const kSettingFields: SettingField[] = [
     env: 'WEB_SEARCH_LIMIT',
     min: 1,
     unit: '条',
+    tools: ['web_search'],
   },
   {
     path: 'openai.webSearch.localSearch.timeout',
@@ -379,17 +446,19 @@ export const kSettingFields: SettingField[] = [
     env: 'WEB_SEARCH_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['web_search'],
   },
   {
     path: 'openai.amap.enabled',
     group: 'services',
     label: '高德地点搜索',
-    desc: 'search_place / search_weather 用；与联网搜索开关互不影响。',
+    desc: 'search_places / search_route / search_weather 用；与联网搜索开关互不影响。',
     type: 'boolean',
     level: 'instant',
     editable: true,
     storage: 'config',
     env: 'AMAP_ENABLED',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.apiKey',
@@ -400,6 +469,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'store',
     env: 'AMAP_API_KEY',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.deviceLocation',
@@ -411,6 +481,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'AMAP_DEVICE_LOCATION',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.timeout',
@@ -424,6 +495,7 @@ export const kSettingFields: SettingField[] = [
     env: 'AMAP_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.maxResults',
@@ -436,6 +508,7 @@ export const kSettingFields: SettingField[] = [
     env: 'AMAP_MAX_RESULTS',
     min: 1,
     unit: '条',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.radius',
@@ -448,6 +521,7 @@ export const kSettingFields: SettingField[] = [
     env: 'AMAP_RADIUS',
     min: 1,
     unit: '米',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.notice',
@@ -459,17 +533,18 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'AMAP_NOTICE',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.amap.weatherNotice',
     group: 'services',
     label: '查天气前的提示语',
-    desc: '默认留空：天气接口很快，反复播报比静默更烦。',
     type: 'string',
     level: 'instant',
     editable: true,
     storage: 'config',
     env: 'AMAP_WEATHER_NOTICE',
+    tools: ['search_places', 'search_weather', 'search_route'],
   },
   {
     path: 'openai.market.enabled',
@@ -481,6 +556,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'MARKET_ENABLED',
+    tools: ['search_quote'],
   },
   {
     path: 'openai.market.quoteEndpoint',
@@ -491,6 +567,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'MARKET_QUOTE_ENDPOINT',
+    tools: ['search_quote'],
   },
   {
     path: 'openai.market.suggestEndpoint',
@@ -501,6 +578,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'MARKET_SUGGEST_ENDPOINT',
+    tools: ['search_quote'],
   },
   {
     path: 'openai.market.referer',
@@ -512,6 +590,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'MARKET_REFERER',
+    tools: ['search_quote'],
   },
   {
     path: 'openai.market.timeout',
@@ -525,6 +604,7 @@ export const kSettingFields: SettingField[] = [
     env: 'MARKET_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['search_quote'],
   },
   {
     path: 'openai.homeDevice.enabled',
@@ -536,6 +616,7 @@ export const kSettingFields: SettingField[] = [
     editable: true,
     storage: 'config',
     env: 'HOME_DEVICE_ENABLED',
+    tools: ['home_device'],
   },
   {
     path: 'openai.homeDevice.maxDevices',
@@ -548,6 +629,7 @@ export const kSettingFields: SettingField[] = [
     env: 'HOME_DEVICE_MAX_DEVICES',
     min: 1,
     unit: '台',
+    tools: ['home_device'],
   },
   {
     path: 'openai.homeDevice.queryTimeout',
@@ -562,6 +644,7 @@ export const kSettingFields: SettingField[] = [
     env: 'HOME_DEVICE_QUERY_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['home_device'],
   },
   {
     path: 'openai.homeDevice.specTimeout',
@@ -575,6 +658,7 @@ export const kSettingFields: SettingField[] = [
     env: 'HOME_DEVICE_SPEC_TIMEOUT_MS',
     min: 1,
     unit: '毫秒',
+    tools: ['home_device'],
   },
   {
     path: 'port',
@@ -584,7 +668,7 @@ export const kSettingFields: SettingField[] = [
     type: 'number',
     level: 'restart',
     editable: false,
-    reason: '端口由容器与对外地址共同决定，改它要重建 Pod 并同步对外地址，不能在页面里改。',
+    reason: '端口由容器与对外地址共同决定，改它要重建 Pod 并同步对外地址。',
     storage: 'config',
     env: 'PORT',
     min: 1,
@@ -602,10 +686,23 @@ export const kSettingFields: SettingField[] = [
     interrupt: kInterruptBasePath,
   },
   {
+    path: 'authCookieDays',
+    configPath: 'server.authCookieDays',
+    group: 'services',
+    label: '登录有效期',
+    type: 'number',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+    env: 'AUTH_COOKIE_DAYS',
+    min: 1,
+    unit: '天',
+  },
+  {
     path: 'apiToken',
     group: 'services',
-    label: '控制台登录凭据',
-    desc: '留空表示不鉴权——此时密钥与模型地址不允许改写。',
+    label: '控制台登录密码',
+    desc: '至少 8 个字符。',
     type: 'secret',
     level: 'instant-interrupts',
     editable: true,
@@ -641,8 +738,8 @@ export const kSettingFields: SettingField[] = [
   {
     path: 'memory.ttlSeconds',
     group: 'memory',
-    label: '恢复时的静默窗口',
-    desc: '超过这个时长的历史在恢复时丢弃。',
+    label: '重启后接回的静默窗口',
+    desc: '重启时只把这么久以内的历史接回上下文；不影响历史保留多久。',
     type: 'number',
     level: 'instant',
     editable: true,
@@ -650,6 +747,28 @@ export const kSettingFields: SettingField[] = [
     env: 'MEMORY_TTL_SECONDS',
     min: 1,
     unit: '秒',
+  },
+  {
+    path: 'memory.historyRetention',
+    group: 'memory',
+    label: '历史对话保留',
+    desc: '会话页可见范围与情节召回共用这个期限；选「永久」时不按时间删，只受条数上限约束。',
+    type: 'enum',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+    env: 'MEMORY_HISTORY_RETENTION_DAYS',
+    options: ['7d', '30d', '60d', '90d', '180d', '365d', '730d', 'forever'],
+    optionLabels: {
+      '7d': '7 天',
+      '30d': '30 天',
+      '60d': '60 天',
+      '90d': '90 天',
+      '180d': '180 天',
+      '365d': '1 年',
+      '730d': '2 年',
+      forever: '永久',
+    },
   },
   {
     path: 'memory.maxTurns',
@@ -668,24 +787,12 @@ export const kSettingFields: SettingField[] = [
     path: 'memory.episode.enabled',
     group: 'memory',
     label: '情节检索',
-    desc: '隔天问「上次说的那家店」时把更早的对话召回进提示词。',
+    desc: '隔天问「上次说的那家店」时把更早的对话召回进提示词；保留期跟随「历史对话保留」。',
     type: 'boolean',
     level: 'instant',
     editable: true,
     storage: 'config',
     env: 'MEMORY_EPISODE_ENABLED',
-  },
-  {
-    path: 'memory.episode.days',
-    group: 'memory',
-    label: '情节保留天数',
-    type: 'number',
-    level: 'instant',
-    editable: true,
-    storage: 'config',
-    env: 'MEMORY_EPISODE_DAYS',
-    min: 1,
-    unit: '天',
   },
   {
     path: 'memory.episode.maxEntries',
@@ -715,7 +822,6 @@ export const kSettingFields: SettingField[] = [
     path: 'memory.facts.enabled',
     group: 'memory',
     label: '长期事实',
-    desc: '用户说过的、值得跨对话记住的属性与偏好。',
     type: 'boolean',
     level: 'instant',
     editable: true,
@@ -787,7 +893,6 @@ export const kSettingFields: SettingField[] = [
     path: 'memory.distill.silenceSeconds',
     group: 'memory',
     label: '蒸馏静默阈值',
-    desc: '静默多久算「这一段结束了」。',
     type: 'number',
     level: 'instant',
     editable: true,
@@ -833,17 +938,6 @@ export const kSettingFields: SettingField[] = [
     min: 0,
     max: 1,
   },
-  {
-    path: 'memory.distill.model',
-    group: 'memory',
-    label: '蒸馏用模型',
-    desc: '留空沿用模型名。',
-    type: 'string',
-    level: 'instant',
-    editable: true,
-    storage: 'config',
-    env: 'MEMORY_DISTILL_MODEL',
-  },
 
   // ── 记录与缓存 ────────────────────────────────────────────────────────────
   {
@@ -863,7 +957,6 @@ export const kSettingFields: SettingField[] = [
     configPath: 'requests.records.maxRows',
     group: 'records',
     label: '请求记录保留条数',
-    desc: '有硬上限：请求记录每次提问写一行，不封顶会把持久卷写满。',
     type: 'number',
     level: 'instant',
     editable: true,
@@ -872,6 +965,47 @@ export const kSettingFields: SettingField[] = [
     min: 1,
     cappedBy: 5000,
     unit: '条',
+  },
+  {
+    path: 'requests.context.enabled',
+    configPath: 'requests.context.enabled',
+    group: 'records',
+    label: '请求上下文',
+    desc: '记下每次提问逐字发给模型的提示词、工具入参与结果。关掉后只剩摘要。',
+    type: 'boolean',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+    env: 'REQUESTS_CONTEXT_ENABLED',
+  },
+  {
+    path: 'requests.context.maxTraces',
+    configPath: 'requests.context.maxTraces',
+    group: 'records',
+    label: '上下文保留次数',
+    type: 'number',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+    env: 'REQUESTS_CONTEXT_MAX_TRACES',
+    min: 1,
+    cappedBy: 200,
+    unit: '次',
+  },
+  {
+    path: 'requests.context.maxChars',
+    configPath: 'requests.context.maxChars',
+    group: 'records',
+    label: '单段上下文上限',
+    desc: '一段提示词最多留多少字；超出保头保尾，标记已截断。',
+    type: 'number',
+    level: 'instant',
+    editable: true,
+    storage: 'config',
+    env: 'REQUESTS_CONTEXT_MAX_CHARS',
+    min: 100,
+    cappedBy: 100000,
+    unit: '字',
   },
   {
     path: 'tools.records.enabled',
@@ -896,20 +1030,8 @@ export const kSettingFields: SettingField[] = [
     unit: '条',
   },
   {
-    path: 'tools.file',
-    group: 'records',
-    label: '工具清单文件',
-    type: 'string',
-    level: 'restart',
-    editable: false,
-    reason:
-      '清单文件路径由部署决定（TOOLS_FILE 指向的文件按只读处理）。改它只会让服务找不到既有清单，请在工具页里改清单内容。',
-    storage: 'config',
-    env: 'TOOLS_FILE',
-  },
-  {
     path: 'devices.enabled',
-    group: 'records',
+    group: 'speaker',
     label: '控制台设备页',
     desc: '默认关闭：读属性是向米家发真实 RPC，有频率限制。',
     type: 'boolean',
@@ -920,7 +1042,7 @@ export const kSettingFields: SettingField[] = [
   },
   {
     path: 'devices.minIntervalSeconds',
-    group: 'records',
+    group: 'speaker',
     label: '设备读数最短间隔',
     type: 'number',
     level: 'instant',
@@ -987,12 +1109,25 @@ export const kSettingFields: SettingField[] = [
     env: 'LOG_LLM_DUMP',
   },
 
+  // ── 小米账号与音箱 ────────────────────────────────────────────────────────
+  {
+    path: 'mi.did',
+    group: 'speaker',
+    label: '音箱名称（MI_DID）',
+    type: 'string',
+    level: 'restart',
+    editable: true,
+    storage: 'config',
+    env: 'MI_DID',
+    needsChannelRestart: true,
+  },
+
   // ── 提示词与地区 ──────────────────────────────────────────────────────────
   {
     path: 'profile.location',
     group: 'prompt',
     label: '所在地区',
-    desc: '同时影响提示词与本地型搜索词；不改的话「今天天气」会搜回随机城市。',
+    desc: '同时影响提示词与本地型搜索词。',
     type: 'string',
     level: 'instant',
     editable: true,
@@ -1012,7 +1147,6 @@ export const kSettingFields: SettingField[] = [
     path: 'callAIKeywords',
     group: 'prompt',
     label: '唤醒词',
-    desc: '逗号分隔；命中就交给大模型接管。',
     type: 'stringArray',
     level: 'instant',
     editable: true,
@@ -1073,30 +1207,28 @@ export const kSettingFields: SettingField[] = [
 ];
 
 /**
- * 小米账号凭据：只从环境变量读，页面只显示「配没配」。
+ * 小米账号凭据：可在页面填写，保存后需要点「启动通道」才生效。
  *
- * 单独拼出来而不是写进上面的数组，是为了让「页面能改的项」与「只读的项」在代码里
- * 也分得开：3.1 的反射式测试要断言的是「`AppSettings` 里所有非只读项都被登记」，
- * 这些项根本不在 `AppSettings` 里。
+ * 为什么不再是 `storage: 'env'` 的只读项：账号密码本身没有「只能部署时给出」的理由，
+ * 拦着它的是通道的形态——轮询循环一次性启动，换账号要停旧循环再起新循环。这件事已经
+ * 由显式「启动通道」承担，凭据自然可以进设置库（与模型 Key 同一张表、同一套掩码规则，
+ * 环境变量仍优先）。
+ *
+ * 音箱名称 `MI_DID` 是普通配置项（`AppSettings.mi.did`），不在这张表里：它不是秘密，
+ * 记忆作用域、设备页、工具页都要用到它。
  */
 export const kCredentialFields: SettingField[] = kCredentialEnv.map((name) => ({
   path: name,
-  group: 'services',
-  label:
-    name === 'MI_USER_ID'
-      ? '小米账号'
-      : name === 'MI_PASSWORD'
-        ? '小米密码'
-        : name === 'MI_PASS_TOKEN'
-          ? '小米登录令牌'
-          : '音箱名称（MI_DID）',
-  desc: '只从环境变量读取：登录态与设备绑定，且首次启动就要用。',
-  type: 'credential',
+  group: 'speaker',
+  label: name === 'MI_USER_ID' ? '小米账号' : name === 'MI_PASSWORD' ? '小米密码' : '小米登录令牌',
+  type: 'secret',
   level: 'restart',
-  editable: false,
-  reason: '账号凭据不走页面：它属于部署时的登录态，改它要重启并重新登录米家。',
-  storage: 'env',
+  editable: true,
+  storage: 'store',
   env: name,
+  // 保存只改「下次启动用的值」，不会自动重建通道——换账号会中断当前对话，
+  // 必须是用户按下「启动通道」才发生。
+  needsChannelRestart: true,
 }));
 
 /** 页面要展示的全部字段（含只读与不可编辑项） */

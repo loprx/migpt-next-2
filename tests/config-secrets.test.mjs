@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
   createConfig,
+  describeMissing,
   describeSecretSources,
   describeSecrets,
   loadAppSettings,
@@ -23,7 +24,7 @@ import {
  * 这一组测试盯的是「页面配了到底算不算配」：
  *
  * - 只在密钥库里设值时，`loadAppSettings` / `createConfig` / `missingEnv` 都要认；
- * - 两边都有时环境变量赢（它是逃生口）；
+ * - 两边都有时环境变量赢（它是逃生口）——**登录密码例外**，页面里设过的压过环境变量；
  * - `/health` 里的来源要如实标 `env` / `store` / 缺失；
  * - 任何序列化结果里都不出现明文。
  */
@@ -83,12 +84,28 @@ test('1.3 只在密钥库里设值时，apiToken 与 amap.apiKey 能被读到', 
 });
 
 test('1.3 两边都有时环境变量赢', () => {
-  withStore({ API_TOKEN: 'store-token-1234', AMAP_API_KEY: 'store-amap-5678' }, () => {
-    process.env.API_TOKEN = 'env-token-abcd';
+  withStore({ AMAP_API_KEY: 'store-amap-5678' }, () => {
     process.env.AMAP_API_KEY = 'env-amap-efgh';
     const settings = loadAppSettings();
-    assert.equal(settings.apiToken, 'env-token-abcd');
     assert.equal(settings.openai.amap.apiKey, 'env-amap-efgh');
+  });
+});
+
+/**
+ * 登录密码是唯一的反例：页面里设过之后，它就是唯一说了算的地方。
+ *
+ * 环境变量在这项上只是「升级前的初始值」。若仍让环境变量压过页面，用户改了密码
+ * 却还在用部署配置里那串旧值登录，症状与「保存没生效」一模一样。
+ */
+test('1.3 登录密码相反：页面里设过的压过环境变量', () => {
+  withStore({ API_TOKEN: 'store-token-1234' }, () => {
+    process.env.API_TOKEN = 'env-token-abcd';
+    assert.equal(loadAppSettings().apiToken, 'store-token-1234', '库里的密码优先');
+
+    // 库里清掉之后，环境变量重新作为初始值生效——老部署升级路径不变
+    const resolver = getSecretResolver();
+    resolver.remove('API_TOKEN');
+    assert.equal(loadAppSettings().apiToken, 'env-token-abcd', '没有库内值时才用环境变量');
   });
 });
 
@@ -162,11 +179,55 @@ test('1.4 missingEnv 认库内值，不再把已配置的报成缺失', () => {
       const missing = missingEnv();
       assert.ok(!missing.includes('OPENAI_API_KEY'), `不该再报缺 Key：${missing.join(',')}`);
       assert.ok(!missing.includes('OPENAI_BASE_URL'), '不该再报缺地址');
-      // 小米账号刻意不走库：它不进设置页
+      // 小米账号与音箱名称同样走解析链，未配置时照旧报缺
       assert.ok(missing.includes('MI_DID'));
       assert.ok(missing.includes('MI_USER_ID'));
     },
   );
+});
+
+test('1.4 小米凭据也能存库：createConfig 认库里的账号，不再只认环境变量', () => {
+  withStore(
+    {
+      MI_USER_ID: 'store-user',
+      MI_PASSWORD: 'store-pass',
+      OPENAI_API_KEY: 'sk-store-key-0001',
+      OPENAI_BASE_URL: 'https://store.example.com/v1',
+    },
+    () => {
+      const settings = loadAppSettings(
+        new Map([
+          ['mi.did', 'store-did'],
+          ['openai.model', 'store-model'],
+        ]),
+      );
+      // 不再设置任何 MI_* 环境变量
+      const config = createConfig(settings, { info: () => {}, warn: () => {} });
+      assert.equal(config.speaker.userId, 'store-user');
+      assert.equal(config.speaker.password, 'store-pass');
+      assert.equal(config.speaker.did, 'store-did');
+      // 补齐之后 missingEnv 不再报这几项
+      const missing = missingEnv(settings);
+      assert.deepEqual(missing, [], `不该再报缺：${missing.join(',')}`);
+    },
+  );
+});
+
+test('1.4 describeMissing 给每一项标出生效方式', () => {
+  withStore({}, () => {
+    const items = describeMissing();
+    const byName = new Map(items.map((item) => [item.name, item.fix]));
+    assert.equal(byName.get('MI_USER_ID'), 'channel');
+    assert.equal(byName.get('MI_PASSWORD'), 'channel');
+    assert.equal(byName.get('MI_DID'), 'channel');
+    assert.equal(byName.get('OPENAI_BASE_URL'), 'model');
+    assert.equal(byName.get('OPENAI_API_KEY'), 'model');
+    // 旧接口只返回名字，形状不变
+    assert.deepEqual(
+      missingEnv(),
+      items.map((item) => item.name),
+    );
+  });
 });
 
 test('1.4 来源标注：env / store / 缺失 三种都要标对', () => {
