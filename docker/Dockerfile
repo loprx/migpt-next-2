@@ -18,6 +18,9 @@ COPY packages/chat/package.json packages/chat/
 COPY packages/engine/package.json packages/engine/
 COPY packages/next/package.json packages/next/
 COPY packages/server/package.json packages/server/
+# 控制台也要有自己的 manifest，否则它不在 pnpm workspace 里：`COPY . .` 之后
+# turbo 照样会去构建 @mi-gpt/console，而它没有 node_modules，tsup 找不到 → 构建失败。
+COPY packages/console/package.json packages/console/
 
 RUN --mount=type=cache,target=/pnpm/store \
     pnpm install --frozen-lockfile --store-dir /pnpm/store
@@ -40,6 +43,12 @@ ENV NODE_ENV=production \
 WORKDIR /data
 
 COPY --from=build /out /app
+
+# 控制台静态产物（index.html + assets/）。`pnpm deploy` 只带 server 的生产依赖，
+# 静态文件不在其中，所以单独拷到 /app/console-dist —— 与 packages/server/src/console.ts
+# 的 kContainerDist 一致。缺了这一行构建照样成功，但打开 /console 只会看到
+# 「控制台尚未构建」的说明页。
+COPY --from=build /app/packages/console/dist /app/console-dist
 
 EXPOSE 3000
 
