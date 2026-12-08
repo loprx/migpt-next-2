@@ -41,5 +41,8 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/idootop/migpt-next.git"
+  },
+  "dependencies": {
+    "pino": "^10.4.0"
   }
 }

@@ -18,7 +18,11 @@
   },
   "dependencies": {
     "@mi-gpt/chat": "workspace:*",
-    "@mi-gpt/next": "workspace:*"
+    "@mi-gpt/engine": "workspace:*",
+    "@mi-gpt/next": "workspace:*",
+    "@mi-gpt/openai": "workspace:*",
+    "@mi-gpt/utils": "workspace:*",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@mi-gpt/config": "workspace:*",

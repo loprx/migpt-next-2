@@ -1,5 +1,4 @@
-import type { IMessage } from '@mi-gpt/chat';
-import type { StreamResponse } from '@mi-gpt/stream';
+import type { ChatStream, IMessage } from '@mi-gpt/chat';
 
 export interface IReply {
   /**
@@ -12,8 +11,11 @@ export interface IReply {
   url?: string;
   /**
    * 流式响应
+   *
+   * 带 `done`：生成结束时 resolve 成成功/失败（不 reject），调用方据此决定
+   * 要不要回退成整段播报（design 决策 6）。
    */
-  stream?: StreamResponse;
+  stream?: ChatStream;
   /**
    * 已经处理过用户的消息了，不再走默认的处理逻辑
    */
@@ -22,6 +24,17 @@ export interface IReply {
    * 使用默认的消息处理逻辑
    */
   default?: boolean;
+}
+
+export interface AskAIOptions {
+  stream?: boolean;
+  /**
+   * 真正发起联网搜索前的回调，用于先播报一句「我去搜一下」之类的提示语。
+   *
+   * 只在确实要搜索时触发：规则判定要搜、或模型判定要搜，都会先走这里；
+   * 不搜索的请求不会触发，因此不会出现「说要搜却没搜」的尴尬。
+   */
+  onSearchStart?: (query: string) => void | Promise<void>;
 }
 
 export interface ISpeaker {
@@ -64,5 +77,5 @@ export abstract class BaseEngine {
   abstract stop(): Promise<void>;
 
   abstract onMessage(msg: IMessage): Promise<void>;
-  abstract askAI(msg: IMessage, options?: { stream?: boolean }): Promise<IReply>;
+  abstract askAI(msg: IMessage, options?: AskAIOptions): Promise<IReply>;
 }

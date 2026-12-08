@@ -1,4 +1,5 @@
 import { clamp } from '@mi-gpt/utils';
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonDecode, jsonEncode } from '@mi-gpt/utils/parse';
 import { encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
@@ -8,6 +9,8 @@ import { updateMiAccount } from './common.js';
 import type { MiAccount, MiConversations, MiNADevice } from './typing.js';
 
 type MiNAAccount = MiAccount & { device: MiNADevice };
+
+const log = createLogger('miot');
 
 export class MiNA {
   account: MiNAAccount;
@@ -22,7 +25,7 @@ export class MiNA {
     }
     const devices = await MiNA.__callMiNA(account, 'GET', '/admin/v2/device_list');
     if (Debugger.debug) {
-      console.log('🐛 MiNA 设备列表: ', jsonEncode(devices, { prettier: true }));
+      log.debug('MiNA 设备列表', { devices: jsonEncode(devices) });
     }
     const device = (devices ?? []).find((e: any) =>
       [e.deviceID, e.miotDID, e.name, e.alias, e.mac].includes(account.did),
@@ -66,7 +69,7 @@ export class MiNA {
     }
     if (res.code !== 0) {
       if (Debugger.debug) {
-        console.error('❌ _callMiNA failed', res);
+        log.debug('_callMiNA 调用失败', { res });
       }
       return undefined;
     }
@@ -239,7 +242,7 @@ export class MiNA {
     );
     if (res.code !== 0) {
       if (Debugger.debug) {
-        console.error('❌ getConversations failed', res);
+        log.debug('getConversations 调用失败', { res });
       }
       return undefined;
     }

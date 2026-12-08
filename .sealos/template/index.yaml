@@ -7,7 +7,7 @@ spec:
   url: ''
   gitRepo: ''
   author: ''
-  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/health、/say、/ask），远端应用可主动让音箱说话或提问。凭据可在部署时填写，也可部署后在应用设置里补。
+  description: 让小爱音箱接入大模型，并对外提供 HTTP API（/api/health、/api/say、/api/ask），远端应用可主动让音箱说话或提问。页面（控制台）直接挂在 / 上，挂载前缀可用 BASE_PATH 配置。凭据与行为配置在部署后的应用「设置」页填写（存 /data/settings.db），部署表单不再注入这些环境变量。
   readme: ''
   icon: ''
   templateType: inline
@@ -39,95 +39,31 @@ spec:
       type: string
       default: ''
       required: false
-    openai_api_key:
-      description: 大模型 API Key
-      type: string
-      default: ''
-      required: false
-    openai_base_url:
-      description: 大模型接口地址，例如 https://ark.cn-beijing.volces.com/api/v3
-      type: string
-      default: https://ark.cn-beijing.volces.com/api/v3
-      required: false
-    openai_model:
-      description: 模型名称或接入点（火山方舟为 ep- 开头）
-      type: string
-      default: ''
-      required: false
     pass_token:
       description: 小米 passToken（可选，密码登录触发安全验证时改用此项）
       type: string
       default: ''
       required: false
-    web_search_enabled:
-      description: 是否启用联网搜索（true/false）。开启但未填 Exa Key 时自动用本地抓取必应
-      type: string
-      default: 'true'
-      required: false
-    exa_api_key:
-      description: Exa 联网搜索 API Key（可选；留空则联网搜索回落到本地抓取，无需此值）
-      type: string
-      default: ''
-      required: false
-    exa_limit:
-      description: 每次联网搜索返回的结果条数
-      type: string
-      default: '4'
-      required: false
-    web_search_strategy:
-      description: 谁决定要不要搜 —— rule（只认关键词）/ hybrid（规则命中就搜，否则问模型）/ tools（全交给模型）/ auto（每次都搜）
-      type: string
-      default: hybrid
-      required: false
+    # 行为类与凭据类输入不在这里声明：OPENAI_BASE_URL / OPENAI_API_KEY /
+    # OPENAI_MODEL / EXA_API_KEY / AMAP_API_KEY / AMAP_ENABLED /
+    # AMAP_DEVICE_LOCATION / WEB_SEARCH_ENABLED / WEB_SEARCH_RULES_FILE。
+    # 这些项已改为在部署后的应用「设置」页填写，存 /data/settings.db：
+    # 环境变量优先级最高，一旦注入（哪怕是空串也会被逐项核对）就会把设置页
+    # 对应字段标成「来自环境变量」并锁成只读，用户在页面上的修改不再生效。
+    # 所以最简且确定的做法是连 input 一起删掉，让 StatefulSet 的 env 里彻底没有它们；
+    # 排障时要临时用环境变量顶一下，直接在 StatefulSet 里手工加一条 env 即可。
     image_tag:
-      description: 镜像标签，完整地址为 harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:<tag>。填 GitHub Release 产出的版本号或 Sealos 构建的时间戳
+      description: 镜像标签，完整地址为 harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:<tag>。填 Sealos 构建的时间戳
       type: string
-      default: '20261130-115208'
+      default: '20261204-151651'
       required: true
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: ${{ defaults.app_name }}-web-search-rules
-  labels:
-    app: ${{ defaults.app_name }}-api
-    cloud.sealos.io/app-deploy-manager: ${{ defaults.app_name }}-api
-data:
-  web-search-rules.json: |
-    {
-      "_comment": "联网搜索触发规则。改这份文件后重启应用即可生效，不需要重新构建镜像。留空数组（[]）等于关闭该类判断。",
-      "_about": "判断只看关键词，不做语义猜测。宁可漏搜（用户可以说「联网查一下」），也不要把「定闹钟」「现在几点」误判成需要联网。",
-      "matchCurrentYear": true,
-      "explicit": {
-        "_comment": "显式要求联网：前缀 {0,6} 字内出现动词，或直接命中短语。",
-        "prefixes": ["联网", "上网", "网上", "互联网"],
-        "verbs": ["查", "搜", "搜索"],
-        "phrases": ["查一下", "查下", "搜一下", "搜下", "搜索一下", "网上查查"]
-      },
-      "keywords": [
-        "新闻", "资讯", "动态", "热搜", "热点", "天气", "气温", "空气质量",
-        "价格", "多少钱", "股价", "股票", "行情", "汇率", "利率", "金价",
-        "油价", "票价", "比分", "赛程", "战绩", "排名", "榜单", "政策",
-        "法规", "规定", "版本", "更新", "发布", "上线", "开售", "发售",
-        "库存", "营业时间", "开放时间", "航班", "高铁", "列车", "路况", "限行"
-      ],
-      "roles": {
-        "_comment": "易变职位：titles 与 questions 组合成立即视为需要联网。",
-        "titles": [
-          "总统", "总理", "首相", "主席", "ceo", "首席执行官",
-          "负责人", "领导人", "市长", "省长", "部长", "教皇"
-        ],
-        "questions": ["是谁", "叫什么", "哪位"],
-        "prefixQuestions": ["谁是"]
-      }
-    }
 ---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: ${{ defaults.app_name }}-api
   annotations:
-    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:${{ inputs.image_tag }}
+    originImageName: harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:${{ inputs.image_tag }}
     deploy.cloud.sealos.io/minReplicas: '1'
     deploy.cloud.sealos.io/maxReplicas: '1'
   labels:
@@ -149,13 +85,9 @@ spec:
       terminationGracePeriodSeconds: 10
       imagePullSecrets:
       - name: harbor-registry-cred-hp-ns-pqlrtlvc
-      volumes:
-      - name: web-search-rules
-        configMap:
-          name: ${{ defaults.app_name }}-web-search-rules
       containers:
       - name: ${{ defaults.app_name }}-api
-        image: harbor.bja.sealos.run/ns-pqlrtlvc/migpt/api:${{ inputs.image_tag }}
+        image: harbor.bja.sealos.run/ns-pqlrtlvc/project-b1164df03/migpt-hesdxwnp-api:${{ inputs.image_tag }}
         imagePullPolicy: IfNotPresent
         env:
         - name: API_TOKEN
@@ -168,24 +100,22 @@ spec:
           value: ${{ inputs.pass_token }}
         - name: MI_USER_ID
           value: ${{ inputs.mi_user_id }}
-        - name: OPENAI_API_KEY
-          value: ${{ inputs.openai_api_key }}
-        - name: OPENAI_BASE_URL
-          value: ${{ inputs.openai_base_url }}
-        - name: OPENAI_MODEL
-          value: ${{ inputs.openai_model }}
+        # ── 只注入身份与部署必需项 ──────────────────────────────────────────
+        # 运行时行为类环境变量（OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL /
+        # EXA_API_KEY / AMAP_API_KEY / AMAP_ENABLED / AMAP_DEVICE_LOCATION /
+        # WEB_SEARCH_ENABLED / WEB_SEARCH_RULES_FILE）连同上面的 inputs 一并移除：
+        # 配置存进设置库 /data/settings.db，改在应用「设置」页填写（环境变量 >
+        # 设置页 > 代码默认值）。注入这些 env 会把设置页对应字段标记为
+        # 「来自环境变量」并锁成只读，所以要的是「完全不注入」，不声明 input
+        # 是能做到这一点的最简形式（空默认值是否注入取决于模板渲染，不确定）。
+        # 词表也不再挂 ConfigMap（原 -web-search-rules / /etc/migpt 已删），
+        # 改为设置页里的结构化列表。排障时要临时用环境变量，直接在 StatefulSet
+        # 手工加一条 env，不用回滚镜像。
+        # 可以「同批注释掉、需要时手加」的排障开关（默认都由代码默认值/设置页决定）：
+        #   MEMORY_ENABLED、STREAM_PLAYBACK、HOME_DEVICE_ENABLED、
+        #   MARKET_ENABLED、AMAP_WEATHER_NOTICE 等——同上，不注入。
         - name: PORT
           value: '3000'
-        - name: WEB_SEARCH_ENABLED
-          value: ${{ inputs.web_search_enabled }}
-        - name: EXA_API_KEY
-          value: ${{ inputs.exa_api_key }}
-        - name: EXA_LIMIT
-          value: ${{ inputs.exa_limit }}
-        - name: WEB_SEARCH_STRATEGY
-          value: ${{ inputs.web_search_strategy }}
-        - name: WEB_SEARCH_RULES_FILE
-          value: /etc/migpt/web-search-rules.json
         resources:
           requests:
             cpu: 20m
@@ -199,9 +129,6 @@ spec:
         volumeMounts:
         - name: vn-data
           mountPath: /data
-        - name: web-search-rules
-          mountPath: /etc/migpt
-          readOnly: true
   volumeClaimTemplates:
   - metadata:
       annotations:

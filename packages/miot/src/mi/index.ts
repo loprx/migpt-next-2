@@ -1,3 +1,4 @@
+import { createLogger } from '@mi-gpt/utils/log';
 import { uuid } from '../utils/hash.js';
 import { readJSON, writeJSON } from '../utils/io.js';
 import { getAccount } from './account.js';
@@ -10,6 +11,8 @@ interface Store {
   mina?: MiAccount;
 }
 const kConfigFile = '.mi.json';
+
+const log = createLogger('miot');
 
 export async function getMiService(config: {
   service: 'miot' | 'mina';
@@ -36,7 +39,7 @@ export async function getMiService(config: {
     sid: service === 'miot' ? 'xiaomiio' : 'micoapi',
   };
   if (!account.passToken && (!account.userId || !account.password)) {
-    console.error('❌ 没有找到账号或密码，请检查是否已配置相关参数：userId, password');
+    log.error('没有找到账号或密码，请检查是否已配置 MI_USER_ID / MI_PASSWORD');
     return;
   }
   account = await getAccount(account);

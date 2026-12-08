@@ -23,7 +23,8 @@
   "dependencies": {
     "@mi-gpt/utils": "workspace:*",
     "openai": "^4.91.1",
-    "proxy-agent": "^6.5.0"
+    "proxy-agent": "^6.5.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@mi-gpt/config": "workspace:*",

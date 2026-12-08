@@ -1,0 +1,102 @@
+/*
+ * Sealos 视觉令牌。
+ *
+ * 来源：@labring/sealos-ui@1.0.2 的 src/styles/theme.css（ISC License）。
+ * 整块复制而不作为依赖安装，因为该包只发布 .tsx/.css 源码（exports 指向
+ * ./src/index.ts，无 dist），其 36 个组件全部 import React，引入它就必须
+ * 连带引入 React + 17 个 @radix-ui/* + Tailwind 构建链。
+ *
+ * 这些变量是纯 CSS 自定义属性，与框架无关。已核对 --background / --card /
+ * --foreground / --primary / --muted / --muted-foreground / --border / --ring /
+ * --destructive 九项与 docs/migpt-ui-rules.md 的表格逐字一致。
+ *
+ * 升级 sealos-ui 版本时：diff 这份文件与包内 src/styles/theme.css，
+ * 以包内为准并同步回 docs/migpt-ui-rules.md。
+ */
+:root {
+  /*
+   * `color-scheme` 决定浏览器自己画的那几样东西：原生下拉框的弹层、滚动条、
+   * 自动填充底色、表单控件的默认文字色。只翻转我们自己的变量、不声明它，
+   * 深色下会出现「白底的原生 select 弹层」这类只在点击时才暴露的破绽。
+   */
+  color-scheme: light;
+  --background: #fafafa;
+  --foreground: #0a0a0a;
+  --card: #ffffff;
+  --card-foreground: #18181b;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+  --primary: #18181b;
+  --primary-foreground: #fafafa;
+  --secondary: #f4f4f5;
+  --secondary-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #71717a;
+  --accent: #f4f4f5;
+  --accent-foreground: #18181b;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: #e4e4e7;
+  --input: #e4e4e7;
+  --ring: #a1a1aa;
+  /*
+   * 语义色只有这三个：成功、警告、危险。标记与提示条的底色、描边都由它们
+   * 与 `--card` / `--foreground` 按比例混出来（见 components.css），所以换主题
+   * 只需要改这里，不必为浅色深色各写一套。
+   *
+   * 控制台不画图（没有 canvas，没有作图的 svg），原 sealos-ui 里那套图表色令牌
+   * 因此没有复制过来：留着会让人以为这里有一套需要遵守的图表色规范。
+   */
+  --success: #16a34a;
+  --warning: #d97706;
+  --overlay: rgba(0, 0, 0, 0.24);
+  --sidebar: #ffffff;
+  --sidebar-foreground: #18181b;
+  --sidebar-primary: #18181b;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #f4f4f5;
+  --sidebar-accent-foreground: #18181b;
+  --sidebar-border: #e4e4e7;
+  --sidebar-ring: #a1a1aa;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: #18181b;
+  --foreground: #fafafa;
+  --card: #27272a;
+  --card-foreground: #fafafa;
+  --popover: #27272a;
+  --popover-foreground: #fafafa;
+  --primary: #e4e4e7;
+  --primary-foreground: #18181b;
+  --secondary: #3f3f46;
+  --secondary-foreground: #fafafa;
+  --muted: #3f3f46;
+  --muted-foreground: #a1a1aa;
+  --accent: #3f3f46;
+  --accent-foreground: #fafafa;
+  --destructive: #ef4444;
+  --destructive-foreground: #fafafa;
+  /*
+   * 这里与上游色板有意不同：原值 `#27272a` 与 `--card` 完全相同，于是卡片描边与
+   * 表格行分隔线在深色下彻底看不见（浅色下是 `#e4e4e7` 落在白卡上，能看见）。
+   * 提亮到 zinc-700，与 `--secondary` / `--muted` 同值，分隔线与描边才立得住。
+   */
+  --border: #3f3f46;
+  --input: rgba(255, 255, 255, 0.15);
+  --ring: #71717a;
+  /* 深色下这两个要提亮：同一份 #16a34a 落在深底上会糊成一团看不清 */
+  --success: #22c55e;
+  --warning: #fbbf24;
+  /* 深色底上 24% 的黑几乎看不出层次，遮罩要更实 */
+  --overlay: rgba(0, 0, 0, 0.6);
+  --sidebar: #27272a;
+  --sidebar-foreground: #fafafa;
+  --sidebar-primary: #3b82f6;
+  --sidebar-primary-foreground: #fafafa;
+  --sidebar-accent: #3f3f46;
+  --sidebar-accent-foreground: #fafafa;
+  --sidebar-border: rgba(255, 255, 255, 0.1);
+  --sidebar-ring: #71717a;
+}

@@ -1,3 +1,4 @@
+import { createLogger } from '@mi-gpt/utils/log';
 import { jsonEncode } from '@mi-gpt/utils/parse';
 import { decodeMIoT, encodeMIoT, encodeQuery } from '../utils/codec.js';
 import { Debugger } from '../utils/debug.js';
@@ -6,6 +7,8 @@ import { updateMiAccount } from './common.js';
 import type { MIoTDevice, MiAccount } from './typing.js';
 
 type MIoTAccount = MiAccount & { device: MIoTDevice };
+
+const log = createLogger('miot');
 
 export class MIoT {
   account: MIoTAccount;
@@ -23,7 +26,7 @@ export class MIoT {
       getHuamiDevices: 0,
     });
     if (Debugger.debug) {
-      console.log('🐛 MIoT 设备列表: ', jsonEncode(devices, { prettier: true }));
+      log.debug('MIoT 设备列表', { devices: jsonEncode(devices) });
     }
     const device = (devices?.list ?? []).find((e: any) =>
       [e.did, e.name, e.mac].includes(account.did),
@@ -73,7 +76,7 @@ export class MIoT {
     }
     if (typeof res.data !== 'string') {
       if (Debugger.debug) {
-        console.error('❌ _callMIoT failed', res);
+        log.debug('_callMIoT 调用失败', { res });
       }
       return undefined;
     }
@@ -115,11 +118,14 @@ export class MIoT {
 
   /**
    * 获取 MIoT 设备属性值
+   *
+   * `did` 缺省时读音箱自己的属性（原有行为）。传入 `did` 才能读别的设备
+   * ——插座、开关这些设备不在 `account.device` 里，它们的 did 只存在于设备清单。
    */
-  async getProperty(scope: number, property: number) {
+  async getProperty(scope: number, property: number, did?: string) {
     const res = await this._callMIoTSpec('prop/get', [
       {
-        did: this.account.device.did,
+        did: did ?? this.account.device.did,
         siid: scope,
         piid: property,
       },
@@ -130,16 +136,35 @@ export class MIoT {
   /**
    * 设置 MIoT 设备属性值
    */
-  async setProperty(scope: number, property: number, value: any) {
+  async setProperty(scope: number, property: number, value: any, did?: string) {
     const res = await this._callMIoTSpec('prop/set', [
       {
-        did: this.account.device.did,
+        did: did ?? this.account.device.did,
         siid: scope,
         piid: property,
         value: value,
       },
     ]);
     return (res ?? [])?.[0]?.code === 0;
+  }
+
+  /**
+   * 批量读取一台设备的多项属性。
+   *
+   * 一次请求取多项，而不是循环调 `getProperty`：实测单属性往返 70~290ms，
+   * 读功率/电压/电流串行三次就是三倍等待，而用户此时正等着音箱开口。
+   *
+   * 返回网关的原始结果数组（每项带 `code`）。`code !== 0` 表示该项读不到，
+   * 调用方需要区分「属性不存在」和「成功但值为 0」——只看 value 会把两者混为一谈。
+   */
+  async readProperties(did: string, props: Array<{ siid: number; piid: number }>, datasource = 2) {
+    if (!props.length) return [];
+    const res = await this._callMIoTSpec(
+      'prop/get',
+      props.map((p) => ({ did, siid: p.siid, piid: p.piid })),
+      datasource,
+    );
+    return Array.isArray(res) ? res : undefined;
   }
 
   /**

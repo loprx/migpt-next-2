@@ -5,3 +5,7 @@ COPY packages/miot/dist/ /app/node_modules/@mi-gpt/miot/dist/
 COPY packages/openai/dist/ /app/node_modules/@mi-gpt/openai/dist/
 COPY packages/engine/dist/ /app/node_modules/@mi-gpt/engine/dist/
 COPY packages/next/dist/ /app/node_modules/@mi-gpt/next/dist/
+
+# Console (概览 / 调试) 由服务端在 /console 同源托管。放在 /app/console-dist 这个
+# 新目录下，不覆盖上游镜像的任何路径；服务端按 CONSOLE_DIST 定位（默认就是这个）。
+COPY packages/console/dist/ /app/console-dist/
