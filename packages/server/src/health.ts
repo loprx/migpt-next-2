@@ -42,7 +42,8 @@ export interface HealthLogSettings {
 /** 工具清单的状态；只取拼装响应需要的字段 */
 export interface HealthToolsState {
   source: ToolsSource;
-  path: string;
+  /** 只读挂载的路径；清单来自设置库时没有这项 */
+  path?: string;
   hotReload: boolean;
   reloads: number;
   error?: string;
@@ -56,7 +57,13 @@ export interface HealthInput {
   described: ConfigDescription;
   /** 配置不全时缺失的环境变量名（只有名字） */
   missing: string[];
-  /** 当前配置里写错、已回落默认值的项 */
+  /**
+   * 同一批缺失项，带「补完之后做什么才生效」。
+   *
+   * 页面据此分组：`channel` 项配完要点「启动通道」，`model` 项保存即生效。
+   * 缺省时响应里给空数组——老调用方只读 `missingEnv`，不受影响。
+   */
+  missingDetail?: Array<{ name: string; fix: string }> /** 当前配置里写错、已回落默认值的项 */;
   invalid: string[];
   /** 词表尚未装配时为 `undefined` */
   wordlists?: WordlistsDescription;
@@ -84,6 +91,7 @@ export function buildHealth(input: HealthInput): Record<string, unknown> {
     settings,
     described,
     missing,
+    missingDetail,
     invalid,
     wordlists,
     credentialSources,
@@ -102,6 +110,7 @@ export function buildHealth(input: HealthInput): Record<string, unknown> {
     ok: configured && speakerReady,
     configured,
     missingEnv: missing,
+    missingDetail: missingDetail ?? [],
     credentialSources,
     configFile: settings.configFile,
     runtimeConfig: {
@@ -128,6 +137,20 @@ export function buildHealth(input: HealthInput): Record<string, unknown> {
       lastError: tools.error ?? null,
       count: tools.available,
       records: { enabled: settings.tools.records.enabled && recordsAvailable },
+    },
+    /**
+     * 请求记录与上下文采集的生效配置。
+     *
+     * 放在这里而不是只留在设置页：`maxChars` / `maxTraces` 被钳到上限时，用户
+     * 需要能看到「实际生效的是多少」，否则调大之后没变化，只会以为功能坏了。
+     */
+    requests: {
+      records: { enabled: settings.requests.enabled, maxRows: settings.requests.maxRows },
+      context: {
+        enabled: settings.requests.context.enabled,
+        maxTraces: settings.requests.context.maxTraces,
+        maxChars: settings.requests.context.maxChars,
+      },
     },
     uptimeSeconds: Math.round((nowMs - startedAtMs) / 1000),
     speaker: { ready: speakerReady, error: speakerError },

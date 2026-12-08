@@ -134,10 +134,36 @@ CREATE TABLE IF NOT EXISTS requests (
   duration_ms INTEGER NOT NULL,
   tools TEXT NOT NULL DEFAULT '',
   steps TEXT NOT NULL DEFAULT '[]',
+  -- 入口：'http'（对话接口与调试页）或 'voice'（音箱直接说话）。
+  -- 语音那一声以前在记录里与接口提问长得一模一样，分不出「刚才那声」是哪一条。
+  source TEXT NOT NULL DEFAULT 'http',
+  -- 用户原话与最终回答的**摘要**（截断到 200 字符）。
+  -- 列表要让用户一眼认出「这一条是哪次提问、答了什么」；逐字正文在 request_contexts，
+  -- 两个开关互不影响，所以摘要这一层必须自带一点内容。
+  question TEXT,
+  answer TEXT,
   error TEXT
 );
 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS requests_trace ON requests(trace_id);
+
+-- 请求上下文：一行一段，按 trace_id + seq 归到一次请求下（design D3）。
+-- 不并进 requests 的大 JSON 列：详情页按段折叠，改一段不该重写整条链路；
+-- 且列表查询不该背着一个可能 20k 字符的正文。
+CREATE TABLE IF NOT EXISTS request_contexts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  trace_id TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  meta TEXT NOT NULL DEFAULT '{}',
+  chars INTEGER NOT NULL DEFAULT 0,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  body TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS request_contexts_trace ON request_contexts(trace_id, seq);
+CREATE INDEX IF NOT EXISTS request_contexts_ts ON request_contexts(ts);
 `;
 
 /**
@@ -267,6 +293,34 @@ function quarantineDb(dir: string, log?: MemoryLogger) {
   if (moved > 0) log?.warn('记忆库已隔离并从空库开始', { dir, stamp });
 }
 
+/**
+ * 给已存在的表补一列。
+ *
+ * SQLite 没有 `ADD COLUMN IF NOT EXISTS`，所以先读 `PRAGMA table_info` 判断。
+ * 只用于「新增的可选诊断列」，不用于改类型或删列——那种迁移要单独的步骤。
+ */
+function ensureColumn(
+  db: SqliteDb,
+  table: string,
+  column: string,
+  ddl: string,
+  log?: MemoryLogger,
+) {
+  try {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+      name?: unknown;
+    }>;
+    if (columns.some((item) => String(item?.name ?? '') === column)) return;
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+  } catch (error) {
+    log?.warn('记忆库补列失败，本次跳过', {
+      table,
+      column,
+      error: (error as Error).message,
+    });
+  }
+}
+
 /** 打开并初始化一次；失败返回 undefined，不抛错 */
 function openDb(dir: string, log?: MemoryLogger): SqliteDb | undefined {
   const sqlite = loadSqlite();
@@ -285,6 +339,18 @@ function openDb(dir: string, log?: MemoryLogger): SqliteDb | undefined {
     // 看板或第二个读者可能短暂持有锁；等 5 秒比立刻抛 SQLITE_BUSY 合适
     db.exec('PRAGMA busy_timeout = 5000');
     db.exec(kSchema);
+    /**
+     * 老库补列：`CREATE TABLE IF NOT EXISTS` 只对新库生效，已经存在的
+     * `requests` 不会有新列，而插入语句带着它——不补的话每次写记录都会失败。
+     *
+     * 失败只记录不抛：最坏是这一层没有来源字段（记录写入自己会降级并告警），
+     * 不能让一个可选的诊断列把库打开流程弄挂。
+     */
+    ensureColumn(db, 'requests', 'source', "source TEXT NOT NULL DEFAULT 'http'", log);
+    // 原话与回答摘要：与 source 同一条路。缺了它们，老库上的每次写入都会
+    // 因为「没有 question 列」失败——记录功能会整体静默失效。
+    ensureColumn(db, 'requests', 'question', 'question TEXT', log);
+    ensureColumn(db, 'requests', 'answer', 'answer TEXT', log);
     return db;
   };
 

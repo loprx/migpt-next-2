@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { closeAllMemoryDbs } from '../packages/server/dist/memory/db.js';
+import { closeAllMemoryDbs, loadSqlite } from '../packages/server/dist/memory/db.js';
 import { createRequestStore, createRequestTrace } from '../packages/server/dist/requests.js';
 import { handleRequests } from '../packages/server/dist/requests-route.js';
 import { currentTraceId, runWithTrace } from '../packages/server/dist/trace.js';
@@ -82,6 +82,19 @@ function addRequest(store, over = {}) {
     trace.step('receive', { durationMs: 0 });
     trace.step('model', { durationMs: over.durationMs ?? 100 });
     trace.finish(over.outcome ? { outcome: over.outcome, error: over.error } : {});
+    return traceId;
+  });
+}
+
+/** 带原话与回答的一条：验摘要两列真的穿到了列表与详情 */
+function addRequestWithMessages(store, question, answer) {
+  return runWithTrace(() => {
+    const traceId = currentTraceId();
+    const trace = createRequestTrace(store, { traceId });
+    trace.ask(question);
+    trace.reply(answer);
+    trace.step('model', { durationMs: 100 });
+    trace.finish();
     return traceId;
   });
 }
@@ -257,4 +270,91 @@ test('空标识：400，不落到「找不到」', () => {
   const { status, body } = call('/requests/', { requests: () => storeAt('/tmp') });
   assert.equal(status, 400);
   assert.match(body.error, /缺少链路标识/);
+});
+
+test('上下文路径必须交还：/requests/<id>/context 与 /requests/contexts 不能被当成详情', () => {
+  // 前缀重叠：若这里接住它们，会被解析成「标识 = t-1/context」的详情请求，永远 404，
+  // 抽屉里的逐字上下文就整块查不出来
+  for (const rel of ['/requests/t-1/context', '/requests/contexts']) {
+    const { handled } = call(rel, { requests: () => storeAt('/tmp') });
+    assert.equal(handled, false, `${rel} 应交给 handleRequestsContext`);
+  }
+});
+
+test('来源：语音与接口提问在记录里分得开，且缺省按接口', () => {
+  withTempDir((dir) => {
+    const store = storeAt(dir);
+
+    const httpId = addRequest(store);
+    const voiceId = runWithTrace(() => {
+      const traceId = currentTraceId();
+      const trace = createRequestTrace(store, { traceId, source: 'voice' });
+      trace.step('receive', { durationMs: 0 });
+      trace.finish({ outcome: 'ok' });
+      return traceId;
+    });
+
+    const list = call('/requests', { requests: () => store }).body;
+    const byId = Object.fromEntries(list.requests.map((row) => [row.traceId, row]));
+    assert.equal(byId[httpId].source, 'http');
+    assert.equal(byId[voiceId].source, 'voice');
+
+    // 详情也带着来源：抽屉里同样要能看出这一条是「对音箱说的」
+    const detail = call(`/requests/${voiceId}`, { requests: () => store }).body;
+    assert.equal(detail.request.source, 'voice');
+  });
+});
+
+test('列表与详情都带原话与回答摘要；老库缺列时自动补上', () => {
+  withTempDir((dir) => {
+    const store = storeAt(dir);
+    const id = addRequestWithMessages(store, '合肥今天堵车吗', '一路畅通。');
+
+    const listRow = call('/requests', { requests: () => store }).body.requests[0];
+    assert.equal(listRow.question, '合肥今天堵车吗', '列表要能直接读出问了什么');
+    assert.equal(listRow.answer, '一路畅通。');
+    assert.equal(listRow.traceId, id);
+
+    const detail = call(`/requests/${id}`, { requests: () => store }).body.request;
+    assert.equal(detail.question, '合肥今天堵车吗');
+    assert.equal(detail.answer, '一路畅通。');
+  });
+});
+
+test('老库没有 source 列：打开时自动补上，旧记录按接口读', () => {
+  withTempDir((dir) => {
+    // 先按老结构建表：只有旧列、没有 source
+    const sqlite = loadSqlite();
+    assert.ok(sqlite, '需要 node:sqlite');
+    const file = join(dir, 'memory.db');
+    const legacy = new sqlite.DatabaseSync(file);
+    legacy.exec(`
+      CREATE TABLE requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        tools TEXT NOT NULL DEFAULT '',
+        steps TEXT NOT NULL DEFAULT '[]',
+        error TEXT
+      );
+    `);
+    legacy
+      .prepare(
+        `INSERT INTO requests (trace_id, ts, outcome, duration_ms, tools, steps, error)
+         VALUES ('t-legacy-1', ?, 'ok', 10, '', '[]', NULL)`,
+      )
+      .run(Date.now());
+    legacy.close();
+
+    // 打开存储必须补列成功，否则每一次写入都会因为「没有 source 列」失败
+    const store = storeAt(dir);
+    const { body } = call('/requests/t-legacy-1', { requests: () => store });
+    assert.equal(body.request.source, 'http', '老记录没有来源，按接口读');
+
+    const newId = addRequest(store);
+    const fresh = call(`/requests/${newId}`, { requests: () => store }).body;
+    assert.equal(fresh.request.source, 'http');
+  });
 });

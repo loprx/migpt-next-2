@@ -28,10 +28,11 @@ export interface MemoryPortOptions {
   scope: string;
   ttlSeconds: number;
   maxTurns: number;
+  /** 历史对话保留天数；0 表示永久（不按时间删任何行） */
+  retentionDays: number;
   /** 情节检索（P3）：留给「隔天追问上次提到的事」 */
   episode: {
     enabled: boolean;
-    days: number;
     maxEntries: number;
     budgetChars: number;
   };
@@ -128,12 +129,13 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
   const { dir, ttlSeconds, log, episode, facts, distill } = options;
   const scope = normalizeScope(options.scope);
   const maxTurns = Math.max(2, options.maxTurns);
+  const retentionDays = Math.max(0, options.retentionDays);
   const key = portKey(dir, scope);
   const signature = [
     ttlSeconds,
     maxTurns,
+    retentionDays,
     episode.enabled ? 1 : 0,
-    episode.days,
     episode.maxEntries,
     episode.budgetChars,
     facts.enabled ? 1 : 0,
@@ -156,6 +158,7 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     dir,
     scope,
     ttlSeconds,
+    retentionDays,
     maxTurns,
     log,
   });
@@ -165,7 +168,8 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     ? createEpisodeIndex({
         dir,
         scope,
-        retentionDays: episode.days,
+        // 情节跟着同一个保留期走：两套保留期会让「会话页看得见、召回却查不到」
+        retentionDays,
         maxEntries: episode.maxEntries,
         log,
       })
@@ -359,6 +363,7 @@ export function createMemoryPort(options: MemoryPortOptions): ComposedMemoryPort
     distill: !!distiller,
     ttlSeconds: Math.max(1, ttlSeconds),
     maxTurns,
+    retentionDays,
     episode: episode.enabled,
   });
   return port;

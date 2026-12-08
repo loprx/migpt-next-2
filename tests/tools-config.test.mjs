@@ -8,20 +8,16 @@ import { overridesFromYaml } from './fixtures/yaml-overrides.mjs';
 /**
  * 工具清单与调用记录的配置项（tasks 3.5）。
  *
- * 这几个值决定「清单从哪儿读」「要不要留痕」，都是部署时才会改、改错了又不会
- * 立刻报错的类型，所以用例盯的是三件事：
+ * 清单本身已经搬进设置库（与四类词表一致），这里只剩「要不要留痕」与保留条数。
+ * 这几个值都是部署时才会改、改错了又不会立刻报错的类型，所以用例盯的是三件事：
  *
- * - 默认值就是设计里写的那三个（`/data/tools.yaml`、开、5000）；
+ * - 默认值是「开、5000」，且不再有「清单文件路径」这一项；
  * - 环境变量能覆盖，且覆盖后设置库里的旧值不再生效（优先级不能反）；
  * - 越界值要**被看见**：`TOOLS_RECORDS_MAX_ROWS=0` 不是「记 0 条」，而是记进
  *   `invalid` 并回落默认值——静默变成「永远清空」是最糟的解读。
  */
 
-const kTouched = [
-  'TOOLS_FILE',
-  'TOOLS_RECORDS_ENABLED',
-  'TOOLS_RECORDS_MAX_ROWS',
-];
+const kTouched = ['TOOLS_RECORDS_ENABLED', 'TOOLS_RECORDS_MAX_ROWS'];
 
 /** 一段环境变量下跑一次，收尾还原，避免用例之间互相污染 */
 function withEnv(vars, run) {
@@ -44,27 +40,25 @@ function withOverrides(yaml, run) {
   return withEnv({}, () => run(loadAppSettings(overrides), overrides));
 }
 
-test('默认值：/data/tools.yaml、记录开启、保留 5000 行', () => {
+test('默认值：清单不再是配置项，记录开启、保留 5000 行', () => {
   withEnv({}, () => {
     const settings = loadAppSettings();
     assert.deepEqual(settings.tools, {
-      file: '/data/tools.yaml',
       records: { enabled: true, maxRows: 5000 },
     });
+    assert.equal('file' in settings.tools, false, '清单住在设置库，没有路径这一项');
   });
 });
 
-test('环境变量覆盖：三个变量各自生效', () => {
+test('环境变量覆盖：记录开关与条数各自生效', () => {
   withEnv(
     {
-      TOOLS_FILE: '/etc/migpt/tools.yaml',
       TOOLS_RECORDS_ENABLED: '0',
       TOOLS_RECORDS_MAX_ROWS: '200',
     },
     () => {
       const settings = loadAppSettings();
       assert.deepEqual(settings.tools, {
-        file: '/etc/migpt/tools.yaml',
         records: { enabled: false, maxRows: 200 },
       });
       assert.deepEqual(settings.invalid, [], '合法取值不该被记成无效项');
@@ -72,17 +66,15 @@ test('环境变量覆盖：三个变量各自生效', () => {
   );
 });
 
-test('设置库里既能改清单路径也能关记录，环境变量仍优先', () => {
+test('设置库里能关记录，环境变量仍优先', () => {
   withOverrides(
     `tools:
-  file: /data/custom-tools.yaml
   records:
     enabled: false
     maxRows: 300
 `,
     (settings) => {
       assert.deepEqual(settings.tools, {
-        file: '/data/custom-tools.yaml',
         records: { enabled: false, maxRows: 300 },
       });
       assert.deepEqual(settings.invalid, []);

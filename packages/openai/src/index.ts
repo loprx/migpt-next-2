@@ -74,6 +74,8 @@ export {
   stripHtml,
 } from './search.js';
 export type { ExaSearchConfig, LocalSearchConfig, SearchHit } from './search.js';
+export { extractModelIds, listModels } from './models.js';
+export type { ModelListReason, ModelListResult, ModelListTarget } from './models.js';
 export {
   detectDeviceQuery,
   homeDeviceTool,
@@ -203,6 +205,15 @@ class _OpenAI {
    * 「不记录」。区别在于这一项是**可选**的增强：它坏了不影响任何调用结果。
    */
   private _recordToolCall?: (record: import('./tools/types.js').ToolCallRecord) => void;
+  /**
+   * 模型输入输出的采集回调，由上层注入。
+   *
+   * 与 `_recordToolCall` 完全同构：未注入等于「不采集」，注入后每次真正发出的
+   * `create()` 各报一次输入、一次输出。**为什么必须在包里**：工具注入、
+   * 供应商搜索分支、非流式回退都会改写 `messages`，只有这一行知道最终发出去
+   * 的是什么（design D1）。
+   */
+  private _recordPrompt?: (record: import('./tools/types.js').PromptRecord) => void;
 
   config: OpenAIConfig = {};
 
@@ -224,6 +235,37 @@ class _OpenAI {
   /** 注入（或清除）工具调用记录的写入回调 */
   setRecordToolCall(record?: (entry: import('./tools/types.js').ToolCallRecord) => void) {
     this._recordToolCall = record;
+  }
+
+  /**
+   * 注入（或清除）模型输入输出的采集回调。
+   *
+   * 未注入等于「不采集」；**实现不得抛错**——采集是增强项，它失败最多是这次
+   * 没留痕，绝不能让一轮问答变成 502。上报点内部也会再包一层 try/catch。
+   */
+  setRecordPrompt(record?: (entry: import('./tools/types.js').PromptRecord) => void) {
+    this._recordPrompt = record;
+  }
+
+  /**
+   * 上报一次模型调用；采集未注入或实现抛错都静默跳过。
+   *
+   * 单独一个私有方法而不是在每个调用点写 try/catch：一共五处上报点，
+   * 逐处包一遍既啰嗦又容易漏一处——漏掉那一处就是「这一轮没有记录」，
+   * 而它恰好可能是用户要查的那一轮。
+   */
+  private _emitPrompt(entry: import('./tools/types.js').PromptRecord) {
+    const sink = this._recordPrompt;
+    if (!sink) return;
+    try {
+      sink({ ...entry, ts: entry.ts ?? Date.now() });
+    } catch (error) {
+      log.warn('写入模型输入输出记录失败，本次不留痕（回答不受影响）', {
+        kind: entry.kind,
+        stage: entry.stage,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   /**
@@ -263,7 +305,13 @@ class _OpenAI {
     this._client ??= new OpenAIClient({
       baseURL: this.config.baseURL,
       apiKey: this.config.apiKey,
-      httpAgent: this.config.enableProxy ? new ProxyAgent() : undefined,
+      /**
+       * 代理不设开关：`ProxyAgent` 每次连接都现读 `HTTP_PROXY` / `HTTPS_PROXY` 等
+       * 环境变量，没设时退化为直连（`proxy-agent` 的 `getProxyForUrl` 返回空即用
+       * 内置 agent）。所以「有没有代理」由部署环境回答，页面不需要多一个勾选框，
+       * 也就不存在「设了代理却没打开开关」这种保存成功但不生效的状态。
+       */
+      httpAgent: new ProxyAgent(),
       ...(this.config.extra?.clientOptions as any),
     });
   }
@@ -410,6 +458,19 @@ class _OpenAI {
       return matchToolByRule(messages, toolCtx);
     })();
     const ruleHit = !!ruleTool;
+    /**
+     * 规则判定本身也是一段证据：它决定这次「是不是根本不用问模型」。
+     *
+     * 记的是**结论**而不是推理过程：命中了哪个工具（或「未命中，交给模型」）。
+     * 未注入采集时这一句在 `_emitPrompt` 的出口就返回，没有额外开销。
+     */
+    this._emitPrompt({
+      kind: 'rule',
+      stage: 'rule',
+      stream: Boolean(params.stream),
+      content: ruleTool?.name ?? '',
+      tools: ruleTool ? [ruleTool.name] : [],
+    });
 
     // 规则没命中时才把决定权交给模型；`rule` 模式下不给模型这个机会。
     // `responses` 由服务商自己判断，不再叠一层工具探测——但那条只对**联网搜索可用**
@@ -483,6 +544,7 @@ class _OpenAI {
         ok: boolean;
         cached?: boolean;
         error?: string;
+        result?: { kind: 'context' | 'reply' | 'empty'; text?: string };
       }) => {
         const sink = toolCtx.recordToolCall;
         if (!sink) return;
@@ -501,6 +563,10 @@ class _OpenAI {
             cached: entry.cached === true,
             durationMs: Date.now() - startedAt,
             argsDigest: digest,
+            // 完整入参与结果只给上下文采集用；`tool_calls` 表只认上面那份摘要，
+            // 多给的字段它不看（design D3：归属由上下文表承担）。
+            args,
+            ...(entry.result ? { result: entry.result } : {}),
             ...(entry.error ? { error: entry.error.slice(0, 200) } : {}),
           });
         } catch (error) {
@@ -541,14 +607,18 @@ class _OpenAI {
            */
           const decoded = decodeCacheEntry(hit);
           if (decoded.kind === 'reply') {
-            recordCall({ ok: true, cached: true });
+            recordCall({ ok: true, cached: true, result: { kind: 'reply', text: decoded.text } });
             return { status: 'reply', text: decoded.text };
           }
           requestParams = {
             ...params,
             messages: injectContextText(params.messages as any[], decoded.text) as any,
           };
-          recordCall({ ok: true, cached: true });
+          recordCall({
+            ok: true,
+            cached: true,
+            result: { kind: 'context', text: decoded.text },
+          });
           return { status: 'injected' };
         }
       }
@@ -563,6 +633,7 @@ class _OpenAI {
       } catch (error) {
         recordCall({
           ok: false,
+          result: { kind: 'empty' },
           error: error instanceof Error ? error.message : String(error),
         });
         throw error;
@@ -591,6 +662,7 @@ class _OpenAI {
         const delivered = outcome.reason === 'result';
         recordCall({
           ok: delivered,
+          result: { kind: 'reply', text: outcome.text },
           ...(delivered ? {} : { error: `直接答复：${outcome.reason}` }),
         });
         return { status: 'reply', text: outcome.text };
@@ -598,7 +670,7 @@ class _OpenAI {
 
       if (!outcome?.context) {
         log.info('工具没有返回可用结果，改用普通回答', { tool: tool.name, reason, provider });
-        recordCall({ ok: false, error: '没有返回可用内容' });
+        recordCall({ ok: false, error: '没有返回可用内容', result: { kind: 'empty' } });
         return { status: 'empty' };
       }
 
@@ -606,7 +678,7 @@ class _OpenAI {
         writeCache(cacheKey, encodeCacheEntry('context', outcome.context), tool.cacheSeconds!);
       }
       log.info('已注入工具结果', { tool: tool.name, reason, ...outcome.summary });
-      recordCall({ ok: true });
+      recordCall({ ok: true, result: { kind: 'context', text: outcome.context } });
       requestParams = {
         ...params,
         messages: injectContextText(params.messages as any[], outcome.context) as any,
@@ -635,22 +707,34 @@ class _OpenAI {
      */
     const streamOnce = async (
       payload: any,
-      options: { tools?: boolean; emit?: boolean; forceTool?: string },
+      options: { tools?: boolean; emit?: boolean; forceTool?: string; stage?: string },
     ) => {
       // `forceTool` 用来保住 `strategy: auto` 的语义（「每次都搜」）：流式下不再由
       // 规则代劳，就显式点名要哪个工具，否则这条策略会被悄悄降级成「模型自己看着办」。
       const toolChoice = options.forceTool
         ? { type: 'function', function: { name: options.forceTool } }
         : 'auto';
-      const res = await this._client!.chat.completions.create(
-        options.tools
-          ? { ...payload, tools: describeTools(toolCtx), tool_choice: toolChoice }
-          : payload,
-        mergedRequestOptions,
-      );
+      const sent = options.tools
+        ? { ...payload, tools: describeTools(toolCtx), tool_choice: toolChoice }
+        : payload;
+      /**
+       * 采集点就在 `create()` 这一行：`sent` 是逐字发出去的请求体，
+       * 工具注入与 system 提示词都在里面（design D1）。
+       */
+      this._emitPrompt({
+        kind: 'input',
+        stage: options.stage ?? 'stream-first',
+        model: sent?.model,
+        stream: true,
+        tools: availableTools.map((tool) => tool.name),
+        messages: sent?.messages as unknown[],
+        request: sent as Record<string, unknown>,
+      });
+      const res = await this._client!.chat.completions.create(sent, mergedRequestOptions);
 
       let text = '';
       let emitted = false;
+      let finishReason = '';
       const toolCalls: any[] = [];
 
       for await (const chunk of (res ?? []) as any) {
@@ -658,6 +742,8 @@ class _OpenAI {
         // 绝大多数供应商把增量放在 `delta` 里；少数在流模式下仍回 `message`，
         // 那种把整段当一段增量处理即可，不必分叉成第二条解析路径。
         const choice = chunk?.choices?.[0];
+        // 结束原因只在最后一个 chunk 上出现一次：边读边记，不要覆盖成后来的空串
+        if (choice?.finish_reason) finishReason = String(choice.finish_reason);
         const delta = choice?.delta ?? choice?.message;
         if (!delta) continue;
 
@@ -690,7 +776,34 @@ class _OpenAI {
         }
       }
 
-      return { text, toolCalls: toolCalls.filter(Boolean), emitted };
+      const calls = toolCalls.filter(Boolean);
+      /**
+       * 工具轮没有正文（模型只吐 `tool_calls`），把它记成一句话。
+       *
+       * 留空的话页面上「模型输出」会是一段空白，读起来像「模型没答」——
+       * 而真相是它选择了调工具。直接由函数名拼一句，不伪造任何正文。
+       */
+      this._emitPrompt({
+        kind: 'output',
+        stage: options.stage ?? 'stream-first',
+        stream: true,
+        content:
+          text ||
+          (calls.length
+            ? `（要求调用工具：${calls.map((item) => item.function.name).join('、')}）`
+            : ''),
+        ...(calls.length
+          ? {
+              toolCalls: calls.map((item) => ({
+                name: String(item.function.name ?? ''),
+                arguments: String(item.function.arguments ?? ''),
+              })),
+            }
+          : {}),
+        ...(finishReason ? { finishReason } : {}),
+      });
+
+      return { text, toolCalls: calls, emitted };
     };
 
     // `responses` 由服务商自己做判断和搜索，一次调用就够。
@@ -709,6 +822,23 @@ class _OpenAI {
 
     if (useResponses) {
       try {
+        // 供应商侧搜索：请求体是 `input` 而不是 `messages`，但形状同为消息数组，
+        // 采集侧按同一种结构存，页面上读起来与本地调用一致。
+        const responsesBody = {
+          model: params.model,
+          input: params.messages,
+          tools: [{ type: 'web_search' }],
+          tool_choice: 'auto',
+        };
+        this._emitPrompt({
+          kind: 'input',
+          stage: 'responses',
+          model: params.model,
+          stream: false,
+          tools: ['web_search'],
+          messages: params.messages as unknown[],
+          request: responsesBody as Record<string, unknown>,
+        });
         const response = await this._client!.responses.create(
           {
             model: params.model!,
@@ -722,6 +852,12 @@ class _OpenAI {
         if (!result.text) {
           throw new Error('Responses API 未返回可播放的文字');
         }
+        this._emitPrompt({
+          kind: 'output',
+          stage: 'responses',
+          stream: false,
+          content: result.text,
+        });
         if (result.searched) {
           if (result.sources.length > 0) {
             log.info('联网来源', {
@@ -790,7 +926,12 @@ class _OpenAI {
         // `auto` 的语义是「每次都要搜」，流式下没有规则代劳，就点名要联网搜索；
         // 其余策略一律 `auto`，由模型判断。
         const forceTool = strategy === 'auto' && webSearchAvailable ? 'web_search' : undefined;
-        const first = await streamOnce(params, { tools: true, emit: true, forceTool });
+        const first = await streamOnce(params, {
+          tools: true,
+          emit: true,
+          forceTool,
+          stage: 'stream-first',
+        });
 
         if (first.toolCalls.length === 0) {
           log.info('模型判定无需工具，首轮流式内容即答案', { provider });
@@ -847,12 +988,42 @@ class _OpenAI {
       // 模型兜底：同轮挂工具由模型自己决定。实测不搜索的请求几乎不增加延迟
       // （平均 1011ms vs 997ms），只有确实要搜的才多跑一轮。
       try {
-        const probe = await this._client!.chat.completions.create(
-          { ...params, tools: describeTools(toolCtx), tool_choice: 'auto' } as any,
-          mergedRequestOptions,
-        );
-        const probeMessage = (probe as any)?.choices?.[0]?.message;
+        const probeBody = { ...params, tools: describeTools(toolCtx), tool_choice: 'auto' } as any;
+        this._emitPrompt({
+          kind: 'input',
+          stage: 'probe',
+          model: probeBody?.model,
+          stream: false,
+          tools: availableTools.map((item) => item.name),
+          messages: probeBody?.messages as unknown[],
+          request: probeBody as Record<string, unknown>,
+        });
+        const probe = await this._client!.chat.completions.create(probeBody, mergedRequestOptions);
+        const probeChoice = (probe as any)?.choices?.[0];
+        const probeMessage = probeChoice?.message;
         const toolCalls: any[] = probeMessage?.tool_calls ?? [];
+        this._emitPrompt({
+          kind: 'output',
+          stage: 'probe',
+          stream: false,
+          content:
+            String(probeMessage?.content ?? '') ||
+            (toolCalls.length
+              ? `（要求调用工具：${toolCalls.map((item) => item?.function?.name).join('、')}）`
+              : ''),
+          ...(toolCalls.length
+            ? {
+                toolCalls: toolCalls.map((item) => ({
+                  name: String(item?.function?.name ?? ''),
+                  arguments: String(item?.function?.arguments ?? ''),
+                })),
+              }
+            : {}),
+          // `finish_reason` 在 choice 上，不在 message 上：读错位置就永远记不到结束原因
+          ...(probeChoice?.finish_reason
+            ? { finishReason: String(probeChoice.finish_reason) }
+            : {}),
+        });
 
         if (toolCalls.length === 0) {
           // 模型判断不需要搜索，这一轮的回答就是最终结果，不再发起第二次调用。
@@ -923,6 +1094,16 @@ class _OpenAI {
       stream: Boolean(params.stream),
       messages: formatMessagesForLog(requestParams?.messages ?? []),
     });
+    // 与上面那行日志同一次调用：日志给排障的人看，这里给控制台看。
+    this._emitPrompt({
+      kind: 'input',
+      stage: 'final',
+      model: requestParams?.model,
+      stream: Boolean(params.stream),
+      tools: availableTools.map((item) => item.name),
+      messages: requestParams?.messages as unknown[],
+      request: requestParams as Record<string, unknown>,
+    });
 
     const res = await this._client!.chat.completions.create(
       requestParams,
@@ -935,10 +1116,14 @@ class _OpenAI {
     });
 
     let result = '';
+    // 流式下 `finish_reason` 只出现在最后一个 chunk 上；非流式直接在 choice 上
+    let finalFinishReason = '';
 
     if (params.stream) {
       for await (const chunk of (res ?? []) as any) {
-        const text = chunk.choices[0]?.delta?.content || '';
+        const choice = chunk.choices?.[0];
+        if (choice?.finish_reason) finalFinishReason = String(choice.finish_reason);
+        const text = choice?.delta?.content || '';
         const aborted = requestId && !Object.keys(this._abortCallbacks).includes(requestId);
         if (aborted) {
           result = '';
@@ -961,6 +1146,26 @@ class _OpenAI {
     }
 
     log.llm('LLM 输出', { content: result || '(空)' });
+    const finalMessage = (res as any)?.choices?.[0]?.message;
+    const finalCalls: any[] = finalMessage?.tool_calls ?? [];
+    this._emitPrompt({
+      kind: 'output',
+      stage: 'final',
+      stream: Boolean(params.stream),
+      content: result,
+      ...(finalCalls.length
+        ? {
+            toolCalls: finalCalls.map((item) => ({
+              name: String(item?.function?.name ?? ''),
+              arguments: String(item?.function?.arguments ?? ''),
+            })),
+          }
+        : {}),
+      ...(() => {
+        const reason = finalFinishReason || (res as any)?.choices?.[0]?.finish_reason;
+        return reason ? { finishReason: String(reason) } : {};
+      })(),
+    });
 
     return result;
   }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { currentTraceId, runWithTrace } from '../packages/server/dist/trace.js';
+import { attachCapture, currentCapture, currentTraceId, runWithTrace } from '../packages/server/dist/trace.js';
 
 /**
  * 链路标识（tasks 5.1）。
@@ -94,4 +94,41 @@ test('runWithTrace 返回 run 的结果，异步也照常 await', async () => {
     return 'done';
   });
   assert.equal(value, 'done');
+});
+
+/**
+ * 采集器挂载（tasks 1.3）。
+ *
+ * 这三条对应三件会让证据归错地方的事：挂不上（这次没记录）、串到别的请求
+ * （两条记录互相污染）、不在链路里却挂上一个（凭空多出一条没主的数据）。
+ */
+test('同一链路内取得到挂上去的采集器', () => {
+  const capture = { step() {}, finish() {} };
+  let seen;
+  runWithTrace(() => {
+    attachCapture(capture);
+    seen = currentCapture();
+  });
+  assert.equal(seen, capture);
+});
+
+test('并发链路互不可见：各挂各的采集器', async () => {
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, i) =>
+      runWithTrace(async () => {
+        const mine = { step() {}, finish() {}, id: i };
+        attachCapture(mine);
+        await new Promise((resolve) => setTimeout(resolve, (6 - i) % 3));
+        return currentCapture()?.id;
+      }),
+    ),
+  );
+  assert.deepEqual(results.sort((a, b) => a - b), [0, 1, 2, 3, 4, 5]);
+});
+
+test('不在链路里时返回 undefined，挂载也是空操作', () => {
+  assert.equal(currentCapture(), undefined);
+  // 挂不上不能抛：调用方在入口处无条件调用它
+  assert.doesNotThrow(() => attachCapture({ step() {}, finish() {} }));
+  assert.equal(currentCapture(), undefined);
 });

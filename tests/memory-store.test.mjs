@@ -303,7 +303,8 @@ test('端口工厂：关闭时不碰磁盘，热加载复用同一实例', () =>
         scope: kScope,
         ttlSeconds: 600,
         maxTurns: 10,
-        episode: { enabled: true, days: 7, maxEntries: 100, budgetChars: 400 },
+        retentionDays: 7,
+        episode: { enabled: true, maxEntries: 100, budgetChars: 400 },
         ...kPortRest,
       }),
       undefined,
@@ -317,7 +318,8 @@ test('端口工厂：关闭时不碰磁盘，热加载复用同一实例', () =>
       scope: kScope,
       ttlSeconds: 600,
       maxTurns: 10,
-      episode: { enabled: false, days: 7, maxEntries: 100, budgetChars: 400 },
+      retentionDays: 7,
+        episode: { enabled: false, maxEntries: 100, budgetChars: 400 },
       ...kPortRest,
     };
     const first = createMemoryPort(options);
@@ -401,6 +403,9 @@ test('增量迁移：旧库里没有 tool_calls，新代码打开后建表建索
     assert.ok(indexes.includes('tool_calls_tool_ts'), '索引应被补建');
     assert.ok(indexes.includes('requests_ts'), '按时间倒序取页要它');
     assert.ok(indexes.includes('requests_trace'), '按标识查详情要它');
+    assert.ok(tables.includes('request_contexts'), 'request_contexts 表应被补建');
+    assert.ok(indexes.includes('request_contexts_trace'), '按 trace 取段落要它');
+    assert.ok(indexes.includes('request_contexts_ts'), '淘汰最旧链路要它');
 
     // 3) 旧数据必须原样在：证明这是增量迁移而不是重建
     const kept = memory.db
@@ -436,5 +441,18 @@ test('增量迁移：旧库里没有 tool_calls，新代码打开后建表建索
     assert.equal(requestRows.length, 1);
     assert.equal(requestRows[0].trace_id, 'trace-001');
     assert.equal(JSON.parse(requestRows[0].steps).length, 1, 'steps 是 JSON 数组');
+
+    // 6) 上下文表也能写：一行一段，按 trace + seq 取回
+    memory.db
+      .prepare(
+        'INSERT INTO request_contexts (trace_id, ts, seq, kind, label, meta, chars, truncated, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run('trace-001', Date.now(), 1, 'input', '首次模型输入', '{}', 12, 0, '你是小爱');
+    const contexts = memory.db
+      .prepare('SELECT trace_id, seq, kind, body FROM request_contexts ORDER BY seq')
+      .all();
+    assert.equal(contexts.length, 1);
+    assert.equal(contexts[0].trace_id, 'trace-001');
+    assert.equal(contexts[0].kind, 'input');
   });
 });

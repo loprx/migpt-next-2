@@ -233,3 +233,93 @@ test('声明式工具被关掉后仍标为 declarative，不会退化成 builtin
     resetToolRegistry();
   }
 });
+
+/* ---------- 参数声明（console-tool-try 的输入来源） ---------- */
+
+test('内置工具带出真实参数声明：search_places 的 keyword 必填', () => {
+  // 试调用表单只能靠这一份 schema 画出来。参数定义若不是取自 describe()，页面
+  // 就会另编一份，而试调用存在的意义正是验证「模型看到的那条路径」。
+  const ctx = {
+    ...kOff,
+    amap: { enabled: true, apiKey: 'test-key', deviceLocation: '合肥' },
+    location: '合肥',
+  };
+  const state = describeToolStates(ctx, [placeSearchTool]).find((item) => item.name === 'search_places');
+  assert.ok(state?.params, '内置工具也必须带出 params');
+  assert.equal(state.params.type, 'object');
+  assert.deepEqual(state.params.required, ['keyword'], '必填项来自声明本身，不由页面猜');
+  const keyword = state.params.properties?.keyword;
+  assert.equal(keyword?.type, 'string');
+  assert.match(String(keyword?.description ?? ''), /药店/, '说明要原样带出，表单直接显示');
+});
+
+test('声明式工具带出 default：预填只能来自它', () => {
+  const builtinAlpha = {
+    name: 'builtin_alpha',
+    enabled: () => true,
+    describe: () => ({ type: 'function', function: { name: 'builtin_alpha', parameters: {} } }),
+    run: async () => ({ context: '' }),
+  };
+
+  try {
+    applyToolRegistry(
+      [
+        'tools:',
+        '  - name: my_sensor',
+        '    description: 读取房间温湿度，参数默认值用例',
+        '    params:',
+        '      room:',
+        '        type: string',
+        '        description: 房间名',
+        '        default: 客厅',
+        '        required: true',
+        '      count:',
+        '        type: integer',
+        '        description: 取几条',
+        '    request:',
+        '      method: GET',
+        '      url: https://example.com/room',
+        '',
+      ].join('\n'),
+      [builtinAlpha],
+    );
+
+    const state = describeToolStates(kOff, [builtinAlpha])[0];
+    assert.equal(state.name, 'my_sensor');
+    assert.deepEqual(state.params?.required, ['room']);
+    assert.equal(state.params?.properties?.room?.default, '客厅', '默认值原样带出');
+    assert.equal(state.params?.properties?.count?.type, 'integer');
+    assert.equal(
+      state.params?.properties?.count?.default,
+      undefined,
+      '声明里没给默认值就不能凭空补一个',
+    );
+  } finally {
+    resetToolRegistry();
+  }
+});
+
+test('describe() 抛错时省略 params，其余状态不变', () => {
+  // 清单编译期本来就要求 describe() 能给出函数名（describe 直接抛错会被拒绝装载），
+  // 所以这里模拟的是「装配时正常、换了一份上下文才抛」：`toolParameters` 的兜底
+  // 必须让这一条的状态照常返回，而不是让整个 GET /tools 跟着坏掉。
+  const broken = {
+    name: 'broken_tool',
+    enabled: () => true,
+    describe: (ctx) => {
+      if (ctx?.location === 'BOOM') throw new Error('boom');
+      return { type: 'function', function: { name: 'broken_tool', parameters: { type: 'object' } } };
+    },
+    run: async () => ({ context: '' }),
+  };
+
+  try {
+    applyToolRegistry('tools:\n  - broken_tool\n', [broken]);
+    const [state] = describeToolStates({ ...kOff, location: 'BOOM' }, [broken]);
+    assert.equal(state.name, 'broken_tool');
+    assert.equal(state.available, true, '拿不到参数声明不该连可用状态一起坏掉');
+    assert.ok(!('params' in state), '字段必须缺席，而不是给一个空对象');
+  } finally {
+    resetToolRegistry();
+  }
+});

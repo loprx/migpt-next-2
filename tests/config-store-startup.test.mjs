@@ -264,3 +264,30 @@ test('8.2 保存后下一次重载沿用库内值，不回到默认', async () =
     assert.equal(second.current.prompt.system, '保存后的提示词');
   });
 });
+
+test('生产路径：不注入 db 时按 SETTINGS_DB_FILE 打开设置库，页面可写', async () => {
+  await withSandbox(async (dir) => {
+    // `index.ts` 只传 `{ log }`；以前这里不打开库，导致线上「库可用」永远为假，
+    // 设置页整页只读。这条用例钉住「不注入也真的打开了库」。
+    const file = join(dir, 'settings.db');
+    const saved = process.env.SETTINGS_DB_FILE;
+    process.env.SETTINGS_DB_FILE = file;
+    try {
+      const store = new ConfigStore({ log: { info() {}, warn() {} }, legacyFiles: [] });
+      assert.equal(store.available, true, '库应可用，否则页面写不进去');
+      assert.equal(store.storage, 'settings.db');
+
+      const result = await store.writeEntries([{ path: 'memory.historyRetention', value: '30d' }], 'settings');
+      assert.equal(result.applied, true);
+      assert.equal(store.current.memory.historyRetention, '30d');
+
+      // 再开一个 store（等价于重启）：值还在，且确实落在上面那个文件里
+      const second = new ConfigStore({ log: { info() {}, warn() {} }, legacyFiles: [] });
+      assert.equal(second.current.memory.historyRetention, '30d');
+      assert.deepEqual([...readConfigRows(openSettingsDb({ file })).keys()], ['memory.historyRetention']);
+    } finally {
+      if (saved === undefined) delete process.env.SETTINGS_DB_FILE;
+      else process.env.SETTINGS_DB_FILE = saved;
+    }
+  });
+});

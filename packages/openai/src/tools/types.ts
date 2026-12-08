@@ -71,6 +71,78 @@ export interface ToolCallRecord {
   argsDigest: string;
   /** 失败原因摘要；成功时不传 */
   error?: string;
+  /**
+   * 完整入参（未序列化）。
+   *
+   * 只给上下文采集用：`tool_calls` 表只认上面那份摘要，这里多给的字段它不看。
+   * 「模型把哪个地名当成了起点」这类问题只有完整入参答得了，摘要 200 字符
+   * 常常刚好把关键字段切掉。
+   */
+  args?: Record<string, unknown>;
+  /**
+   * 工具交回给上层的内容。
+   *
+   * - `context`：要注入提示词的资料（模型组织语言用）；
+   * - `reply`：必须逐字播报的确定性答复（追问地点、抄回读数）；
+   * - `empty`：既没资料也没答复。
+   *
+   * 与 `ok` 分开：`empty` 也是「工具正常跑了」，只是这一轮没拿到可用内容。
+   */
+  result?: { kind: 'context' | 'reply' | 'empty'; text?: string };
+}
+
+/**
+ * 一次模型调用的输入或输出，供上下文采集。
+ *
+ * 与 `ToolCallRecord` 同一条依赖倒置的路：`@mi-gpt/openai` 只认这个形状，
+ * 落盘（SQLite、文件、远端）留在实现里。未注入就意味着「不采集」，
+ * 行为与引入采集之前完全一致。
+ *
+ * **为什么在包里上报而不是在调用方**：只有真正发起 `create()` 的那一行知道
+ * 最终发出去的是什么——工具注入、供应商搜索分支、非流式回退都会改写
+ * `messages`，调用方记到的是组装过程。
+ */
+export interface PromptRecord {
+  /**
+   * `input` 是发给模型的，`output` 是模型返回的；
+   * `rule` 是规则判定本身——它不产生正文，但决定了「这次为什么走这条工具」，
+   * 缺了它，页面上「规则判定」那一段永远是「未发生」。
+   */
+  kind: 'input' | 'output' | 'rule';
+  /**
+   * 本次调用的阶段，用于在页面上区分同一请求里的多次调用：
+   * `stream-first`（流式首轮）/ `stream-after-tool`（工具后的次轮）/
+   * `probe`（非流式工具探测）/ `final`（非流式正式请求）/
+   * `responses`（供应商侧搜索）。
+   */
+  stage: string;
+  model?: string;
+  stream: boolean;
+  /** 本次挂给模型的工具名清单；空数组表示没挂工具 */
+  tools?: string[];
+  /** `input` 时逐字发给模型的 messages，原样数组（不做字符串化） */
+  messages?: unknown[];
+  /**
+   * `input` 时**真正传给 SDK 的完整请求体**（含 model、messages、tools、temperature、
+   * stream 等一切字段）。
+   *
+   * 与 `messages` 不是重复：`messages` 只回答「提示词里有什么」，这个回答「发出去的
+   * JSON 长什么样」——排查供应商报错、参数写错、工具定义形状时，只能看它。
+   */
+  request?: Record<string, unknown>;
+  /** `output` 时模型返回的文本；`rule` 时命中的工具名（未命中为空串） */
+  content?: string;
+  /**
+   * `output` 时模型要求调用的工具（名字 + 原始 arguments 字符串）。
+   *
+   * 单独给出来而不是只塞进 `content` 的一句摘要：入参是分片拼出来的原文，
+   * 「模型到底怎么调的」只有这一份能回答。
+   */
+  toolCalls?: Array<{ name: string; arguments: string }>;
+  /** `output` 时结束原因（`stop` / `tool_calls` / `length`），供应商给了才有 */
+  finishReason?: string;
+  /** 发生时间；省略由采集侧补 */
+  ts?: number;
 }
 
 export interface ToolContext {

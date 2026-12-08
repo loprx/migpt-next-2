@@ -807,12 +807,14 @@ export const placeSearchTool: AgentTool = {
 
   /**
    * 不可用原因要具体到「缺哪一项」，因为两件事的修法完全不同：
-   * 关着就去开开关，开着但没 Key 就去补环境变量。
+   * 关着就去开开关，开着但没 Key 就去工具页这条工具的「配置」面板里填
+   * （环境变量仍然优先，被固定时面板会说明去哪改）。
    */
   unavailableReason: (ctx) => {
     const config = resolveConfig(ctx);
     if (!config.enabled) return '已关闭（amap.enabled=false）';
-    if (!config.apiKey) return '缺少环境变量 AMAP_API_KEY';
+    if (!config.apiKey)
+      return '缺少高德 Key（页面：本工具的「配置」面板填，或设环境变量 AMAP_API_KEY）';
     return undefined;
   },
 

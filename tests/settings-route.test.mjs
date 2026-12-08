@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { authorized } from '../packages/server/dist/auth.js';
 import { loadAppSettings } from '../packages/server/dist/config.js';
 import { handleSettings } from '../packages/server/dist/settings-route.js';
 import { ConfigStore } from '../packages/server/dist/runtime.js';
@@ -12,7 +13,11 @@ import {
   openSettingsDb,
   writeConfigValues,
 } from '../packages/server/dist/settings/db.js';
-import { createSecretResolver } from '../packages/server/dist/settings/secrets.js';
+import {
+  createSecretResolver,
+  getSecretResolver,
+  resetSecretResolver,
+} from '../packages/server/dist/settings/secrets.js';
 
 /**
  * `/api/settings` 接口（tasks 4.1–4.4）。
@@ -166,6 +171,7 @@ async function call(rel, { method = 'GET', body, ...overrides } = {}) {
     writeConfig: overrides.writeConfig,
     onSecretsChanged: overrides.onSecretsChanged,
     authorized: overrides.authorized,
+    tokenSetupOnly: overrides.tokenSetupOnly,
   });
   const written = res.state.body;
   return { handled: true, res, body: written ? JSON.parse(written) : undefined };
@@ -203,7 +209,8 @@ test('未通过鉴权的请求返回 401，且不带任何值', async () => {
   });
 });
 
-test('密钥字段只回掩码，响应全文不含明文', async () => {
+test('门关着时密钥字段只回掩码，响应全文不含明文', async () => {
+  // 没有 `API_TOKEN` = 谁都能打开控制台；此时回明文等于把 Key 交给所有人。
   await withHarness({ env: { OPENAI_API_KEY: 'sk-super-secret-value-1234' } }, async (h) => {
     const { res, body } = await call('/settings', { ...h });
     assert.equal(res.state.status, 200);
@@ -218,6 +225,53 @@ test('密钥字段只回掩码，响应全文不含明文', async () => {
     // 因为漏掉任何一个字段（新增一项时最容易发生）都算泄漏。
     assert.ok(!res.state.body.includes('sk-super-secret-value-1234'), '响应正文里出现了明文');
   });
+});
+
+test('模型地址不是秘密：回显当前值、不给掩码', async () => {
+  // 这一项存在密钥表里只是因为与 Key 共用解析链。按密钥对待的后果是页面只显示
+  // `已配置（••••/v1）`，用户没法核对现在连的是哪台主机——而写错这一项正是
+  // 「对话被发往别的服务器」。
+  await withHarness(
+    { env: { OPENAI_BASE_URL: 'https://api.example.com/v1' } },
+    async (h) => {
+      const { res, body } = await call('/settings', { ...h });
+      assert.equal(res.state.status, 200);
+
+      const baseURL = fieldOf(body, 'openai.baseURL');
+      assert.equal(baseURL.value, 'https://api.example.com/v1', '地址要回显明文');
+      assert.equal(baseURL.masked, undefined, '地址不该给掩码，否则前端会拿掩码当占位');
+      assert.equal(baseURL.source, 'env');
+
+      // 同组里的 Key 不受影响：仍然只回掩码
+      const apiKey = fieldOf(body, 'openai.apiKey');
+      assert.equal(apiKey.value, null);
+    },
+  );
+});
+
+test('设了登录凭据后密钥回显明文：页面要能核对存进去的是哪一串', async () => {
+  // 只给末四位时，打错一位只能等到下一次请求 401 才发现。门开着意味着请求已过
+  // `Authorization` 校验，登录者本就有权改这些 Key，回明文不扩大暴露面。
+  await withHarness(
+    {
+      env: {
+        API_TOKEN: 'token-123456',
+        OPENAI_API_KEY: 'sk-from-env-abcdef',
+        AMAP_API_KEY: 'amap-store-1234',
+      },
+    },
+    async (h) => {
+      const { res, body } = await call('/settings', { ...h });
+      assert.equal(res.state.status, 200);
+
+      const apiKey = fieldOf(body, 'openai.apiKey');
+      assert.equal(apiKey.value, 'sk-from-env-abcdef', '门开着时回明文');
+      assert.equal(apiKey.masked, undefined, '回显时不带掩码，否则前端拿不准显示哪个');
+
+      const amap = fieldOf(body, 'openai.amap.apiKey');
+      assert.equal(amap.value, 'amap-store-1234');
+    },
+  );
 });
 
 test('来源标注：环境变量 > 设置库 > 默认值', async () => {
@@ -327,7 +381,7 @@ test('写入结构上不允许编辑的项（端口）：被拒并原样给出�
 
     const blocked = body.results.find((item) => item.path === 'port');
     assert.equal(blocked.ok, false);
-    assert.match(blocked.error, /不能在页面里改/, '要用 schema 里写的那句原因，不要另造一句');
+    assert.match(blocked.error, /重建 Pod/, '要用 schema 里写的那句原因，不要另造一句');
     assert.equal(h.store.overrides.has('server.port'), false);
   });
 });
@@ -501,7 +555,7 @@ test('4.2 期间有别人写入：旧 revision 被拒，刷新后新 revision �
   });
 });
 
-test('4.3 密钥落库：不进行为配置表，响应只回掩码', async () => {
+test('4.3 密钥落库：不进行为配置表，门开着时回显明文并去掉掩码', async () => {
   await withHarness({ env: { API_TOKEN: 'token-123456' } }, async (h) => {
     const revision = (await call('/settings', { ...h })).body.config.revision;
     let notified = 0;
@@ -526,14 +580,27 @@ test('4.3 密钥落库：不进行为配置表，响应只回掩码', async () =
       '同样进不了行为配置',
     );
 
-    // 库里有值，而且下一次读只回掩码
+    // 设了登录凭据 = 门开着：页面要预填当前值供核对，所以回明文、不再给掩码
     assert.equal(h.resolver.get('OPENAI_API_KEY'), 'sk-brand-new-key-9876');
-    assert.equal(fieldOf(body, 'openai.apiKey').value, null);
-    assert.match(fieldOf(body, 'openai.apiKey').masked, /9876$/);
-    assert.ok(!res.state.body.includes('sk-brand-new-key-9876'), '响应里出现明文');
+    assert.equal(fieldOf(body, 'openai.apiKey').value, 'sk-brand-new-key-9876');
+    assert.equal(fieldOf(body, 'openai.apiKey').masked, undefined, '回显时不该再给掩码');
 
     // 密钥不在 config 表里，版本不会因它变化：必须显式通知一次，否则新 Key 不生效
     assert.equal(notified, 1, '写入密钥后必须通知引擎换成新凭据');
+  });
+});
+
+test('4.3 门关着（没设 API_TOKEN）时密钥仍只回掩码，响应不含明文', async () => {
+  // 没设登录凭据 = 任何能打开控制台的人都等同管理员；此时把 Key 交出去等于全泄露。
+  // 回显与写入用的是同一道门：门关着时两件事都做不了。
+  await withHarness({ env: { OPENAI_API_KEY: 'sk-store-only-1234' } }, async (h) => {
+    h.resolver.set('OPENAI_API_KEY', 'sk-store-only-1234');
+    const { res, body } = await call('/settings', { ...h });
+
+    const field = fieldOf(body, 'openai.apiKey');
+    assert.equal(field.value, null, '门关着时不回明文');
+    assert.match(field.masked ?? '', /1234$/, '退回掩码');
+    assert.ok(!res.state.body.includes('sk-store-only-1234'), '响应里出现明文');
   });
 });
 
@@ -565,7 +632,8 @@ test('4.4 鉴权门：无凭据时改 Key 与模型地址被拒，改提示词�
       body: { set: { 'openai.apiKey': 'sk-somebody-elses' }, revision },
     });
     assert.equal(keyAttempt.body.ok, false);
-    assert.ok(keyAttempt.body.results[0].error.includes('API_TOKEN'));
+    // 面向用户的说明只提「登录密码」，不再把环境变量名摆到页面上
+    assert.ok(keyAttempt.body.results[0].error.includes('登录密码'));
     assert.equal(h.resolver.get('OPENAI_API_KEY'), '', '门关着时不许落库');
 
     const baseAttempt = await call('/settings', {
@@ -574,7 +642,7 @@ test('4.4 鉴权门：无凭据时改 Key 与模型地址被拒，改提示词�
       body: { set: { 'openai.baseURL': 'https://evil.example.com/v1' }, revision },
     });
     assert.equal(baseAttempt.body.ok, false);
-    assert.ok(baseAttempt.body.results[0].error.includes('API_TOKEN'));
+    assert.ok(baseAttempt.body.results[0].error.includes('登录密码'));
 
     // 其余项照常可写：本地开发不填凭据是常态
     const promptAttempt = await call('/settings', {
@@ -657,13 +725,12 @@ test('4.4 恢复默认值：密钥类清空的是库内值，不碰行为配置'
   });
 });
 
-test('不可编辑项与账号凭据一律拒写，并说明原因', async () => {
+test('不可编辑项一律拒写，并说明原因；小米凭据改为可写并落密钥表', async () => {
   await withHarness({ env: { API_TOKEN: 'token-123456' } }, async (h) => {
     const revision = (await call('/settings', { ...h })).body.config.revision;
     const attempts = [
       { set: { port: 8080 } },
       { set: { 'memory.dir': '/tmp/x' } },
-      { set: { MI_PASSWORD: 'hijack' } },
       { set: { 'not.a.real.setting': 1 } },
     ];
 
@@ -676,8 +743,34 @@ test('不可编辑项与账号凭据一律拒写，并说明原因', async () =>
       assert.equal(body.ok, false, `${Object.keys(item.set)[0]} 应当被拒`);
       assert.ok(body.results[0].error, '拒绝必须带原因');
     }
-    assert.equal(process.env.MI_PASSWORD, undefined, '账号凭据不许被写入环境');
     assert.equal(h.store.overrides.size, 0);
+  });
+});
+
+test('小米凭据可写：落密钥表、响应标 needsChannelRestart、环境变量全程不被改写', async () => {
+  await withHarness({ env: { API_TOKEN: 'token-123456' } }, async (h) => {
+    const revision = (await call('/settings', { ...h })).body.config.revision;
+    const { body } = await call('/settings', {
+      ...h,
+      method: 'POST',
+      body: { set: { MI_USER_ID: 'user-1', MI_PASSWORD: 'pass-1' }, revision },
+    });
+
+    assert.equal(body.ok, true, JSON.stringify(body));
+    // 凭据进密钥表，不进行为配置表
+    assert.equal(h.resolver.get('MI_USER_ID'), 'user-1');
+    assert.equal(h.resolver.get('MI_PASSWORD'), 'pass-1');
+    assert.equal(h.store.overrides.size, 0);
+    // 也不该被顺手写进进程环境：那等于把「页面配置」变成下一轮的「部署配置」
+    assert.equal(process.env.MI_PASSWORD, undefined);
+
+    // 响应里这一项必须标「要点启动通道」，页面据此写「已保存，尚未应用」
+    const field = body.fields.find((item) => item.path === 'MI_PASSWORD');
+    assert.equal(field?.needsChannelRestart, true);
+    assert.equal(field?.source, 'store');
+    // 门开着：回明文供页面预填核对，不再带掩码
+    assert.equal(field?.value, 'pass-1');
+    assert.equal(field?.masked, undefined, '回显时不该再给掩码');
   });
 });
 
@@ -899,5 +992,191 @@ test('词表写入：恢复默认 = 删键，回到内置清单', async () => {
     const described = describeWordlists();
     assert.equal(described.facilities.source, 'builtin');
     assert.equal(kPlaceModule.detectPlaceQuery('附近的药店')?.keyword, '药店');
+  });
+});
+
+/* ---------- 工具归属随字段下发（task 3.2） ---------- */
+
+test('每个字段都带 tools：高德三项共用、平台项为空数组', async () => {
+  await withHarness({}, async (h) => {
+    const { body } = await call('/settings', { ...h });
+
+    const amapKey = fieldOf(body, 'openai.amap.apiKey');
+    assert.deepEqual(
+      amapKey.tools,
+      ['search_places', 'search_weather', 'search_route'],
+      '工具页要按这份名单把高德 Key 放进三条工具的面板',
+    );
+
+    const exaKey = fieldOf(body, 'openai.webSearch.exa.apiKey');
+    assert.deepEqual(exaKey.tools, ['web_search']);
+
+    const market = fieldOf(body, 'openai.market.enabled');
+    assert.deepEqual(market.tools, ['search_quote']);
+
+    // 平台项显式给空数组而不是省略键：页面按 `tools.length` 判断归属，undefined 会炸
+    const port = fieldOf(body, 'port');
+    assert.deepEqual(port.tools, [], '端口是平台项，留给设置页');
+  });
+});
+
+test('登录密码永远是普通可编辑项：环境变量不再把它锁成只读', async () => {
+  /**
+   * 这条盯着一个具体的错误状态：老部署的 StatefulSet 里还有 `API_TOKEN` env，
+   * 页面把密码框置灰并写「当前取值来自环境变量 API_TOKEN」——用户看到的是一个
+   * 改不了的密码框，而他想要的正是「在这里改密码」。
+   *
+   * 现在的语义：环境变量只是初始值，页面保存过的值优先（`secrets.ts`
+   * 的 `kStoreFirstNames`）。于是这一项永远可编辑，`lockedReason` 永远不出现。
+   */
+  await withHarness({ env: { API_TOKEN: 'legacy-env-token' } }, async (h) => {
+    const { body } = await call('/settings', { ...h });
+    const token = fieldOf(body, 'apiToken');
+
+    assert.equal(token.editableNow, true, '密码项必须可编辑');
+    assert.equal(token.lockedReason, undefined, '不该再有「来自环境变量」的锁定原因');
+    assert.equal(token.fromEnv, false, '环境变量不构成「被固定」');
+
+    const revision = body.config.revision;
+    const write = await call('/settings', {
+      ...h,
+      method: 'POST',
+      body: { set: { apiToken: 'chosen-in-page-1' }, revision },
+    });
+    assert.equal(write.body.ok, true, '页面里改密码必须能写进去');
+    assert.equal(h.resolver.get('API_TOKEN'), 'chosen-in-page-1');
+
+    const after = fieldOf(write.body, 'apiToken');
+    assert.equal(after.source, 'store', '保存后来源翻成页面配置');
+    assert.equal(after.editableNow, true);
+  });
+});
+
+/* ---------- 首次设置登录凭据（add-first-run-token-setup 3.3） ---------- */
+
+/**
+ * 无凭据实例「第一次设凭据」这条路必须是通的：`apiToken` 在服务端鉴权门的豁免
+ * 名单里（`kGateExempt`），否则设凭据这个动作自己会被那道门挡住——自锁。
+ *
+ * 三条一起看才说明问题：能写进去、写完之后门真的关上了、且这个「关上」对已登录
+ * 会话与匿名请求的区分都成立。
+ */
+/**
+ * 与 `index.ts` 的接线一致：密钥写完要触发热加载，`store.current.apiToken` 才会
+ * 更新。测试里不接这一步，就会测出一个生产里不存在的状态（写进库了、门还是开的）。
+ *
+ * 另外，生产里设置路由写入的解析器与 `loadAppSettings()` 读取的是**同一个**共享
+ * 实例（`getSecretResolver`）。`withHarness` 给的是独立实例（方便断言快照），
+ * 所以这两条用例必须显式换成共享实例，否则写进去的值永远到不了 `store.current`。
+ */
+async function withSharedSecrets(h, run) {
+  resetSecretResolver();
+  const secrets = getSecretResolver({ file: join(h.dir, 'settings.db'), env: process.env });
+  try {
+    return await run(secrets, async () => {
+      await h.store.reload('settings-secrets', { force: true });
+    });
+  } finally {
+    resetSecretResolver();
+  }
+}
+
+test('无凭据时能写入登录凭据：豁免鉴权门，写完立即生效', async () => {
+  await withHarness({}, async (h) => {
+    await withSharedSecrets(h, async (secrets, onSecretsChanged) => {
+      const before = await call('/settings', { ...h, resolver: secrets, onSecretsChanged });
+      assert.equal(before.body.auth.gateOpen, false, '起点必须是门关着的实例');
+
+      const write = await call('/settings', {
+        ...h,
+        resolver: secrets,
+        onSecretsChanged,
+        method: 'POST',
+        body: { set: { apiToken: 'chosen-by-owner-1' }, revision: before.body.config.revision },
+      });
+
+      assert.equal(write.body.ok, true, '设凭据不该被自己的鉴权门挡住');
+      assert.equal(secrets.get('API_TOKEN'), 'chosen-by-owner-1', '要落进密钥表');
+
+      // 写完门就关上了：同一套快照再读一次，gateOpen 必须翻转
+      const after = await call('/settings', { ...h, resolver: secrets, onSecretsChanged });
+      assert.equal(after.body.auth.gateOpen, true, '写入后门要立刻关着');
+      assert.equal(fieldOf(after.body, 'apiToken').configured, true);
+    });
+  });
+});
+
+test('设凭据前：受保护接口对匿名也拒绝；设完之后仍拒绝、带凭据才通过', async () => {
+  await withHarness({}, async (h) => {
+    await withSharedSecrets(h, async (secrets, onSecretsChanged) => {
+      assert.equal(
+        authorized({ headers: {} }, h.store.current),
+        false,
+        '未设置密码的实例不再向匿名请求开放',
+      );
+
+      await call('/settings', {
+        ...h,
+        resolver: secrets,
+        onSecretsChanged,
+        method: 'POST',
+        body: { set: { apiToken: 'chosen-by-owner-1' } },
+      });
+
+      // 走一遍真实读链：`store.current.apiToken` 是否已更新
+      assert.equal(authorized({ headers: {} }, h.store.current), false, '匿名请求应当被拒');
+      assert.equal(
+        authorized({ headers: { authorization: 'Bearer chosen-by-owner-1' } }, h.store.current),
+        true,
+        '带着刚设的凭据应当通过',
+      );
+    });
+  });
+});
+
+test('首次设置窄通道：只接受 apiToken，混入其它路径整批拒绝且不落盘', async () => {
+  /**
+   * `index.ts` 在没有密码时把 `POST /settings` 交给本路由，否则永远设不上密码。
+   * 但那条豁免不能顺带把「改提示词、改模型地址」也放出去——否则「未设置」仍然
+   * 等于「谁都能改配置」。
+   */
+  await withHarness({}, async (h) => {
+    const revision = (await call('/settings', { ...h })).body.config.revision;
+
+    const mixed = await call('/settings', {
+      ...h,
+      tokenSetupOnly: true,
+      method: 'POST',
+      body: { set: { apiToken: 'chosen-by-owner-1', 'prompt.system': '改了就算我的' }, revision },
+    });
+    assert.equal(mixed.res.state.status, 403);
+    assert.match(mixed.body.error, /只能设置密码/);
+    assert.equal(h.resolver.get('API_TOKEN'), '', '整批拒绝时密码也不能写进去');
+    assert.equal(h.store.overrides.has('prompt.system'), false, '其它项更不能落库');
+
+    const onlyToken = await call('/settings', {
+      ...h,
+      tokenSetupOnly: true,
+      method: 'POST',
+      body: { set: { apiToken: 'chosen-by-owner-1' } },
+    });
+    assert.equal(onlyToken.body.ok, true, '只写密码要放行');
+    assert.equal(h.resolver.get('API_TOKEN'), 'chosen-by-owner-1');
+  });
+});
+
+test('设置库不可用时设凭据被拒：409，且不落任何值', async () => {
+  await withHarness({ noDb: true }, async (h) => {
+    const { res, body } = await call('/settings', {
+      ...h,
+      method: 'POST',
+      body: { set: { apiToken: 'chosen-by-owner-1' } },
+    });
+
+    assert.equal(res.state.status, 409);
+    assert.equal(body.ok, false);
+    assert.match(body.error, /存储不可用|不可用/);
+    assert.equal(h.resolver.available, false);
+    assert.equal(h.resolver.get('API_TOKEN'), '', '失败时不能有任何部分写入');
   });
 });

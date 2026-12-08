@@ -46,6 +46,17 @@ class _MiService {
       });
     }
   }
+  /**
+   * 丢掉已登录的通道。
+   *
+   * 重启通道时必须先清：`MiNA` / `MiOT` 里带着上一份账号的 serviceToken 与设备信息，
+   * 不清的话新账号可能沿用旧会话（尤其换 `did` 时，设备对象仍是上一台音箱）。
+   * 清空后设备页会短暂报「通道未就绪」，属于重启的预期中间态。
+   */
+  reset() {
+    this.MiNA = undefined;
+    this.MiOT = undefined;
+  }
 }
 
 export const MiService = new _MiService();

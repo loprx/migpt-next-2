@@ -8,8 +8,10 @@
  * 迟早会分叉——症状是「会话页显示一段、蒸馏却按另一段」，这种自相矛盾比没有这个
  * 页面更难查。
  *
- * 派生还有一个实际好处：保留上限自动继承 `turns` 的 TTL 与条数裁剪，不需要第二套
- * 配置，也不会出现「轮次被裁掉了、会话还在、摘要永远对不上」。
+ * 派生还有一个实际好处：保留上限自动继承 `turns` 的保留期与条数裁剪，不需要第二套
+ * 配置，也不会出现「轮次被裁掉了、会话还在、摘要永远对不上」。这个保留期是
+ * `memory.historyRetention`（默认 7 天，可选到永久）——与「重启后接回多少上下文」的
+ * `ttlSeconds` 是两个数，会话页问的是前者。
  *
  * # 会话标识必须自解释
  *
@@ -94,7 +96,12 @@ export interface SessionsOptions {
   scope: string;
   /** 静默多少毫秒算「这一段结束了」。与蒸馏共用同一个配置，避免两处分段规则分叉 */
   silenceMs: number;
-  /** 轮次保留窗口（毫秒）：用来判断「已超出保留范围」 */
+  /**
+   * 历史保留窗口（毫秒）：会话页可见范围与「已超出保留范围」判定共用它。
+   *
+   * 0 表示永久保留（不按时间裁）。它与 `memory.ttlSeconds` 不是一回事：后者只是
+   * 重启后接回上下文的窗口，看到这一页的人想查的是「保留多久」，不是「模型记得几句」。
+   */
   ttlMs: number;
   log?: MemoryLogger;
   /** 当前时间，测试注入 */
@@ -177,7 +184,8 @@ export function createSessions(options: SessionsOptions) {
   const { dir, log } = options;
   const now = options.now ?? (() => Date.now());
   const silenceMs = Math.max(0, options.silenceMs);
-  const ttlMs = Math.max(1, options.ttlMs);
+  /** 0 = 永久：窗口判定退化为「ts >= 0」，任何真实时间戳都在窗口内 */
+  const ttlMs = Math.max(0, options.ttlMs);
   const wantedScope = options.scope.trim();
 
   /** 库不可用时的统一答复；`openMemoryDb` 每次都是缓存命中，代价可忽略 */
@@ -191,8 +199,9 @@ export function createSessions(options: SessionsOptions) {
     const memory = openMemoryDb({ dir, log });
     if (!memory) return undefined;
     try {
-      const cutoff = now() - ttlMs;
-      // 走 `turns_scope_ts`：作用域等值 + ts 范围，正是这个索引的形状
+      // 走 `turns_scope_ts`：作用域等值 + ts 范围，正是这个索引的形状。
+      // 永久保留时 cutoff 为 0：不做时间过滤，扫描量仍由 `kScanMax` 兜底。
+      const cutoff = ttlMs > 0 ? now() - ttlMs : 0;
       const rows = memory.db
         .prepare(
           `SELECT ts, role, text, flags FROM turns
@@ -359,9 +368,9 @@ export function createSessions(options: SessionsOptions) {
         };
       }
 
-      // 找不到：先看它的时间是否已落在保留窗口之外
-      const cutoff = now() - ttlMs;
-      if (parsed.start < cutoff) {
+      // 找不到：先看它的时间是否已落在保留窗口之外。
+      // 永久保留（ttlMs = 0）时没有「已超出」这一说，一律按「不存在」回答。
+      if (ttlMs > 0 && parsed.start < now() - ttlMs) {
         return {
           kind: 'evicted',
           reason: '这个会话已超出记忆保留范围，轮次内容已被清理。',

@@ -1,5 +1,10 @@
 import type { OpenAIConfig } from '@mi-gpt/openai/config';
-import type { MiDeviceSession, ToolCache, ToolCallRecord } from '@mi-gpt/openai/tools/types';
+import type {
+  MiDeviceSession,
+  PromptRecord,
+  ToolCache,
+  ToolCallRecord,
+} from '@mi-gpt/openai/tools/types';
 import type { StreamResponseConfig } from '@mi-gpt/stream/config';
 import type { DeepPartial } from '@mi-gpt/utils/typing';
 
@@ -35,6 +40,13 @@ export type ChatConfig = DeepPartial<{
    * 记录是增强项——它写入失败不能影响任何一次工具调用，所以实现必须自己吞异常。
    */
   recordToolCall: ((record: ToolCallRecord) => void) | undefined;
+  /**
+   * 惰性取得模型输入输出的采集回调。
+   *
+   * 与 `recordToolCall` 完全同一条路，区别只在采什么：那个记「工具被调用」，
+   * 这个记「模型收到了什么、答了什么」。未注入等于「不采集」。
+   */
+  recordPrompt: ((record: PromptRecord) => void) | undefined;
   /**
    * 惰性取得米家设备会话，供设备问答工具使用。
    *

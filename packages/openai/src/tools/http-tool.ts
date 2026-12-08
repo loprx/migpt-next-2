@@ -662,8 +662,9 @@ export function createHttpTool(
     unavailableReason: () => {
       const missing = missingEnv();
       if (missing.length === 0) return undefined;
-      // 只说变量名，不说取值
-      return `缺少环境变量 ${missing.join('、')}`;
+      // 只说变量名，不说取值。变量既可在工具页这条工具的「配置」面板里填，
+      // 也可来自部署环境变量——两处都要点到，否则用户会以为只能改环境变量。
+      return `缺少变量 ${missing.join('、')}（在工具页这条工具的「配置」面板里填，或设环境变量）`;
     },
 
     parseArgs: (raw) => parseHttpToolArgs(declaration, raw),

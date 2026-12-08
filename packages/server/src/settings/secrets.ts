@@ -20,10 +20,12 @@
  * 不参与任何对外序列化——`/health` 只报来源，`/config` 报的是文件描述，
  * 两者都不含这份快照。
  *
- * # 掩码
+ * # 掩码与回显
  *
- * 页面只回掩码（末四位）。不回完整值的理由：那等于把「能登录控制台」直接升格成
- * 「能拿走所有 Key」，而用户查看掩码的需求只是确认「填对了没有、是不是这个账号」。
+ * 解析器只负责给出「有没有值、末四位是什么」；是否回明文由 `/settings` 按鉴权门
+ * 决定（设了 `API_TOKEN` 才回，见 `settings-route.ts` 的 `echoSecrets`）。理由：
+ * 门关着时任何能打开控制台的人都等同管理员，把完整 Key 交出去等于全泄露；门开着时
+ * 登录者本就通过了校验，继续藏末四位只会让人核对不了自己刚填的 Key。
  */
 import { type SettingsDb, type SettingsLogger, openSettingsDb } from './db.js';
 
@@ -81,6 +83,20 @@ export interface SecretResolverOptions {
   env?: NodeJS.ProcessEnv;
   log?: SettingsLogger;
 }
+
+/**
+ * 取值顺序反过来的那一项：控制台登录密码。
+ *
+ * 其余凭据都是「环境变量 > 库」，理由是环境变量是逃生口。登录密码不能这样：
+ * 它是使用者在页面里亲自设定的口令，而从部署平台抄来的那串随机字符只是**初始值**。
+ * 若环境变量继续压过页面，用户改了密码却仍旧用旧值登录——症状与「保存没生效」
+ * 无法区分，而这正是设置页最该避免的坑。
+ *
+ * 因此这一项是「库 > 环境变量」：库里没有时用环境变量（老部署升级后无需任何操作
+ * 就能照常登录），一旦在页面保存过，页面就是唯一说了算的地方。代价写在文档里：
+ * 忘记密码不再能靠改环境变量救回，只能删掉库里那一行（见 `.sealos/migpt/README.md`）。
+ */
+const kStoreFirstNames = new Set(['API_TOKEN']);
 
 /**
  * 从库里读出全部密钥，形成一份内存快照。
@@ -161,7 +177,11 @@ export function createSecretResolver(options: SecretResolverOptions = {}): Secre
     file: db?.file,
 
     get(name: string): string {
-      return fromEnv(name) ?? store.get(name) ?? '';
+      const envValue = fromEnv(name);
+      const storeValue = store.get(name)?.trim() ? store.get(name) : undefined;
+      return kStoreFirstNames.has(name)
+        ? (storeValue ?? envValue ?? '')
+        : (envValue ?? storeValue ?? '');
     },
 
     has(name: string): boolean {
@@ -172,6 +192,29 @@ export function createSecretResolver(options: SecretResolverOptions = {}): Secre
       const envValue = fromEnv(name);
       const storeValue = store.get(name);
       const inStore = storeValue !== undefined;
+
+      /**
+       * 登录密码反过来标：库里那份压过环境变量，来源就报 `store`。
+       *
+       * 若这里仍报 `env`，页面会依据来源把它锁成只读——用户明明能在页面改，
+       * 却看着「来自环境变量」的标注，那是最典型的「页面在说谎」。
+       */
+      if (kStoreFirstNames.has(name)) {
+        if (storeValue?.trim()) {
+          return {
+            name,
+            configured: true,
+            source: 'store',
+            masked: maskSecret(storeValue),
+            inStore: true,
+          };
+        }
+        if (envValue !== undefined) {
+          return { name, configured: true, source: 'env', masked: maskSecret(envValue), inStore };
+        }
+        return { name, configured: false, source: 'missing', inStore };
+      }
+
       if (envValue !== undefined) {
         // 环境变量压过库内值：来源标 env，但同时告诉页面「库里也有一份」，
         // 否则用户会困惑「我在页面上改过，为什么显示的还是旧的」

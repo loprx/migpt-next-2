@@ -43,11 +43,13 @@ export const kDefaultSettingsDb = '/data/settings.db';
 /**
  * 表结构。
  *
- * 三张表，编码各不相同：
+ * 四张表，编码各不相同：
  *
  * - `secrets` / `tool_env`：`key` 是变量名（与 `process.env` 里的名字逐字一致，
  *   环境变量因此能直接压过它，不需要任何映射表），`value` 是原样字符串；
- * - `config`：`key` 是点分路径，`value` 是 JSON（数组与布尔无法由字符串无损还原）。
+ * - `config`：`key` 是点分路径，`value` 是 JSON（数组与布尔无法由字符串无损还原）；
+ * - `tool_registry`：整份工具清单 YAML，只有一行，`value` 是原文；
+ * - `sessions`：登录会话，只存令牌与凭据的哈希（列说明见建表处）。
  *
  * 全部 `IF NOT EXISTS`：这是「首次启动建库」的路径，不是迁移脚本。真要迁移时
  * 再加一张版本表。
@@ -73,6 +75,28 @@ CREATE TABLE IF NOT EXISTS config (
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+-- 工具清单：整份 YAML 原文，只有一行（key = 'content'）。
+-- 单独一张表而不是塞进 config：config 的 updated_at 是设置页的并发版本号，
+-- 工具页每改一次顺序都会把那个版本推高，用户在另一个页签保存设置就会莫名其妙 409。
+CREATE TABLE IF NOT EXISTS tool_registry (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- 登录会话：Cookie 里的不透明令牌只以 SHA-256 落库，库里读到的值不能再拿去登录。
+-- credential_hash 是签发时的 API_TOKEN 指纹：轮换凭据后，旧会话在一次查询里全部失效，
+-- 不需要另外记「哪一版凭据」。清理与上限见 auth-sessions.ts。
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  credential_hash TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions (expires_at);
 `;
 
 export interface SettingsDb {
@@ -193,6 +217,90 @@ export function closeAllSettingsDbs() {
 /** 当前有几个打开的设置库连接（测试与排障用） */
 export function openSettingsDbCount(): number {
   return kDbs.size;
+}
+
+/* ---------- 工具清单（tool_registry 表） ---------- */
+
+/** 工具清单那一行的键；只有一份清单，所以键是常量 */
+const kToolRegistryKey = 'content';
+
+/**
+ * 读出设置库里的工具清单原文。
+ *
+ * 返回 `undefined` 的三种情况都表示「库里没有这份清单」：库不可用、表还空着
+ * （全新安装或还没迁移过）、读失败。调用方据此决定用内置清单还是迁移旧文件——
+ * 把「读失败」与「没有」混在一起是可以接受的，因为两者对工具可用性的结论相同
+ * （回落内置），区别只在于日志里说什么。
+ */
+export function readToolRegistry(
+  db: SettingsDb | undefined,
+  log?: SettingsLogger,
+): string | undefined {
+  if (!db) return undefined;
+  try {
+    const rows = db.db
+      .prepare('SELECT value FROM tool_registry WHERE key = ?')
+      .all(kToolRegistryKey) as Array<{ value?: unknown }>;
+    const value = rows[0]?.value;
+    return typeof value === 'string' ? value : undefined;
+  } catch (error) {
+    log?.warn('读取工具清单失败，本次按内置清单提供工具', {
+      error: (error as Error)?.message ?? String(error),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * 写入工具清单原文。
+ *
+ * 只写不校验：调用方（`ToolsStore`）的责任顺序是「先编译校验 → 才写」，
+ * 存储层再校验一次只会让两处的错误文案分叉。
+ */
+export function writeToolRegistry(
+  db: SettingsDb | undefined,
+  content: string,
+  log?: SettingsLogger,
+): boolean {
+  if (!db) return false;
+  try {
+    db.db
+      .prepare(
+        'INSERT INTO tool_registry (key, value, updated_at) VALUES (?, ?, ?) ' +
+          'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+      )
+      .run(kToolRegistryKey, content, Date.now());
+    return true;
+  } catch (error) {
+    log?.warn('写入工具清单失败', { error: (error as Error)?.message ?? String(error) });
+    return false;
+  }
+}
+
+/** 删掉库里的工具清单（「重置为内置清单」用它：回归「没配过」的状态） */
+export function deleteToolRegistry(db: SettingsDb | undefined, log?: SettingsLogger): boolean {
+  if (!db) return false;
+  try {
+    db.db.prepare('DELETE FROM tool_registry WHERE key = ?').run(kToolRegistryKey);
+    return true;
+  } catch (error) {
+    log?.warn('删除工具清单失败', { error: (error as Error)?.message ?? String(error) });
+    return false;
+  }
+}
+
+/** 库里的工具清单版本（`updated_at`）；没有那一行时返回 0 */
+export function toolRegistryRevision(db: SettingsDb | undefined): number {
+  if (!db) return 0;
+  try {
+    const rows = db.db
+      .prepare('SELECT updated_at FROM tool_registry WHERE key = ?')
+      .all(kToolRegistryKey) as Array<{ updated_at?: unknown }>;
+    const value = rows[0]?.updated_at;
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** 本地开发与测试的便利默认值：一个目录下的文件名，不依赖 `/data` */

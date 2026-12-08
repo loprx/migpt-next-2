@@ -47,7 +47,11 @@ function withOverrides(yaml, run) {
 test('默认值：开启、保留 2000 条', () => {
   withEnv({}, () => {
     const settings = loadAppSettings();
-    assert.deepEqual(settings.requests, { enabled: true, maxRows: 2000 });
+    assert.deepEqual(settings.requests, {
+      enabled: true,
+      maxRows: 2000,
+      context: { enabled: true, maxTraces: 20, maxChars: 20000 },
+    });
   });
 });
 

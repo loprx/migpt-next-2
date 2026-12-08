@@ -111,7 +111,15 @@ export function handleMemory(
       json(res, 405, { ok: false, error: '请使用 GET' });
       return true;
     }
-    jsonOk(res, { ...port.stats(), dir: settings.memory.dir });
+    /**
+     * `ttlSeconds` 一并回报：工作记忆区的说明要写「重启后只接回多久以内的内容」，
+     * 这个数可热改，页面里写死一个「默认 10 分钟」会在改过设置后变成假话。
+     */
+    jsonOk(res, {
+      ...port.stats(),
+      dir: settings.memory.dir,
+      ttlSeconds: settings.memory.ttlSeconds,
+    });
     return true;
   }
 
@@ -187,6 +195,8 @@ export function handleMemory(
           keepTurns,
           // 清除后的实况：调用方据此确认「真的空了」，不必再查一次
           ...port.stats(),
+          // 与 `/memory/stats` 同一形状：页面会直接拿这份替换统计，缺了它说明会退回写死的数
+          ttlSeconds: settings.memory.ttlSeconds,
         });
       })
       .catch((error: Error) => json(res, 400, { ok: false, error: error.message }));

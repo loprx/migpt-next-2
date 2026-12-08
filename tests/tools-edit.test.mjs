@@ -6,6 +6,11 @@ import test from 'node:test';
 
 import * as Root from '../packages/openai/dist/index.js';
 import {
+  closeSettingsDb,
+  openSettingsDb,
+  settingsDbPathIn,
+} from '../packages/server/dist/settings/db.js';
+import {
   ToolEditError,
   addTool,
   createToolsEditor,
@@ -59,11 +64,12 @@ function withTempDir(run) {
     if (saved === undefined) delete process.env.TOOLS_FILE;
     else process.env.TOOLS_FILE = saved;
     Root.resetToolRegistry();
+    closeSettingsDb(settingsDbPathIn(dir));
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-const makeStore = (file) => new ToolsStore({ file, debounceMs: 10 });
+const makeStore = (file) => new ToolsStore({ db: openSettingsDb({ file }) });
 
 test('listEntries：区分内置与声明，位置从 1 起，关闭态如实标出', () => {
   const yaml = kBaseYaml.replace('tools:', 'tools:').concat('disabled: [search_weather]\n');
@@ -248,110 +254,90 @@ test('开关：已经是目标状态时原样返回，不白计一次重载', ()
 
 test('开关：内置项开关后注册表里是关闭态而不是消失', () => {
   withTempDir((dir) => {
-    const file = join(dir, 'tools.yaml');
-    writeFileSync(file, kBaseYaml, 'utf8');
-    const store = makeStore(file);
-    try {
-      const editor = createToolsEditor(store);
-      const result = editor.setEnabled('web_search', false);
-      assert.equal(result.applied, true);
+    const store = makeStore(settingsDbPathIn(dir));
+    store.write(kBaseYaml);
+    const editor = createToolsEditor(store);
+    const result = editor.setEnabled('web_search', false);
+    assert.equal(result.applied, true);
 
-      assert.ok(
-        !Root.getAgentTools().some((tool) => tool.name === 'web_search'),
-        '关闭后不该再参与分发',
-      );
-      const state = Root.describeToolStates({}).find((item) => item.name === 'web_search');
-      assert.ok(state, '页面要能看到这一行，否则没有重新打开的入口');
-      assert.equal(state.available, false);
-      assert.match(state.reason, /关闭/, '关闭态要说成「已关闭」，不能与缺凭据混为一谈');
-    } finally {
-      store.stopWatching();
-    }
+    assert.ok(
+      !Root.getAgentTools().some((tool) => tool.name === 'web_search'),
+      '关闭后不该再参与分发',
+    );
+    const state = Root.describeToolStates({}).find((item) => item.name === 'web_search');
+    assert.ok(state, '页面要能看到这一行，否则没有重新打开的入口');
+    assert.equal(state.available, false);
+    assert.match(state.reason, /关闭/, '关闭态要说成「已关闭」，不能与缺凭据混为一谈');
   });
 });
 
-test('接入 ToolsStore：改一条之后文件与生效清单都更新，别的工具照常工作', () => {
+test('接入 ToolsStore：改一条之后库里那份与生效清单都更新，别的工具照常工作', () => {
   withTempDir((dir) => {
-    const file = join(dir, 'tools.yaml');
-    writeFileSync(file, kBaseYaml, 'utf8');
-    const store = makeStore(file);
-    try {
-      const editor = createToolsEditor(store);
+    const store = makeStore(settingsDbPathIn(dir));
+    store.write(kBaseYaml);
+    const editor = createToolsEditor(store);
 
-      const added = editor.add(kNewTool);
-      assert.equal(added.applied, true);
-      assert.equal(added.source, 'runtime');
-      assert.deepEqual(
-        Root.getAgentTools().map((tool) => tool.name),
-        ['web_search', 'search_weather', 'my_sensor', 'my_humidity'],
-        '新增的那条要立刻参与分发',
-      );
-      assert.equal(readFileSync(file, 'utf8'), added.content, '落盘的就是返回的那份');
+    const added = editor.add(kNewTool);
+    assert.equal(added.applied, true);
+    assert.equal(added.source, 'settings');
+    assert.deepEqual(
+      Root.getAgentTools().map((tool) => tool.name),
+      ['web_search', 'search_weather', 'my_sensor', 'my_humidity'],
+      '新增的那条要立刻参与分发',
+    );
+    assert.equal(store.describe().content, added.content, '库里存的就是返回的那份');
 
-      const removed = editor.remove('my_sensor');
-      assert.equal(removed.applied, true);
-      assert.deepEqual(
-        Root.getAgentTools().map((tool) => tool.name),
-        ['web_search', 'search_weather', 'my_humidity'],
-      );
-    } finally {
-      store.stopWatching();
-    }
+    const removed = editor.remove('my_sensor');
+    assert.equal(removed.applied, true);
+    assert.deepEqual(
+      Root.getAgentTools().map((tool) => tool.name),
+      ['web_search', 'search_weather', 'my_humidity'],
+    );
   });
 });
 
-test('接入 ToolsStore：校验失败时文件与生效清单都不变', () => {
+test('接入 ToolsStore：校验失败时库与生效清单都不变', () => {
   withTempDir((dir) => {
-    const file = join(dir, 'tools.yaml');
-    writeFileSync(file, kBaseYaml, 'utf8');
-    const store = makeStore(file);
-    try {
-      const editor = createToolsEditor(store);
-      const before = store.describe().content;
-      const beforeTools = Root.getAgentTools().map((tool) => tool.name);
+    const store = makeStore(settingsDbPathIn(dir));
+    store.write(kBaseYaml);
+    const editor = createToolsEditor(store);
+    const before = store.describe().content;
+    const beforeTools = Root.getAgentTools().map((tool) => tool.name);
 
-      assert.throws(
-        () => editor.add({ name: 'broken_tool' }),
-        (error) => {
-          assert.equal(error.status, 400);
-          return true;
-        },
-      );
+    assert.throws(
+      () => editor.add({ name: 'broken_tool' }),
+      (error) => {
+        assert.equal(error.status, 400);
+        return true;
+      },
+    );
 
-      assert.equal(readFileSync(file, 'utf8'), before, '校验失败不能碰文件');
-      assert.equal(store.describe().content, before);
-      assert.deepEqual(
-        Root.getAgentTools().map((tool) => tool.name),
-        beforeTools,
-        '正在工作的工具一个都不能少',
-      );
-    } finally {
-      store.stopWatching();
-    }
+    assert.equal(store.describe().content, before, '校验失败不能碰库');
+    assert.equal(store.describe().content, before);
+    assert.deepEqual(
+      Root.getAgentTools().map((tool) => tool.name),
+      beforeTools,
+      '正在工作的工具一个都不能少',
+    );
   });
 });
 
 test('接入 ToolsStore：只读来源（TOOLS_FILE）下写入被拒在落盘那一步', () => {
   withTempDir((dir) => {
-    const runtime = join(dir, 'runtime.yaml');
     const mounted = join(dir, 'mounted.yaml');
     writeFileSync(mounted, kBaseYaml, 'utf8');
     process.env.TOOLS_FILE = mounted;
 
-    const store = new ToolsStore({ file: runtime });
-    try {
-      const editor = createToolsEditor(store);
-      assert.throws(
-        () => editor.add(kNewTool),
-        (error) => {
-          assert.equal(error.status, 409, '只读来源按冲突报，不是 400');
-          assert.match(error.message, /TOOLS_FILE/);
-          return true;
-        },
-      );
-      assert.equal(readFileSync(mounted, 'utf8'), kBaseYaml, '挂载的那份改不了');
-    } finally {
-      store.stopWatching();
-    }
+    const store = new ToolsStore({ db: openSettingsDb({ file: settingsDbPathIn(dir) }) });
+    const editor = createToolsEditor(store);
+    assert.throws(
+      () => editor.add(kNewTool),
+      (error) => {
+        assert.equal(error.status, 409, '只读来源按冲突报，不是 400');
+        assert.match(error.message, /TOOLS_FILE/);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(mounted, 'utf8'), kBaseYaml, '挂载的那份改不了');
   });
 });

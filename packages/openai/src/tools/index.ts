@@ -18,7 +18,7 @@ export {
   setToolEnvView,
   ToolRegistryError,
 } from './registry.js';
-export type { ParsedToolRegistry, ToolState } from './registry.js';
+export type { ParsedToolRegistry, ToolParameters, ToolState } from './registry.js';
 export { formatHitsForLog, webSearchTool } from './web-search.js';
 export {
   HttpToolError,
@@ -138,6 +138,7 @@ export { isToolReply } from './types.js';
 export type {
   AgentTool,
   MiDeviceSession,
+  PromptRecord,
   ToolCache,
   ToolCallRecord,
   ToolContext,

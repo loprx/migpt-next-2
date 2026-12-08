@@ -6,9 +6,11 @@ import {
   type SettingsDb,
   type SettingsLogger,
   configRevision,
+  openSettingsDb,
   readConfigRows,
   writeConfigValues,
 } from './settings/db.js';
+import { settingsDbFileFromEnv } from './settings/secrets.js';
 
 /**
  * 旧版本遗留文件：只用于提示，绝不读取。
@@ -85,7 +87,19 @@ export class ConfigStore {
   #listeners: ReloadListener[] = [];
 
   constructor(options: ConfigStoreOptions = {}) {
-    this.#db = options.db;
+    // 不传库就按默认路径打开：生产路径（`index.ts`）正是这样用的。
+    // 以前这里只认 `options.db`，于是「库可用」这个判断在线上永远为假，
+    // 设置页整页只读——测试都显式注入 db，恰好绕过了这条。
+    // 显式传 `db: undefined` 仍表示「本进程没有库」（测试要验降级时用）。
+    this.#db =
+      'db' in options
+        ? options.db
+        : openSettingsDb({
+            // 与密钥解析器认同一个文件：`SETTINGS_DB_FILE` 是本地开发的逃生口，
+            // 两边各认各的会让「页面能存密钥、却读不到行为配置」。
+            file: settingsDbFileFromEnv(),
+            log: options.log as SettingsLogger,
+          });
     this.#log = options.log;
     this.#legacyFiles = (options.legacyFiles ?? [kLegacyConfigFile]).filter((file) =>
       existsSync(file),

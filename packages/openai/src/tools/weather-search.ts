@@ -473,7 +473,8 @@ export const weatherSearchTool: AgentTool = {
   unavailableReason: (ctx) => {
     const config = resolveConfig(ctx);
     if (!config.enabled) return '已关闭（amap.enabled=false）';
-    if (!config.apiKey) return '缺少环境变量 AMAP_API_KEY';
+    if (!config.apiKey)
+      return '缺少高德 Key（页面：本工具的「配置」面板填，或设环境变量 AMAP_API_KEY）';
     return undefined;
   },
 

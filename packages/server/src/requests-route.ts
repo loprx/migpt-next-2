@@ -53,7 +53,16 @@ export function handleRequests(
   options: RequestsRouteOptions,
 ): boolean {
   const isList = rel === '/requests';
-  const isDetail = rel.startsWith('/requests/');
+  /**
+   * 详情只认 `/requests/<id>` 这一段。
+   *
+   * `/requests/<id>/context` 与 `/requests/contexts` 也以 `/requests/` 开头，
+   * 若在这里一并接住，它们会被当成「链路标识是 `t-1/context`」的详情请求，
+   * 永远回 404——上下文接口就成了一个查不出的死路。前缀重叠必须先让出去，
+   * 由 `handleRequestsContext` 处理（它排在后面）。
+   */
+  const isContext = rel.endsWith('/context') || rel === '/requests/contexts';
+  const isDetail = rel.startsWith('/requests/') && !isContext;
   if (!isList && !isDetail) return false;
 
   if (req.method !== 'GET') {

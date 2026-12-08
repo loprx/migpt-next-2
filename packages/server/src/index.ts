@@ -2,7 +2,23 @@ import { randomUUID } from 'node:crypto';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
 
 import type { IMessage } from '@mi-gpt/chat';
-import { MiGPT, MiService } from '@mi-gpt/next';
+import type { PromptRecord } from '@mi-gpt/openai/tools/types';
+
+/**
+ * 上下文脱敏时要替换掉的取值来源。
+ *
+ * 只列**真正的凭据**：API Key、登录令牌、密码。不放端口、地区这类配置项——
+ * 它们本来就该出现在提示词里，替换掉反而让记录看起来像被改过。
+ */
+const kNownSecretNames = [
+  'OPENAI_API_KEY',
+  'EXA_API_KEY',
+  'AMAP_API_KEY',
+  'MI_PASSWORD',
+  'MI_PASS_TOKEN',
+  'API_TOKEN',
+] as const;
+import { MiGPT, type MiGPTConfig, MiService } from '@mi-gpt/next';
 import {
   type WordlistsDescription,
   applyWordlistOverrides,
@@ -14,23 +30,38 @@ import {
 import { applyLogSettings, createLogger, logConfig } from '@mi-gpt/utils/log';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
+import { handleAuth } from './auth-route.js';
+import { type AuthSessionStore, createAuthSessions } from './auth-sessions.js';
 import { authorized } from './auth.js';
 import { apiBase, apiRelativePath, joinBase } from './base-path.js';
+import { handleChannel } from './channel-route.js';
+import { type Channel, createChannel } from './channel.js';
 import {
   type AppSettings,
   clientCredentialFingerprint,
   createConfig,
+  describeMissing,
   describeSecretSources,
-  missingEnv,
 } from './config.js';
 import { handleConsole } from './console.js';
 import { handleDevices } from './devices-route.js';
 import { type Devices, createDevices } from './devices.js';
 import { buildHealth } from './health.js';
+import { applyLiveConfig } from './live-config.js';
+import { historyRetentionMs } from './memory/retention.js';
 import { handleMemory } from './memory/routes.js';
 import { createToolCallStore } from './memory/toolcalls.js';
+import { handleModels } from './models-route.js';
+import { handleRequestsContext } from './requests-context-route.js';
+import {
+  type ContextStore,
+  type RequestCapture,
+  createContextStore,
+  createRequestCapture,
+} from './requests-context.js';
 import { handleRequests } from './requests-route.js';
 import {
+  type RequestSource,
   type RequestStore,
   type RequestTrace,
   createRequestStore,
@@ -40,24 +71,30 @@ import { ConfigStore } from './runtime.js';
 import { handleSessions } from './sessions-route.js';
 import { type Sessions, createSessions } from './sessions.js';
 import { handleSettings } from './settings-route.js';
-import { getSecretResolver } from './settings/secrets.js';
+import { type ConfigWriteEntry, openSettingsDb } from './settings/db.js';
+import { getSecretResolver, settingsDbFileFromEnv } from './settings/secrets.js';
 import { getToolEnvStore } from './settings/tool-env.js';
 import { createToolsEditor, envRefsByTool, listEntries } from './settings/tools.js';
 import { handleToolActions } from './tools-route.js';
 import { ToolsStore } from './tools-store.js';
-import { currentTraceId, runWithTrace } from './trace.js';
+import { sendJson } from './trace-response.js';
+import { attachCapture, currentCapture, currentTraceId, runWithTrace } from './trace.js';
 
 const log = createLogger('server');
 
-/** 轮询与音箱通道的实时状态，供 /health 报告 */
+/** 进程级状态，供 /health 报告；音箱通道自己的状态在 `channel.ts` 里 */
 const state = {
-  speaker: { ready: false, error: undefined as string | undefined },
   /** 配置不全时的缺失变量名；有值说明服务在线但还不能真正工作 */
   missing: [] as string[],
+  /**
+   * 同一批缺失项，带「补完怎么生效」。
+   *
+   * 与 `missing` 一起维护：`missing` 仍给老调用方（`assertConfigured`、devices），
+   * 页面读的是带分类的这一份，好按「页面能填 / 要启动通道」分组给入口。
+   */
+  missingDetail: [] as Array<{ name: string; fix: string }>,
   /** 设置库里写错的项（环境变量名或点分路径 + 期望类型） */
   invalid: [] as string[],
-  /** 音箱通道是否已按当前配置启动；决定热加载要不要重建引擎配置 */
-  engineReady: false,
   /**
    * 当前生效的凭据指纹。
    *
@@ -126,12 +163,8 @@ function syncWordlists(overrides: ReadonlyMap<string, unknown>) {
 }
 
 function json(res: ServerResponse, status: number, body: unknown) {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(payload),
-  });
-  res.end(payload);
+  // 链路标识跟着每个响应走：调试页据此把一条提问直接连到它的链路详情
+  sendJson(res, status, body);
 }
 
 function readBody(req: IncomingMessage, limit = 1024 * 64): Promise<string> {
@@ -182,21 +215,74 @@ function assertConfigured() {
 }
 
 /**
- * 为一次对话请求开一条链路记录。
+ * 为一次对话请求准备两组记录，并挂到当前链路上。
  *
- * 返回 `undefined` 有三种原因，调用方都不必区分：采集被关掉、存储不可用、当前不在
- * 任何链路里（`currentTraceId()` 取不到）。三种情况下的正确行为都是「照常问答、
- * 只是不留痕」，所以统一收成 `undefined`，下面每个 `trace?.step()` 都自然退化成空操作。
+ * 两组分开是因为它们的开关、上限、存储策略都不同（见 `AppSettings.requests`）：
+ * - `summary`：结局、耗时、分段摘要 —— 「这次成没成」；
+ * - `capture`：逐字提示词、工具入参与结果、模型输出 —— 「为什么这么答」。
  *
- * **只挂在对话入口**（`/ask`、`/say`、音箱消息），不挂在每个 HTTP 请求上：控制台每次
- * 打开页面都会打 `/health`、`/config`，把那些也记进来会让记录页被轮询刷满，
- * 「刚才那一声」反而找不到了。
+ * 任何一个关闭都只影响自己；**两个都关**时整条请求不需要记录，返回 `undefined`。
+ * 挂到 `AsyncLocalStorage` 之后，下游（工具、模型）用注入回调把证据交上来，
+ * 不必给任何函数加参数。
  */
-function openTrace(store: RequestStore, enabled: boolean): RequestTrace | undefined {
-  if (!enabled) return undefined;
-  const traceId = currentTraceId();
+function openCaptures(
+  store: RequestStore,
+  context: ContextStore,
+  settings: AppSettings,
+  traceId: string = currentTraceId() ?? '',
+  options?: { source?: RequestSource },
+): { capture?: RequestCapture; summary?: RequestTrace } | undefined {
   if (!traceId) return undefined;
-  return createRequestTrace(store, { traceId });
+
+  const summary =
+    settings.requests.enabled && store.available
+      ? createRequestTrace(store, { traceId, source: options?.source })
+      : undefined;
+  const capture =
+    settings.requests.context.enabled && context.available
+      ? createRequestCapture(context, traceId, summary)
+      : undefined;
+
+  /**
+   * 挂上去的只有一个对象：有上下文采集时就是它（内部转发 `step`/`finish` 给摘要）；
+   * 只有摘要时挂一个只转发分段的壳，让工具/模型回调里的 `currentCapture()` 仍能用
+   * 同一套接口。
+   *
+   * 壳必须把 `modelCall` / `toolCall` / `question` / `answer` 都实现成空操作或转发：
+   * 调用方是按 `RequestCapture` 的完整接口去调的，少一个方法就是一次
+   * 「modelCall is not a function」——而那时**恰是上下文采集关着**的正常配置。
+   *
+   * `question` / `answer` 在只有摘要时**转发给摘要**：列表要显示「这条问了什么、
+   * 答了什么」，而那正是摘要表的 `question` / `answer` 两列。以前这两个方法在壳里
+   * 是空操作，于是关掉上下文采集后列表就只剩时间与结局。
+   */
+  if (capture) attachCapture(capture);
+
+  /**
+   * 只有摘要时也要返回一个 `capture`：语音入口（`openCapturesFor`）拿的就是它。
+   * 返回 `undefined` 等于「语音这一轮连分段与原话都不记」，而摘要开关还开着。
+   */
+  let shell: RequestCapture | undefined;
+  if (!capture && summary) {
+    const noop = () => {};
+    shell = {
+      traceId,
+      step: (name, options) => summary.step(name, options),
+      finish: (options) => summary.finish(options),
+      modelCall: noop,
+      toolCall: noop,
+      question: (text) => summary.ask(text),
+      answer: (text) => summary.reply(text),
+    };
+    attachCapture(shell);
+  }
+
+  const effective = capture ?? shell;
+  if (!summary && !effective) return undefined;
+  return {
+    ...(summary ? { summary } : {}),
+    ...(effective ? { capture: effective } : {}),
+  };
 }
 
 /**
@@ -332,7 +418,11 @@ async function handler(
   calls: ReturnType<typeof createToolCallStore>,
   devices: Devices,
   sessions: () => Sessions,
+  /** 登录会话（与「记忆页的对话分段」无关，名字相近是因为两边都叫 sessions） */
+  authSessions: AuthSessionStore,
   requests: RequestStore,
+  contexts: ContextStore,
+  channel: Channel,
 ) {
   // 每个请求现取一次：热加载之后，新请求立刻按新配置执行
   const settings = store.current;
@@ -363,8 +453,14 @@ async function handler(
 
   // 探活不需要鉴权，其余接口都要
   if (rel === '/health' || rel === '/livez') {
-    // start() 是常驻轮询循环，永远不会 resolve，所以这里直接看通道是否已初始化
-    const speakerReady = !!(MiGPT.MiOT && MiGPT.MiNA);
+    /**
+     * 通道是否就绪以状态机为准，不再看 `MiGPT.MiOT` 是否已赋值。
+     *
+     * 后者在重启过程中会被 `resetLogin` 清空、在登录完成前也是空——那是「启动中」，
+     * 与「没启动」不是一回事。状态机把这两种处境分开报。
+     */
+    const channelStatus = channel.status();
+    const speakerReady = channelStatus.state === 'ready';
     const toolDescription = tools.describe();
     /**
      * 响应体的拼装放在 `health.ts`：那是一个纯函数，测试能构造任意状态直接断言，
@@ -382,6 +478,7 @@ async function handler(
         settings,
         described: store.describe(),
         missing: state.missing,
+        missingDetail: state.missingDetail,
         invalid: state.invalid,
         wordlists: state.wordlists,
         credentialSources: describeSecretSources(),
@@ -397,15 +494,110 @@ async function handler(
         },
         recordsAvailable: calls.available,
         speakerReady,
-        speakerError: state.speaker.error,
+        speakerError: channelStatus.error,
         startedAtMs: state.startedAt,
         messagesHandled: state.messagesHandled,
       }),
     );
   }
 
-  if (!authorized(req, settings)) {
-    return json(res, 401, { ok: false, error: '未授权：请提供 Authorization: Bearer <API_TOKEN>' });
+  /**
+   * 设置路由的依赖。提成函数是因为它被两处用到：正常的设置页，以及「还没设密码时
+   * 只放行写入密码」那条窄通道（见下面的鉴权段）。
+   *
+   * `read()` 是函数而不是快照：写入要拿「此刻」的文件原文做定向更新的基础，写完
+   * 还要再读一次来回显——缓存一份会让页面显示的值与真正生效的值差一拍。
+   */
+  const settingsRouteOptions = () => ({
+    read: () => {
+      const d = store.describe();
+      return {
+        settings: store.current,
+        overrides: store.overrides,
+        config: {
+          storage: d.storage,
+          available: d.available,
+          revision: d.revision,
+          invalid: d.invalid,
+          loaded: d.loaded,
+          error: d.error,
+        },
+      };
+    },
+    secrets: getSecretResolver(),
+    writeConfig: (entries: ConfigWriteEntry[], reason: string) =>
+      store.writeEntries(entries, reason),
+    /**
+     * 密钥写进 `settings.db` 之后必须强制重算一次配置。
+     *
+     * 原因：`apiToken`、`openai.amap.apiKey` 是**加载期**从解析器取的，而密钥不在
+     * `config` 表里——配置版本不变，`reload()` 会以「内容没变」提前返回，
+     * 于是这些字段停在旧值。表现是「页面里设了登录凭据，刷新后门还是关的」
+     * 「换了 Key，下一次请求还带旧的」，正是本变更要消灭的那类静默失效。
+     *
+     * `force: true` 让重算发生，`onReload` 那侧再按凭据指纹决定要不要重建客户端。
+     */
+    onSecretsChanged: async () => {
+      await store.reload('settings-secrets', { force: true });
+    },
+    /**
+     * 工具变量：页面填的取值落 `settings.db` 的工具变量表，与清单分开（design D5）。
+     *
+     * `refs` 传函数而不是快照：清单随时可能被改（页面新增工具、直编保存），
+     * 拿一份快照会出现「刚加的工具、填它的变量却被拒」。
+     */
+    toolEnv: {
+      store: getToolEnvStore({ log }),
+      refs: () => envRefsByTool(tools.describe().content),
+      /**
+       * 变量取值是否回明文：与设置页密钥同一条规则（设了登录凭据才回）。
+       *
+       * 传函数而不是布尔：登录凭据可以在页面上被设上/清掉，快照会让「刚设完凭据、
+       * 变量还是掩码」。
+       */
+      revealValues: () => !!store.current.apiToken,
+    },
+  });
+
+  /**
+   * 登录状态的三个接口（`/auth/session`、`/auth/login`、`/auth/logout`）。
+   *
+   * 必须排在鉴权判断**之前**：它们本身就是「问有没有登录」「拿凭据换 Cookie」
+   * 「退出」这三个动作，被门挡住就永远开不了门（design D3 的同一条理由）。
+   */
+  if (
+    await handleAuth(req, res, rel, {
+      settings: () => store.current,
+      sessions: authSessions,
+    })
+  )
+    return;
+
+  /**
+   * 还没设登录密码的实例：只放行「设置密码」这一个动作，其余一律 401。
+   *
+   * `authorized()` 对空凭据返回 false（见 `auth.ts`）——没有密码的实例不再对所有请求
+   * 放行。唯一的例外是写入密码本身，否则永远锁不进去（自锁）。放行范围收得很窄：
+   * 只有 `POST /settings`，且路由层用 `tokenSetupOnly` 只接受 `apiToken` 一项；
+   * GET 一律拒绝，未设置的实例不该把字段清单与库内容发出去。
+   */
+  if (!settings.apiToken && rel === '/settings' && req.method === 'POST') {
+    const handledSetup = await handleSettings(req, res, url, rel, {
+      ...settingsRouteOptions(),
+      tokenSetupOnly: true,
+    });
+    if (handledSetup) return;
+  }
+
+  /**
+   * Cookie 走会话校验（签发、到期、作废都在 `auth-sessions.ts`），Bearer 头仍逐字比对
+   * `API_TOKEN`。两条载体的分工见 `auth.ts` 文件头。
+   */
+  if (!authorized(req, settings, (token) => authSessions.verify(token, settings.apiToken ?? ''))) {
+    return json(res, 401, {
+      ok: false,
+      error: '未授权：请先登录控制台，或提供 Authorization: Bearer <API_TOKEN> / 登录 Cookie',
+    });
   }
 
   /**
@@ -437,6 +629,8 @@ async function handler(
     handleSessions(req, res, url, rel, {
       enabled: settings.memory.enabled,
       sessions,
+      // 与查询器用的是同一个数，只是单位不同（查询器要毫秒）：页面按秒展示
+      silenceSeconds: settings.memory.distill.silenceSeconds,
     })
   ) {
     return;
@@ -458,64 +652,64 @@ async function handler(
   }
 
   /**
-   * 设置页（控制台第八页）：读字段清单 + 当前值 + 每项来源 + 无效项；写设置项。
+   * 请求上下文（逐字提示词、工具入参与结果、模型输出）。
    *
-   * 排在鉴权之后：这里能看到密钥的**掩码**与「配没配」，与 `/config`、`/tools`
-   * 同一档。字段清单由服务端下发，前端只渲染——理由见 `settings/schema.ts` 的
-   * 文件头：生效时机是对实现的断言，两张表迟早会分叉。
-   *
-   * 密钥只回掩码：能登录控制台不等于能拿走所有 Key（design D3）。
-   *
-   * `read()` 是函数而不是快照：写入要拿「此刻」的文件原文做定向更新的基础，写完
-   * 还要再读一次来回显——缓存一份会让页面显示的值与真正生效的值差一拍。
+   * 排在 `/requests` 之后：两者路径前缀重叠（`/requests/<id>/context`），
+   * 先让摘要那条判一次，未命中的才落到这里。鉴权档位与摘要相同——
+   * 上下文比摘要更接近正文，绝不能比摘要更宽松。
    */
   if (
-    await handleSettings(req, res, url, rel, {
-      read: () => {
-        const d = store.describe();
-        return {
-          settings: store.current,
-          overrides: store.overrides,
-          config: {
-            storage: d.storage,
-            available: d.available,
-            revision: d.revision,
-            invalid: d.invalid,
-            loaded: d.loaded,
-            error: d.error,
-          },
-        };
-      },
-      secrets: getSecretResolver(),
-      writeConfig: (entries, reason) => store.writeEntries(entries, reason),
-      /**
-       * 密钥写进 `settings.db` 之后必须强制重算一次配置。
-       *
-       * 原因：`apiToken`、`openai.amap.apiKey` 是**加载期**从解析器取的，而密钥不在
-       * `config` 表里——配置版本不变，`reload()` 会以「内容没变」提前返回，
-       * 于是这些字段停在旧值。表现是「页面里设了登录凭据，刷新后门还是关的」
-       * 「换了 Key，下一次请求还带旧的」，正是本变更要消灭的那类静默失效。
-       *
-       * `force: true` 让重算发生，`onReload` 那侧再按凭据指纹决定要不要重建客户端。
-       */
-      onSecretsChanged: async () => {
-        await store.reload('settings-secrets', { force: true });
-      },
-      /**
-       * 工具变量：页面填的取值落 `settings.db` 的工具变量表，与清单分开（design D5）。
-       *
-       * `refs` 传函数而不是快照：清单随时可能被改（页面新增工具、直编保存），
-       * 拿一份快照会出现「刚加的工具、填它的变量却被拒」。
-       */
-      toolEnv: {
-        store: getToolEnvStore({ log }),
-        refs: () => envRefsByTool(tools.describe().content),
-      },
+    handleRequestsContext(req, res, url, rel, {
+      enabled: settings.requests.context.enabled,
+      contexts: () => contexts,
     })
   ) {
     return;
   }
 
+  /**
+   * 设置页（控制台第八页）：读字段清单 + 当前值 + 每项来源 + 无效项；写设置项。
+   *
+   * 排在鉴权之后：这里能看到密钥的**掩码**与「配没配」，与 `/config`、`/tools`
+   * 同一档。字段清单由服务端下发，前端只渲染——理由见 `settings/schema.ts` 的
+   * 文件头：生效时机是对实现的断言，两张表迟早会分叉。
+   */
+  if (await handleSettings(req, res, url, rel, settingsRouteOptions())) {
+    return;
+  }
+
+  /**
+   * 音箱通道的生命周期：读状态、启动、重启。
+   *
+   * 排在这里（鉴权之后、与 `/settings` 同档）：启动会读账号凭据去登录米家，
+   * 状态里也可能带失败原因（例如「找不到设备」会把 did 原样带出来）。
+   *
+   * 单独一组路由而不是塞进 `/settings`：它是**动作**不是配置，且「启动中」是个
+   * 瞬态，要与保存设置的 200/409 语义分开（在途 202、缺配置 409）。
+   */
+  if (await handleChannel(req, res, rel, channel)) return;
+
+  /**
+   * `GET /models`：设置页「获取模型」按钮的只读代理。
+   *
+   * 排在鉴权之后（地址能透露在用哪家模型服务，与 `/settings` 同档），位置紧挨
+   * `/settings` 那一块：这两件事回答的是同一个问题——「现在这套模型配置写得对不对」。
+   * 地址与 Key 每次现取，页面刚保存就点也不落一拍。
+   */
+  if (
+    await handleModels(req, res, rel, {
+      resolve: () => {
+        const secrets = getSecretResolver();
+        return {
+          baseURL: secrets.get('OPENAI_BASE_URL'),
+          apiKey: secrets.get('OPENAI_API_KEY'),
+          timeoutMs: store.current.openai.timeoutMs,
+        };
+      },
+    })
+  ) {
+    return;
+  }
   /**
    * 工具清单：读、整份替换、重置，以及调用记录。
    *
@@ -549,7 +743,8 @@ async function handler(
         source: described.source,
         path: described.path,
         hotReload: described.hotReload,
-        mtime: described.mtime,
+        /** 库里没有覆盖、当前用的就是镜像内置清单 */
+        builtin: described.builtin,
         reloads: described.reloads,
         lastReloadAt: described.lastReloadAt,
         // 同上：`null` 是「没有错误」，键缺失不是
@@ -557,6 +752,8 @@ async function handler(
         // 启动时就退回内置：页面要能说清「你改的那份从未生效过」，
         // 而不是只显示一句「最近一次改动未被采纳」
         fallback: described.fallback,
+        /** 启动时从旧版 `/data/tools.yaml` 导入过一次 */
+        migratedFrom: described.migratedFrom ?? null,
         // 当前清单原文：编辑抽屉要它，否则前端得自己再请求一次
         content: described.content,
         /** 单条清单项：来源、位置、是否关闭、声明原文 */
@@ -811,9 +1008,13 @@ async function handler(
      * `finally` 里收尾，不写在成功分支末尾——播报抛错时最需要这条记录，写在成功
      * 路径上就恰好把它漏掉（spec: 结局如实标注）。
      */
-    const trace = openTrace(requests, settings.requests.enabled);
+    const opened = openCaptures(requests, contexts, settings);
+    const trace = opened?.summary;
+    const capture = opened?.capture;
     const startedAt = Date.now();
     trace?.step('receive', { durationMs: 0 });
+    // `/say` 没有「问题」，但有「要它念什么」——同样的原话记录让详情页保持一致的形状
+    capture?.question(text);
     let error: string | undefined;
     try {
       await speak(text);
@@ -824,7 +1025,12 @@ async function handler(
       trace?.step('speak', { ok: false, durationMs: Date.now() - startedAt, detail: error });
       throw caught;
     } finally {
-      trace?.finish(error ? { outcome: 'failed', error } : { outcome: 'ok' });
+      /*
+       * 只调 `capture.finish`：它内部会把 `finish` 转发给摘要侧（`summary`），
+       * 连「上下文关着、只有摘要」的情况也是（那时挂的是转发壳）。再单独调一次
+       * `trace.finish` 就是两条记录——列表里会看到一次提问重复出现两行。
+       */
+      capture?.finish(error ? { outcome: 'failed', error } : { outcome: 'ok' });
     }
     return json(res, 200, { ok: true, spoke: text });
   }
@@ -845,8 +1051,11 @@ async function handler(
      * 分段只用固定键（`receive` / `tool` / `model` / `speak`），中文名由页面负责——
      * 键要进库，改了会破坏已有记录。
      */
-    const trace = openTrace(requests, settings.requests.enabled);
+    const opened = openCaptures(requests, contexts, settings);
+    const trace = opened?.summary;
+    const capture = opened?.capture;
     trace?.step('receive', { durationMs: 0 });
+    capture?.question(text);
     let stepStartedAt = Date.now();
     let error: string | undefined;
 
@@ -892,6 +1101,7 @@ async function handler(
         trace?.step('speak', { durationMs: Date.now() - stepStartedAt });
       }
       state.messagesHandled += 1;
+      capture?.answer(answer, 'model');
       return json(res, 200, { ok: true, question: text, answer, spoke: shouldSpeak });
     } catch (caught) {
       error = (caught as Error)?.message ?? String(caught);
@@ -899,7 +1109,8 @@ async function handler(
       trace?.step('model', { ok: false, durationMs: Date.now() - stepStartedAt, detail: error });
       throw caught;
     } finally {
-      trace?.finish(error ? { outcome: 'failed', error } : { outcome: 'ok' });
+      // 同上：`capture.finish` 自己会转发给摘要，不要两边都调
+      capture?.finish(error ? { outcome: 'failed', error } : { outcome: 'ok' });
     }
   }
 
@@ -946,7 +1157,7 @@ async function main() {
   syncWordlists(store.overrides);
 
   /**
-   * 工具清单：按「`TOOLS_FILE` → `/data/tools.yaml` → 内置」取值，首启播种一次。
+   * 工具清单：住在设置库里（与四类词表一致）；`TOOLS_FILE` 只是只读挂载。
    *
    * 坏清单只告警、不让服务起不来——普通问答不依赖工具（spec: 写坏了不影响服务）。
    */
@@ -963,11 +1174,8 @@ async function main() {
   const toolEnv = getToolEnvStore({ log });
   setToolEnvView(() => toolEnv.env());
 
-  const tools = new ToolsStore({
-    file: settings.tools.file,
-    log,
-  });
-  tools.startWatching();
+  const settingsDb = openSettingsDb({ file: settingsDbFileFromEnv(), log });
+  const tools = new ToolsStore({ db: settingsDb, log });
 
   const toolDescription = tools.describe();
   const toolNames = describeToolStates(toolStateContext(settings)).map((item) => item.name);
@@ -977,6 +1185,9 @@ async function main() {
     hotReload: toolDescription.hotReload,
     tools: toolNames,
   });
+  if (toolDescription.migratedFrom) {
+    log.info('工具清单已从旧版文件迁移进设置库', { from: toolDescription.migratedFrom });
+  }
   if (toolDescription.error) {
     log.error('工具清单有问题，本次按内置清单提供工具', {
       path: toolDescription.path,
@@ -1025,10 +1236,36 @@ async function main() {
     missingEnv: () => state.missing,
     log,
   });
+  /**
+   * 工具调用往两边各写一份，各自判各自的开关。
+   *
+   * - 摘要侧（`tool_calls` 表）：只看「调了几次、成没成」，开关是 `tools.records`；
+   * - 上下文侧（`request_contexts` 表）：要完整入参与结果，开关是 `requests.context`。
+   *
+   * 两边都关时返回 `undefined`：引擎侧据此完全不做记录，与引入记录之前一致。
+   * **任何时候都返回一个函数也可以**，但省掉一层调用更接近「没这个功能」。
+   */
   const recordToolCall =
     settings.tools.records.enabled && calls.available
-      ? (entry: Parameters<typeof calls.record>[0]) => calls.record(entry)
-      : undefined;
+      ? (entry: Parameters<typeof calls.record>[0]) => {
+          calls.record(entry);
+          currentCapture<RequestCapture>()?.toolCall(entry);
+        }
+      : (entry: Parameters<typeof calls.record>[0]) => {
+          // 摘要关掉时上下文仍可能要：完整入参与结果是「为什么这么答」的核心证据
+          currentCapture<RequestCapture>()?.toolCall(entry);
+        };
+
+  /**
+   * 模型输入输出：只喂上下文侧。
+   *
+   * 摘要侧不看这个——它只关心「模型作答是否完成」，由调用方的 `model` 分段表达。
+   * 这里不判开关：开关关闭时 `currentCapture()` 就是 `undefined`，判断只在
+   * `openCaptures` 一处，避免两个地方对「开没开」各有理解。
+   */
+  const recordPrompt = (entry: PromptRecord) => {
+    currentCapture<RequestCapture>()?.modelCall(entry);
+  };
   if (!recordToolCall) {
     log.warn('工具调用记录已关闭，工具照常执行', {
       reason: !settings.tools.records.enabled ? 'TOOLS_RECORDS_ENABLED=0' : '存储不可用',
@@ -1046,11 +1283,25 @@ async function main() {
     createSessions({
       dir: store.current.memory.dir,
       // 作用域取 `MI_DID`：记忆是「某个音箱的对话」，换音箱不该接着上一台的上下文
-      scope: process.env.MI_DID ?? '',
+      scope: store.current.mi.did,
       silenceMs: store.current.memory.distill.silenceSeconds * 1000,
-      ttlMs: store.current.memory.ttlSeconds * 1000,
+      // 会话页的可见范围 = 历史保留期，不是恢复窗口（`ttlSeconds`）。
+      // 两者的差别正是这个设置要修的那件事：保留 90 天，但重启只接回 10 分钟。
+      ttlMs: historyRetentionMs(store.current.memory.historyRetention),
       log,
     });
+
+  /**
+   * 登录会话。
+   *
+   * 与设置同库（`settings.db`）：连接按路径缓存，这里再开一次拿到的就是 `ConfigStore`
+   * 用的同一个句柄，不会多一个文件。库不可用时退化为进程内会话（重启即全失效），
+   * 详见 `auth-sessions.ts` 文件头。
+   */
+  const authSessions = createAuthSessions({
+    db: openSettingsDb({ file: settingsDbFileFromEnv(), log }),
+    log,
+  });
 
   /**
    * 请求记录存储：一次提问一行，与记忆、工具调用共用 `memory.db`。
@@ -1065,6 +1316,57 @@ async function main() {
     maxRows: settings.requests.maxRows,
     log,
   });
+
+  /**
+   * 请求上下文：逐字提示词、工具入参与结果、模型输出。
+   *
+   * 上限走 `resolve` 现取（与 `devices`、`sessions` 同一条理由）：`maxTraces` 与
+   * `maxChars` 都能在设置页改、保存即生效；构造时抓快照会让「调大了还是被截断」
+   * 变成一个只能靠重启才能验证的谜。
+   *
+   * 脱敏也在这里完成：正文是一个大字符串，日志层按字段名打码的办法不适用，
+   * 所以从凭据解析器取当前已知的取值做字面替换。
+   */
+  const contexts = createContextStore({
+    dir: settings.memory.dir,
+    resolve: () => ({
+      maxTraces: store.current.requests.context.maxTraces,
+      maxChars: store.current.requests.context.maxChars,
+    }),
+    redact: (text) => {
+      let out = text;
+      const secrets = getSecretResolver();
+      for (const name of kNownSecretNames) {
+        const value = secrets.get(name);
+        // 太短的值不做替换：一是几乎必然误伤正常文本，二是它本来也不像凭据
+        if (value && value.length >= 6) out = out.split(value).join('***');
+      }
+      return out;
+    },
+    log,
+  });
+  if (!settings.requests.context.enabled || !contexts.available) {
+    log.warn('请求上下文采集已关闭，问答照常进行（控制台详情页会显示关闭原因）', {
+      reason: !settings.requests.context.enabled ? 'REQUESTS_CONTEXT_ENABLED=0' : '存储不可用',
+    });
+  }
+
+  /**
+   * 语音入口用的采集器工厂（交给 `createConfig` 注入进引擎）。
+   *
+   * 与 HTTP 入口共用 `openCaptures`：两个入口的记录形状、开关判断、挂载方式
+   * 只有这一份，否则「语音那条的记录少了一段」会变成一个查不出的偏差。
+   */
+  /**
+   * 语音入口的采集器。
+   *
+   * `source: 'voice'` 让请求记录里能看出这一条是「对音箱说的」——以前它与接口
+   * 提问在记录里长得一模一样。
+   */
+  const openCapturesFor = (current: AppSettings, traceId: string) => {
+    if (!traceId) return undefined;
+    return openCaptures(requests, contexts, current, traceId, { source: 'voice' })?.capture;
+  };
   if (!settings.requests.enabled || !requests.available) {
     log.warn('请求记录已关闭，问答照常进行（控制台「请求记录」页将显示关闭原因）', {
       reason: !settings.requests.enabled ? 'REQUESTS_RECORDS_ENABLED=0' : '存储不可用',
@@ -1089,6 +1391,37 @@ async function main() {
   }
 
   /**
+   * 音箱通道的生命周期。
+   *
+   * 构造在这里（HTTP 路由要用它），启动放在监听之后：`listen` 先起来，页面在登录
+   * 期间也能看到「启动中」，而不是整个进程等米家登录完才响应。
+   *
+   * 依赖全部现取现算：`missing`/`createConfig` 都用 `store.current`，于是「页面保存后
+   * 再点启动」读到的是保存后的配置，不需要重建这个实例。凭据指纹在组装成功时同步，
+   * 热加载与重启共用同一个比对口径。
+   */
+  const channel = createChannel({
+    missing: () => describeMissing(store.current).map((item) => item.name),
+    createConfig: () =>
+      createConfig(store.current, log, recordToolCall, recordPrompt, (traceId) =>
+        openCapturesFor(store.current, traceId),
+      ),
+    start: (config, options) =>
+      MiGPT.start(config as MiGPTConfig, {
+        onReady: () => {
+          // 启动 / 重启成功后同步指纹：否则下一次热加载必然判成「凭据变了」，白断连接池。
+          // 登录成功这一刻的配置就是引擎实际在用的那份。
+          state.credentialsFingerprint = clientCredentialFingerprint(store.current.openai.model);
+          options.onReady();
+        },
+      }),
+    stop: () => MiGPT.stop(),
+    // `MiService` 是模块级单例：不清的话新账号可能沿用旧会话，换 did 时设备对象仍是上一台
+    resetLogin: () => MiService.reset(),
+    log,
+  });
+
+  /**
    * 旧版本把运行期配置写在 `/data/app.yaml`；本版本只从设置库读，那份从此成为孤儿。
    * 删用户的数据是危险动作、读它会让真相重新分裂，所以只探测并告警——否则升级后
    * 用户只会看到页面一片默认值，却不知道为什么原先的配置不生效了。
@@ -1111,6 +1444,17 @@ async function main() {
     applyLogSettings(next.log);
     state.invalid = next.invalid;
 
+    /**
+     * 缺失项随每次重载重算。
+     *
+     * 以前只在 `main()` 里算一次，于是「页面里填好模型 Key」→ 配置热加载成功 →
+     * `/health` 照旧报缺 → `/api/ask` 继续 503，只有重启才能让服务承认已经配好了。
+     * 这一行让「保存即生效」对健康信息也成立。
+     */
+    const missingDetail = describeMissing(next);
+    state.missingDetail = missingDetail;
+    state.missing = missingDetail.map((item) => item.name);
+
     if (next.configFile.error) {
       log.error('设置库里的配置有问题，继续沿用上一份好的配置', {
         error: next.configFile.error,
@@ -1132,31 +1476,28 @@ async function main() {
      */
     syncWordlists(store.overrides);
 
-    if (!state.engineReady) return;
-    try {
+    /**
+     * 通道没在跑就不必往引擎送配置：`applyConfig` 会重建 `ChatBot`，而在没启动时
+     * 那份 `config` 还没人用。启动时会按 `store.current` 现组装，不会漏掉这次保存。
+     *
+     * 具体的「就绪才送 / 凭据变了才重建客户端 / 组装失败不弄坏在跑的引擎」在
+     * `live-config.ts`——那里能被测试直接打到。
+     */
+    const result = applyLiveConfig({
+      settings: next,
+      channelState: channel.status().state,
       // 热加载时把「当前这份」回调也送进去：Windows 换成新库、或用开关关掉记录时
       // 只有这一处会重新组装配置，漏传的话记录会继续往旧库写。
-      /**
-       * 只有凭据真的变了才重建模型客户端。
-       *
-       * `OpenAI.init` 里是 `this._client ??= new OpenAIClient(...)`：客户端已存在时，
-       * 新 `apiKey` 会被**完全忽略**。所以换了 Key 必须先把客户端扔掉，否则页面上
-       * 显示新 Key、请求还带旧的——症状只有 401 或计费落在旧账号，几乎查不出来。
-       *
-       * 反过来也不能每次都重建：启动后大部分热加载改的是提示词、开关这类东西，
-       * 每次都重建会白白切断连接池与 keep-alive。
-       */
-      const fingerprint = clientCredentialFingerprint(next.openai.model);
-      const credentialsChanged = fingerprint !== state.credentialsFingerprint;
-      MiGPT.applyConfig(createConfig(next, log, recordToolCall), { credentialsChanged });
-      state.credentialsFingerprint = fingerprint;
-      log.info('音箱通道已按新配置生效（轮询未中断）', {
-        credentialsChanged: credentialsChanged || undefined,
-      });
-    } catch (error) {
-      // 组装失败（比如模型名被清空）不能把在跑的引擎弄坏：留着旧配置继续跑
-      log.error('新配置无法应用到音箱通道，继续用旧配置', { err: error });
-    }
+      createConfig: () =>
+        createConfig(next, log, recordToolCall, recordPrompt, (traceId) =>
+          openCapturesFor(next, traceId),
+        ),
+      applyConfig: (config, options) => MiGPT.applyConfig(config, options),
+      fingerprint: () => clientCredentialFingerprint(next.openai.model),
+      currentFingerprint: state.credentialsFingerprint,
+      log,
+    });
+    if (result.applied) state.credentialsFingerprint = result.fingerprint;
   });
 
   const server = createServer((req, res) => {
@@ -1171,7 +1512,19 @@ async function main() {
      */
     runWithTrace(
       () =>
-        handler(req, res, store, tools, calls, devices, sessions, requests).catch((error) => {
+        handler(
+          req,
+          res,
+          store,
+          tools,
+          calls,
+          devices,
+          sessions,
+          authSessions,
+          requests,
+          contexts,
+          channel,
+        ).catch((error) => {
           const message = (error as Error)?.message ?? String(error);
           const status = (error as { status?: number })?.status ?? 500;
           log.error('请求处理失败', { method: req.method, url: req.url, status, err: error });
@@ -1191,45 +1544,31 @@ async function main() {
     });
   });
 
-  state.missing = missingEnv();
+  state.missingDetail = describeMissing(settings);
+  state.missing = state.missingDetail.map((item) => item.name);
+
+  /**
+   * 配置齐了就自动启动一次，不齐则什么都不做——**但不 return**。
+   *
+   * 以前缺配置时在这里 `return`，把 HTTP 服务的退出、信号处理、通道启动全绑在
+   * 「启动那一刻配置齐不齐」上，于是之后在页面里补完配置也再没有入口启动通道。
+   * 现在缺配置只是「不自动启动」：服务照常在线，页面可以补配置、再点「启动通道」。
+   */
   if (state.missing.length > 0) {
-    log.warn('配置不完整，音箱通道暂不启动', { missing: state.missing });
-    log.warn('补齐环境变量后重启即可工作；/health 可随时查看缺失项');
-    return;
-  }
-
-  let config: ReturnType<typeof createConfig>;
-  try {
-    config = createConfig(settings, log, recordToolCall);
-    // 记下启动时生效的凭据：热加载拿新指纹与它比，才知道要不要重建客户端。
-    // 不记的话第一次热加载必然判成「凭据变了」，等于每改一次提示词就断一次连接池。
-    state.credentialsFingerprint = clientCredentialFingerprint(settings.openai.model);
-  } catch (error) {
-    const message = (error as Error).message;
-    state.missing = ['<config>'];
-    state.speaker = { ready: false, error: message };
-    log.error('配置组装失败', { error: message });
-    return;
-  }
-
-  // 轮询是死循环，不能 await；失败只影响音箱通道，HTTP 仍可报告状态
-  MiGPT.start(config)
-    .then(() => {
-      state.speaker = { ready: true, error: undefined };
-      state.engineReady = true;
-    })
-    .catch((error) => {
-      const message = (error as Error)?.message ?? String(error);
-      state.speaker = { ready: false, error: message };
-      log.error('MiGPT 轮询启动失败', { err: error });
+    log.warn('配置不完整，音箱通道暂不自动启动', { missing: state.missing });
+    log.warn('补齐后在页面上点「启动通道」即可工作；/health 可随时查看缺失项');
+  } else {
+    // 启动是异步的，失败落进通道状态（/health、GET /channel 都能看到），不让进程崩掉
+    channel.start().catch((error) => {
+      log.error('音箱通道启动失败', { err: error });
     });
-
-  log.info('MiGPT 轮询线程已启动，正在连接小米服务…');
+    log.info('正在启动音箱通道，连接小米服务…');
+  }
 
   const shutdown = (signal: string) => {
     log.info('收到退出信号，正在关闭…', { signal });
     server.close(() => process.exit(0));
-    MiGPT.stop().finally(() => process.exit(0));
+    channel.shutdown().finally(() => process.exit(0));
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
