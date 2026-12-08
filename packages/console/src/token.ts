@@ -1,52 +1,59 @@
 /**
- * 凭据保管。
+ * 登录状态的本地判定。
  *
- * 只用 `sessionStorage`（键 `migpt.apiToken`）：
- * - 关标签即失效，符合「凭据不该长期留在共享电脑上」；
- * - 不写 `localStorage`：跨浏览器重启残留；
- * - 不写 Cookie：服务端没有会话机制，只会多一条不必要的攻击面。
+ * # 凭据不再存在浏览器里
  *
- * 凭据本身是服务端已有的 `API_TOKEN`，不引入第二套账号体系（design D4）。
+ * 登录成功后，服务端用 `Set-Cookie` 种下 `HttpOnly` 的 `migpt_token`（`server/src/auth.ts`），
+ * 有效期默认 7 天。页面脚本读不到它，也不该读得到：XSS 拿到的只有「已登录」这个事实。
+ *
+ * 因此这个模块**没有 `getToken()`**——凭据值在页面里根本不存在。它只回答两件事：
+ *
+ * 1. 「这次打开页面时，看起来是否已登录」：Cookie 是否可读由 `document.cookie` 判断
+ *    （`HttpOnly` 的 Cookie 在这里看不到，所以这条判断必然返回「未登录」）。
+ * 2. 兜底：老版本浏览器/环境里 `document.cookie` 不可用时，回落 `sessionStorage`
+ *    里的一个**标记**（不是凭据），保证「刚登录就刷新」不会又弹回登录页。
+ *
+ * 真正的有效性一律由服务端判定：任一受保护接口返回 401 即视为未登录（`main.ts` 统一
+ * 处置）。本地只能给出「看起来」，不能给出「确实」。
  */
 
-const kKey = 'migpt.apiToken';
+const kFlagKey = 'migpt.loggedIn';
+
+/** 内存副本：存储不可用时，本次页面生命周期内仍然记得「刚登录过」 */
+let loggedIn = false;
 
 /**
- * 内存副本。
+ * 看起来是否已登录。
  *
- * `sessionStorage` 在隐私模式或存储被禁用时会抛错，因此所有访问都包在 try 里；
- * 内存副本保证即使存储不可用，当前这一次会话仍能正常工作（只是关标签后必然重登）。
+ * 只看 `sessionStorage` 里的标记：`HttpOnly` Cookie 在 `document.cookie` 里不可见，
+ * 用它判断只会永远得到 false。标记在登录成功时写入、退出登录或 401 时清除。
  */
-let cached: string | undefined;
-
-export function getToken(): string | undefined {
-  if (cached !== undefined) return cached;
+export function hasSession(): boolean {
+  if (loggedIn) return true;
   try {
-    const value = sessionStorage.getItem(kKey);
-    cached = value ?? undefined;
-    return cached;
+    return sessionStorage.getItem(kFlagKey) === '1';
   } catch {
-    return undefined;
+    return false;
   }
 }
 
-export function setToken(token: string) {
-  cached = token;
+/** 登录成功（或首次设置凭据成功）后标记已登录；真凭据已由服务端种进 Cookie */
+export function markLoggedIn() {
+  loggedIn = true;
   try {
-    sessionStorage.setItem(kKey, token);
+    // 只存一个布尔标记，不存凭据值——共享电脑上丢了它也不构成泄露
+    sessionStorage.setItem(kFlagKey, '1');
   } catch {
-    // 存储不可用时只留内存副本，不影响本次会话
+    // 存储不可用：只留内存副本，刷新后回登录页，不影响本次使用
   }
 }
 
-export function clearToken() {
-  cached = undefined;
+/** 退出登录或 401：清标记（Cookie 由服务端的登出接口清除） */
+export function clearSession() {
+  loggedIn = false;
   try {
-    sessionStorage.removeItem(kKey);
+    sessionStorage.removeItem(kFlagKey);
   } catch {
-    // 同上：清不掉内存外的副本也不影响使用
+    // 同上
   }
 }
-
-/** 凭据的不可读呈现：固定长度掩码，不泄露长度信息 */
-export const kMaskedToken = '••••••••';

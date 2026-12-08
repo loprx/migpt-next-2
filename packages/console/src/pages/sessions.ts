@@ -40,8 +40,21 @@ import {
   fetchSessions,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
-import { formatDuration, formatTime } from '../format.js';
-import { badge, card, code, empty, kv, loading, notice, stateDot } from '../ui.js';
+import { formatDuration, formatSeconds, formatTime } from '../format.js';
+import { settingLink } from '../setting-links.js';
+import { openDrawer } from '../trace-drawer.js';
+import {
+  badge,
+  card,
+  code,
+  dataTable,
+  empty,
+  kv,
+  loading,
+  notice,
+  refreshButton,
+  stateDot,
+} from '../ui.js';
 
 /** 单页条数：与服务端默认值一致，翻页偏移按服务端**实际回报**的 limit 计算 */
 const kPageSize = 20;
@@ -121,7 +134,13 @@ function listUnavailable(data: SessionListResponse): HTMLElement {
           'div',
           { class: 'small', style: 'margin-top:6px' },
           isOff
-            ? '会话是按记忆里的对话轮次切分出来的，记忆关着就没有可切的内容。对话本身不受影响。要打开，请把 /data/app.yaml 里的 memory.enabled 设为 true（或去掉 MEMORY_ENABLED=0）后重启。'
+            ? h(
+                'div',
+                null,
+                '会话是按记忆里的对话轮次切分出来的，记忆关着就没有可切的内容。对话本身不受影响。要打开，请到设置页「记忆」组打开',
+                settingLink('memory.enabled', '「工作记忆」'),
+                '，保存即生效。',
+              )
             : '记忆目录不可写或运行时缺少 node:sqlite 时会这样。对话本身不受影响；排查目录权限与运行时版本后再重启。',
         ),
       ),
@@ -138,6 +157,11 @@ function listCard(
 
   if (rows.length === 0) {
     // 只有真的查到了空结果才允许走到这里：上面的 disabled 分支已经拦掉了另两种
+    // 阈值来自服务端（可热改），写死一个数会在改过设置后变成假话；读不到就不写数
+    const silence =
+      typeof data.silenceSeconds === 'number' && Number.isFinite(data.silenceSeconds)
+        ? formatSeconds(data.silenceSeconds)
+        : undefined;
     return card(
       { title: '会话' },
       empty(
@@ -145,7 +169,9 @@ function listCard(
         h(
           'div',
           null,
-          '会话是按记忆里的对话轮次切出来的：和音箱说过话、并且两轮之间超过静默间隔（默认 60 秒）就会分成两段。',
+          silence
+            ? `会话是按记忆里的对话轮次切出来的：和音箱说过话、并且两轮之间超过静默间隔（${silence}）就会分成两段。`
+            : '会话是按记忆里的对话轮次切出来的：和音箱说过话、并且两轮之间超过静默间隔就会分成两段。',
         ),
       ),
     );
@@ -157,55 +183,35 @@ function listCard(
       desc: `${data.scope ? `作用域 ${data.scope}，` : ''}按开始时间倒序；点「查看」看这一段的轮次与工具调用`,
       flush: true,
     },
-    h(
-      'div',
-      { class: 'table-wrap' },
-      h(
-        'table',
-        { class: 'table' },
-        h(
-          'thead',
-          null,
+    // 列名只写一次：表头与窄屏卡片的列名标签同源（见 ui.ts 的 dataTable）
+    dataTable(
+      [
+        { key: 'start', label: '开始时间' },
+        { key: 'turns', label: '轮次' },
+        { key: 'span', label: '跨度' },
+        { key: 'tools', label: '工具' },
+        { key: 'failed', label: '结局' },
+        { key: 'action', label: '操作' },
+      ],
+      rows.map((row) => ({
+        key: `${row.start}-${row.scope ?? ''}`,
+        cells: [
+          formatStamp(row.start),
+          { node: `${row.turns} 条`, class: 'mono' },
+          { node: formatSpan(row.start, row.end), class: 'small' },
+          { node: toolsCell(row.tools), class: 'small' },
+          failedCell(row.failed),
           h(
-            'tr',
-            null,
-            h('th', null, '开始时间'),
-            h('th', null, '轮次'),
-            h('th', null, '跨度'),
-            h('th', null, '工具'),
-            h('th', null, '结局'),
-            h('th', null, '操作'),
+            'button',
+            {
+              class: 'btn btn--outline btn--sm',
+              type: 'button',
+              onclick: () => actions.onOpen(row),
+            },
+            '查看',
           ),
-        ),
-        h(
-          'tbody',
-          null,
-          ...rows.map((row) =>
-            h(
-              'tr',
-              null,
-              h('td', null, formatStamp(row.start)),
-              h('td', { class: 'mono' }, `${row.turns} 条`),
-              h('td', { class: 'small' }, formatSpan(row.start, row.end)),
-              h('td', { class: 'small' }, toolsCell(row.tools)),
-              h('td', null, failedCell(row.failed)),
-              h(
-                'td',
-                null,
-                h(
-                  'button',
-                  {
-                    class: 'btn btn--outline btn--sm',
-                    type: 'button',
-                    onclick: () => actions.onOpen(row),
-                  },
-                  '查看',
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
+        ],
+      })),
     ),
   );
 }
@@ -308,38 +314,40 @@ function summaryBlock(row: SessionRow): HTMLElement {
   ]);
 }
 
-/** 详情卡片：摘要 + 正序轮次 + 真实工具调用 */
-function detailCard(
+/**
+ * 详情正文：摘要 + 正序轮次 + 真实工具调用。
+ *
+ * 只返回内容，不套卡片、不带「返回列表」——外面是抽屉，关闭由抽屉自己负责。
+ * 五种状态（加载中 / 读取失败 / 已清理 / 不存在 / 有数据）的文案都留在这里：
+ * 它们只在「内容被清理」与「标识不对」之间才分得开，散到抽屉外壳里就没法维护。
+ */
+function detailContent(
   state:
     | { kind: 'loading'; row: SessionRow }
     | { kind: 'error'; row: SessionRow; message: string }
     | { kind: 'evicted'; row: SessionRow; reason: string }
     | { kind: 'not-found'; row: SessionRow; message: string }
     | { kind: 'loaded'; data: SessionDetailResponse },
-  actions: { onClose: () => void; onRetry: (row: SessionRow) => void },
+  actions: { onRetry: (row: SessionRow) => void },
 ): HTMLElement {
   const row = state.kind === 'loaded' ? state.data.session : state.row;
 
-  const head = h(
-    'div',
-    { class: 'row' },
-    h(
-      'button',
-      { class: 'btn btn--ghost btn--sm', type: 'button', onclick: actions.onClose },
-      '返回列表',
-    ),
+  const retry =
     state.kind === 'error' || state.kind === 'not-found'
       ? h(
-          'button',
-          {
-            class: 'btn btn--outline btn--sm',
-            type: 'button',
-            onclick: () => actions.onRetry(state.row),
-          },
-          '重试',
+          'div',
+          { class: 'row' },
+          h(
+            'button',
+            {
+              class: 'btn btn--outline btn--sm',
+              type: 'button',
+              onclick: () => actions.onRetry(state.row),
+            },
+            '重试',
+          ),
         )
-      : null,
-  );
+      : null;
 
   let body: Child;
 
@@ -371,7 +379,7 @@ function detailCard(
           h(
             'div',
             { class: 'small', style: 'margin-top:6px' },
-            '它已超出记忆保留窗口，轮次正文不再可查；下面的摘要来自列表里仍然保留的轮次时间戳。',
+            '它已超出「历史对话保留」的期限，轮次正文不再可查；下面的摘要来自列表里仍然保留的轮次时间戳。',
           ),
         ),
       ),
@@ -403,10 +411,7 @@ function detailCard(
     );
   }
 
-  return card(
-    { title: '会话详情', desc: row ? formatStamp(row.start) : undefined },
-    h('div', { class: 'stack' }, head, body),
-  );
+  return h('div', { class: 'stack' }, retry, body);
 }
 
 export async function renderSessions(
@@ -415,7 +420,9 @@ export async function renderSessions(
 ) {
   const listSlot = h('div');
   const pagerSlot = h('div');
-  const detailSlot = h('div');
+  const headSlot = h('div');
+  /** 「刷新」进行中：只影响页头按钮（翻页复用 `busy`，不该让刷新按钮跟着变） */
+  let refreshing = false;
 
   /** 列表状态 */
   let listState:
@@ -428,15 +435,6 @@ export async function renderSessions(
   let limit = kPageSize;
   let busy = false;
 
-  /** 详情状态；`undefined` 表示没选中任何会话 */
-  let detail:
-    | undefined
-    | { kind: 'loading'; row: SessionRow }
-    | { kind: 'error'; row: SessionRow; message: string }
-    | { kind: 'evicted'; row: SessionRow; reason: string }
-    | { kind: 'not-found'; row: SessionRow; message: string }
-    | { kind: 'loaded'; data: SessionDetailResponse };
-
   const paintList = () => {
     if (listState.kind === 'loading') {
       render(listSlot, loading('正在读取会话…'));
@@ -447,18 +445,7 @@ export async function renderSessions(
     if (listState.kind === 'error') {
       render(
         listSlot,
-        card(
-          { title: '会话' },
-          empty(
-            '读取会话列表失败。',
-            h(
-              'div',
-              null,
-              listState.message,
-              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新」重试。'),
-            ),
-          ),
-        ),
+        card({ title: '会话' }, empty('读取会话列表失败。', h('div', null, listState.message))),
       );
       render(pagerSlot, null);
       return;
@@ -495,21 +482,38 @@ export async function renderSessions(
     }
   };
 
-  const paintDetail = () => {
-    if (!detail) {
-      render(detailSlot, null);
-      return;
-    }
+  const paintHead = () => {
     render(
-      detailSlot,
-      detailCard(detail, {
-        onClose: () => {
-          detail = undefined;
-          paintDetail();
-        },
-        onRetry: (row) => void open(row),
-      }),
+      headSlot,
+      h(
+        'div',
+        { class: 'page-head' },
+        h(
+          'div',
+          null,
+          h('h1', { class: 'page-head__title' }, '会话'),
+          h('p', { class: 'page-head__desc' }, '每一段对话从哪开始、到哪结束、用过哪些工具'),
+        ),
+        h(
+          'div',
+          { class: 'row' },
+          refreshButton({ busy: refreshing, onclick: () => void refresh() }),
+        ),
+      ),
     );
+  };
+
+  /** 刷新当前页：置加载态 → 重读 → 无论成败都复位 */
+  const refresh = async () => {
+    if (refreshing) return;
+    refreshing = true;
+    paintHead();
+    try {
+      await load(offset);
+    } finally {
+      refreshing = false;
+      paintHead();
+    }
   };
 
   const load = async (nextOffset: number) => {
@@ -532,32 +536,66 @@ export async function renderSessions(
     }
   };
 
-  const open = async (row: SessionRow) => {
-    detail = { kind: 'loading', row };
-    paintDetail();
-    try {
-      const data = await fetchSession(row.id);
-      if (data.disabled) {
-        // 存储在中途变得不可用（例如记忆被关掉）：说明原因，而不是空详情
-        detail = { kind: 'evicted', row, reason: data.reason ?? '会话存储当前不可用。' };
-      } else {
-        detail = { kind: 'loaded', data };
+  /**
+   * 打开一个会话的详情抽屉。
+   *
+   * 抽屉里加载与重试都只动它自己的内容：列表留在原位，关掉就回到刚才那一行。
+   * 请求回来时抽屉可能已经被关掉（用户连点两行），此时写进已脱离文档的节点没有副作用。
+   */
+  const open = (row: SessionRow) => {
+    let state:
+      | { kind: 'loading'; row: SessionRow }
+      | { kind: 'error'; row: SessionRow; message: string }
+      | { kind: 'evicted'; row: SessionRow; reason: string }
+      | { kind: 'not-found'; row: SessionRow; message: string }
+      | { kind: 'loaded'; data: SessionDetailResponse } = { kind: 'loading', row };
+
+    let content: HTMLElement | undefined;
+    // `load` 定义在抽屉之前，失败时要能关掉它：用一个可变holder，避免闭包捕获未赋值的函数
+    const handle: { close?: () => void } = {};
+
+    const paint = () => {
+      if (content) render(content, detailContent(state, { onRetry: (next) => void load(next) }));
+    };
+
+    const load = async (target: SessionRow) => {
+      state = { kind: 'loading', row: target };
+      paint();
+      try {
+        const data = await fetchSession(target.id);
+        if (data.disabled) {
+          // 存储在中途变得不可用（例如记忆被关掉）：说明原因，而不是空详情
+          state = { kind: 'evicted', row: target, reason: data.reason ?? '会话存储当前不可用。' };
+        } else {
+          state = { kind: 'loaded', data };
+        }
+      } catch (error) {
+        if (error instanceof UnauthorizedError) {
+          options.onUnauthorized();
+          handle.close?.();
+          return;
+        }
+        // 410 与 404 的处置完全不同：前者是「内容被清理」，后者是「地址不对」
+        if (error instanceof ApiError && error.status === 410) {
+          state = { kind: 'evicted', row: target, reason: error.message };
+        } else if (error instanceof ApiError && error.status === 404) {
+          state = { kind: 'not-found', row: target, message: error.message };
+        } else {
+          state = { kind: 'error', row: target, message: describeFailure(error) };
+        }
       }
-    } catch (error) {
-      if (error instanceof UnauthorizedError) {
-        options.onUnauthorized();
-        return;
-      }
-      // 410 与 404 的处置完全不同：前者是「内容被清理」，后者是「地址不对」
-      if (error instanceof ApiError && error.status === 410) {
-        detail = { kind: 'evicted', row, reason: error.message };
-      } else if (error instanceof ApiError && error.status === 404) {
-        detail = { kind: 'not-found', row, message: error.message };
-      } else {
-        detail = { kind: 'error', row, message: describeFailure(error) };
-      }
-    }
-    paintDetail();
+      paint();
+    };
+
+    handle.close = openDrawer({
+      title: '会话详情',
+      subtitle: formatStamp(row.start),
+      render: (body) => {
+        content = body;
+        paint();
+        void load(row);
+      },
+    });
   };
 
   render(
@@ -565,38 +603,20 @@ export async function renderSessions(
     h(
       'div',
       { class: 'stack' },
-      h(
-        'div',
-        { class: 'page-head' },
-        h(
-          'div',
-          null,
-          h('h1', { class: 'page-head__title' }, '会话'),
-          h('p', { class: 'page-head__desc' }, '每一段对话从哪开始、到哪结束、用过哪些工具'),
-        ),
-        h(
-          'div',
-          { class: 'row' },
-          h(
-            'button',
-            { class: 'btn btn--outline', type: 'button', onclick: () => void load(offset) },
-            '刷新',
-          ),
-        ),
-      ),
+      headSlot,
       listSlot,
       pagerSlot,
-      detailSlot,
       notice(
         'info',
         h(
           'div',
           { class: 'small' },
-          '会话是按对话轮次的时间切分出来的（两轮间隔超过静默时长即另起一段），只读、不可编辑；轮次超出记忆保留窗口后会被清理。',
+          '会话是按对话轮次的时间切分出来的（两轮间隔超过静默时长即另起一段），只读、不可编辑；轮次超过「历史对话保留」的期限后会被清理，期限可在设置页「记忆」组修改。',
         ),
       ),
     ),
   );
 
+  paintHead();
   await load(0);
 }

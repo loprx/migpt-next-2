@@ -17,6 +17,7 @@ import { renderRequests } from './pages/requests.js';
 import { renderSessions } from './pages/sessions.js';
 import { renderSettings } from './pages/settings.js';
 import { renderTools } from './pages/tools.js';
+import { navigate } from './router.js';
 
 export interface NavEntry {
   id: string;
@@ -36,11 +37,20 @@ export interface NavEntry {
  *   而不是在这里直接引用 `main.ts` 的私有函数，是为了让本模块不依赖外壳。
  */
 export function navPlan(onUnauthorized: () => void): NavEntry[] {
+  /**
+   * 「去补配置 / 去设置页」的统一入口。
+   *
+   * 由导航层注入而不是页面自己 `import navigate`：概览页与工具页都要跳设置页的某个
+   * 分组，而它们不该各自知道路由怎么拼——两处拼法一分叉，就会出现一个能跳、一个
+   * 跳到别处的怪现象。
+   */
+  const goto = (id: string, sub?: string) => navigate(id, false, sub);
+
   return [
     {
       id: 'overview',
       label: '概览',
-      handler: (container) => renderOverview(container, { onUnauthorized }),
+      handler: (container) => renderOverview(container, { onUnauthorized, goto }),
     },
     {
       id: 'debug',

@@ -3,22 +3,36 @@
  *
  * 凭据即服务端已有的 `API_TOKEN`（design D4）。这里不做任何本地格式校验——
  * token 是任意字符串，长度和字符集由部署者决定，前端猜规则只会产生假的失败。
- * 唯一的判据是服务端：以该凭据请求 `GET /config`。
+ * 唯一的判据是服务端：`POST /auth/login` 比对凭据并签发一条登录会话
+ * （Cookie 里是会话令牌，不是凭据原文）。
  *
  * 三种结局要分清，它们对用户的含义完全不同：
- * - 校验通过且服务确实启用了鉴权 → 进控制台；
- * - 校验通过但**任何凭据**都通过 → 服务没设 `API_TOKEN`，登录门形同虚设，必须明说；
+ * - 校验通过且服务确实启用了鉴权 → 进控制台（Cookie 已由服务端种好）；
+ * - 校验通过但**任何凭据**都通过 → 服务没设 `API_TOKEN`，此时不放行，转首次设置页；
  * - 401 → 凭据错，停在原地。
+ *
+ * 凭据值不进任何浏览器存储：登录成功后页面只知道「已登录」这个事实。
  */
 
-import { ApiError, checkToken } from './api.js';
+import { ApiError, UnauthorizedError, login } from './api.js';
 import { h, render } from './dom.js';
-import { setToken } from './token.js';
+import { markLoggedIn } from './token.js';
 import { notice } from './ui.js';
 
 export interface LoginCallbacks {
   /** 校验通过后进入控制台 */
   onSuccess: () => void;
+  /**
+   * 校验时发现服务端**根本没有**登录凭据（任何凭据都放行）。
+   *
+   * 正常路径下这不会发生：启动分支已经用 `/health` 判断过，没凭据的实例直接进
+   * 首次设置页。这里处理的是两者短暂不一致的窄场景（换了实例、库没挂上就重启）。
+   * 旧行为是放行并挂一条警告；现在改交回给调用方，由它渲染首次设置页——放行等于
+   * 在首次设置页之外留了一条后门。
+   *
+   * @param typed 用户刚输入的值，作为设置页的初值
+   */
+  onNeedsSetup: (typed: string) => void;
 }
 
 /**
@@ -31,7 +45,7 @@ export function renderLogin(container: HTMLElement, callbacks: LoginCallbacks, r
     type: 'password',
     name: 'api-token',
     autocomplete: 'current-password',
-    placeholder: '粘贴 API_TOKEN',
+    placeholder: '输入密码',
     spellcheck: 'false',
   }) as HTMLInputElement;
 
@@ -64,42 +78,31 @@ export function renderLogin(container: HTMLElement, callbacks: LoginCallbacks, r
         event.preventDefault();
         const candidate = input.value.trim();
         if (!candidate) {
-          showMessage(notice('bad', '请输入 API_TOKEN。它由部署时的环境变量 API_TOKEN 决定。'));
+          showMessage(notice('bad', '请输入密码。'));
           input.focus();
           return;
         }
 
         setBusy(true);
         try {
-          const result = await checkToken(candidate);
+          const result = await login(candidate);
 
-          if (result === 'invalid') {
-            showMessage(
-              notice(
-                'bad',
-                h('div', null, '凭据无效。'),
-                h(
-                  'div',
-                  { class: 'small' },
-                  '请确认它等于服务端环境变量 API_TOKEN 的值。若刚改过该变量，需要重启服务后才会生效。',
-                ),
-              ),
-            );
-            input.select();
+          // 服务端没设 API_TOKEN，任何输入都能「登录成功」。
+          // 不能放行——那等于给首次设置页留了一条绕过入口。把用户交给首次设置
+          // 表单，并把他刚输入的值带过去，省掉一次重复输入。
+          if (result.authDisabled) {
+            callbacks.onNeedsSetup(candidate);
             return;
           }
 
-          // 'auth-disabled' 说明服务端没设 API_TOKEN——此时任何输入都能进来。
-          // 仍然放行（否则用户在未启用鉴权的实例上会被永久挡在门外），
-          // 但必须在概览页持续可见地提醒，而不是登录时说一句就消失。
-          setToken(candidate);
-          if (result === 'auth-disabled') {
-            sessionStorage.setItem('migpt.authDisabled', '1');
-          } else {
-            sessionStorage.removeItem('migpt.authDisabled');
-          }
+          markLoggedIn();
           callbacks.onSuccess();
         } catch (error) {
+          if (error instanceof UnauthorizedError) {
+            showMessage(notice('bad', '密码错误。'));
+            input.select();
+            return;
+          }
           const hint =
             error instanceof ApiError && error.status === 0
               ? '服务没有响应：请确认它正在运行，且你打开的是同一个服务地址。'
@@ -115,13 +118,8 @@ export function renderLogin(container: HTMLElement, callbacks: LoginCallbacks, r
     h(
       'div',
       { class: 'field' },
-      h('label', { class: 'field__label', for: 'api-token' }, 'API_TOKEN'),
+      h('label', { class: 'field__label', for: 'api-token' }, '密码'),
       input,
-      h(
-        'span',
-        { class: 'field__hint' },
-        '这是服务端的访问凭据，与其它接口用的是同一个值。只保存在本标签页内，关闭后需重新登录。',
-      ),
     ),
     submit,
     message,
@@ -145,11 +143,6 @@ export function renderLogin(container: HTMLElement, callbacks: LoginCallbacks, r
         ),
       ),
       form,
-      h(
-        'div',
-        { class: 'login__foot' },
-        '看不清通道状态或需要排查配置时，即使没有凭据也可以直接访问 /health 查看免鉴权的运行信息。',
-      ),
     ),
   );
 

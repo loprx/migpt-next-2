@@ -28,10 +28,13 @@ import {
   UnauthorizedError,
   fetchDeviceReading,
   fetchDevices,
+  fetchSettings,
+  saveSettings,
 } from '../api.js';
 import { type Child, h, render } from '../dom.js';
 import { formatTime } from '../format.js';
-import { card, code, empty, loading, notice, stateDot } from '../ui.js';
+import { settingLink } from '../setting-links.js';
+import { card, code, dataTable, empty, loading, notice, stateDot } from '../ui.js';
 
 /** 把异常翻译成下一步，而不是只丢一句 message */
 function describeFailure(error: unknown): string {
@@ -95,20 +98,52 @@ function readableCell(row: DeviceRow, canRead: boolean): Child {
  *
  * 入参就用响应类型本身、靠 `kind` 在里面收窄：`Extract<DeviceListResponse, {...}>` 对
  * interface 求不出联合成员，会得到 `never`，属性访问全部报错。
+ *
+ * `onEnable` 只在「能力关闭」时给：这一页就是用户来看设备的地方，让他为了一个开关
+ * 再跳去设置页是绕路。点了直接写库，成功后重读清单——不需要重启进程。
+ * `enabling` 用来禁用按钮并把文案换成进行中，避免重复提交。
  */
-function listProblem(state: DeviceListResponse) {
+function listProblem(state: DeviceListResponse, onEnable?: () => void, enabling = false) {
   if (state.kind === 'disabled') {
     return empty(
       '设备查询能力已关闭。',
       h(
         'div',
         null,
-        h('div', null, `${state.reason ?? 'DEVICES_ENABLED=0'}：当前不会向米家发起任何请求。`),
+        h(
+          'div',
+          null,
+          h(
+            'div',
+            { class: 'row', style: 'gap:4px;flex-wrap:wrap' },
+            '设置页「音箱与设备」组里的',
+            settingLink('devices.enabled', '「控制台设备页」'),
+            '当前是关闭的：不会向米家发起任何请求。',
+          ),
+          state.reason ? h('div', { class: 'small muted' }, state.reason) : null,
+        ),
         h(
           'div',
           { class: 'small', style: 'margin-top:6px' },
-          '对话与其他页面不受影响。要看设备，请把 /data/app.yaml 里的 devices.enabled 设为 true（或设 DEVICES_ENABLED=1）后重启。',
+          '对话与其他页面不受影响。开启后本页立即可用；读数仍是点一下才发起。',
         ),
+        onEnable
+          ? h(
+              'div',
+              { class: 'row', style: 'margin-top:10px' },
+              h(
+                'button',
+                {
+                  class: 'btn btn--primary btn--sm',
+                  type: 'button',
+                  'data-action': 'devices-enable',
+                  disabled: enabling,
+                  onclick: onEnable,
+                },
+                enabling ? '正在打开…' : '打开控制台设备页',
+              ),
+            )
+          : null,
       ),
     );
   }
@@ -133,15 +168,7 @@ function listProblem(state: DeviceListResponse) {
   }
 
   // 清单读取失败：绝不能显示成「账号下没有设备」——那会让人去米家 App 里找
-  return empty(
-    '设备清单读取失败。',
-    h(
-      'div',
-      null,
-      h('div', null, state.reason ?? describeFailure(undefined)),
-      h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新清单」重试。'),
-    ),
-  );
+  return empty('设备清单读取失败。', h('div', null, state.reason ?? describeFailure(undefined)));
 }
 
 /** 读数区的呈现：成功、复用、以及四种失败原因 */
@@ -229,18 +256,7 @@ export async function renderDevices(
     if (listState.kind === 'error') {
       render(
         listSlot,
-        card(
-          { title: '设备' },
-          empty(
-            '读取设备清单失败。',
-            h(
-              'div',
-              null,
-              listState.message,
-              h('div', { class: 'small', style: 'margin-top:6px' }, '可点右上角「刷新清单」重试。'),
-            ),
-          ),
-        ),
+        card({ title: '设备' }, empty('读取设备清单失败。', h('div', null, listState.message))),
       );
       return;
     }
@@ -251,7 +267,14 @@ export async function renderDevices(
     if (data.kind !== 'ok') {
       render(
         listSlot,
-        card({ title: '设备', desc: '账号下可枚举的设备与读数' }, listProblem(data)),
+        card(
+          { title: '设备', desc: '账号下可枚举的设备与读数' },
+          listProblem(
+            data,
+            data.kind === 'disabled' ? () => void enableDevices() : undefined,
+            enabling,
+          ),
+        ),
       );
       return;
     }
@@ -279,69 +302,46 @@ export async function renderDevices(
           title: '设备',
           desc: `${devices.length} 台设备。读数需要手动读取，打开页面不会自动轮询。`,
         },
-        h(
-          'div',
-          { class: 'table-wrap' },
-          h(
-            'table',
-            { class: 'table' },
-            h(
-              'thead',
-              null,
-              h(
-                'tr',
-                null,
-                h('th', null, '名称'),
-                h('th', null, '型号'),
-                h('th', null, '状态'),
-                h('th', null, '读数能力'),
-                h('th', null, '读数'),
-                h('th', null, '操作'),
-              ),
-            ),
-            h(
-              'tbody',
-              null,
-              ...devices.map((row) => {
-                const reading = readings.get(row.name) ?? { kind: 'idle' as const };
-                // 离线设备不提供读数入口：点了也只会得到「离线」这一句
-                const canReadNow = canRead() && row.online && row.readable !== 'no';
+        dataTable(
+          [
+            { key: 'name', label: '名称' },
+            { key: 'model', label: '型号' },
+            { key: 'status', label: '状态' },
+            { key: 'readable', label: '读数能力' },
+            { key: 'reading', label: '读数' },
+            { key: 'action', label: '操作' },
+          ],
+          devices.map((row) => {
+            const reading = readings.get(row.name) ?? { kind: 'idle' as const };
+            // 离线设备不提供读数入口：点了也只会得到「离线」这一句
+            const canReadNow = canRead() && row.online && row.readable !== 'no';
 
-                return h(
-                  'tr',
-                  null,
-                  h('td', null, row.name),
-                  h('td', { class: 'small' }, row.model ? code(row.model) : '—'),
-                  h(
-                    'td',
-                    null,
-                    // 在线/离线只看设备侧状态，和「能不能读」是两件事
-                    row.online ? stateDot('ok', '在线') : stateDot('idle', '离线'),
-                  ),
-                  h('td', { class: 'small' }, readableCell(row, canReadNow)),
-                  h('td', null, readingCell(reading)),
-                  h(
-                    'td',
-                    null,
-                    canReadNow
-                      ? h(
-                          'button',
-                          {
-                            class: 'btn btn--outline btn--sm',
-                            type: 'button',
-                            disabled: busyName === row.name,
-                            onclick: () => void doRead(row.name),
-                          },
-                          busyName === row.name ? '读取中…' : '读取',
-                        )
-                      : row.online
-                        ? null
-                        : h('span', { class: 'small muted' }, '离线不读取'),
-                  ),
-                );
-              }),
-            ),
-          ),
+            return {
+              key: row.name,
+              cells: [
+                row.name,
+                { node: row.model ? code(row.model) : '—', class: 'small' },
+                // 在线/离线只看设备侧状态，和「能不能读」是两件事
+                row.online ? stateDot('ok', '在线') : stateDot('idle', '离线'),
+                { node: readableCell(row, canReadNow), class: 'small' },
+                readingCell(reading),
+                canReadNow
+                  ? h(
+                      'button',
+                      {
+                        class: 'btn btn--outline btn--sm',
+                        type: 'button',
+                        disabled: busyName === row.name,
+                        onclick: () => void doRead(row.name),
+                      },
+                      busyName === row.name ? '读取中…' : '读取',
+                    )
+                  : row.online
+                    ? null
+                    : h('span', { class: 'small muted' }, '离线不读取'),
+              ],
+            };
+          }),
         ),
       ),
     );
@@ -392,6 +392,44 @@ export async function renderDevices(
     }
   };
 
+  /** 正在写 `devices.enabled` 时的提示；失败要留在页面上，不能静默回到关闭态 */
+  let enabling = false;
+  let enableError: string | undefined;
+
+  /**
+   * 就地打开「控制台设备页」。
+   *
+   * 走设置页同一条 `POST /settings`：`devices.enabled` 标的是「立即生效」，设备接口
+   * 每次现读配置，所以写完不必重启——重读一次清单即可。
+   *
+   * 必须带 `revision`：服务端把「没带版本」判成并发冲突。读版本与写入之间若被别人
+   * 改过（409），提示去设置页刷新，不自动重试。
+   */
+  const enableDevices = async () => {
+    enabling = true;
+    enableError = undefined;
+    paint();
+    try {
+      const settings = await fetchSettings();
+      const response = await saveSettings({
+        set: { 'devices.enabled': true },
+        revision: settings.config.revision,
+      });
+      const failed = response.results.find((item) => item.path === 'devices.enabled' && !item.ok);
+      if (failed) enableError = failed.error ?? '这一项没有保存成功';
+    } catch (error) {
+      if (error instanceof UnauthorizedError) {
+        options.onUnauthorized();
+        return;
+      }
+      enableError = describeFailure(error);
+    } finally {
+      enabling = false;
+    }
+    // 成功与失败都重读一次：失败时页面仍在「已关闭」，原因显示在提示里
+    await boot('refresh');
+  };
+
   render(
     container,
     h(
@@ -417,6 +455,8 @@ export async function renderDevices(
         ),
       ),
       listSlot,
+      // 就地打开的失败要留痕：否则页面看起来仍是「已关闭」，用户会以为按钮没响应
+      enableError ? notice('bad', h('div', { class: 'small' }, `没有打开：${enableError}`)) : null,
       notice(
         'info',
         h(

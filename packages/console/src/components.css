@@ -65,6 +65,22 @@ button {
   border-right: 1px solid var(--sidebar-border);
 }
 
+/*
+ * 导航头部：品牌区 + （窄屏才有的）关闭按钮。
+ *
+ * 宽屏下这里只是把品牌区原样摆出来——`display: contents` 让 `.nav__head` 不生成盒子，
+ * `.nav__brand` 的下边框仍然贴着导航栏上沿，与改动前的视觉完全一致。窄屏下它变成一行
+ * flex，关闭按钮靠右。
+ */
+.nav__head {
+  display: contents;
+}
+
+/* 关闭按钮只在窄屏出现：宽屏的导航是常驻侧栏，没有「关掉」这个概念 */
+.nav__close {
+  display: none;
+}
+
 .nav__brand {
   display: flex;
   align-items: center;
@@ -301,6 +317,34 @@ button {
   gap: 6px;
 }
 
+/*
+ * 设置页当前分组的字段网格：宽屏一行两项。
+ *
+ * 之所以不复用 `.grid-2`（`auto-fit, minmax(320px, 1fr)`）：它在 768–900 px 的内容
+ * 宽度下会退回一列（两列至少要 656 px），在超宽屏又可能排出第三列——两处都与
+ * 「宽屏恰好两项」冲突，而它被概览页与记忆页当卡片网格用，改它等于改别的页面。
+ *
+ * `minmax(0, 1fr)` 而不是 `1fr`：长 URL、长用户名要在列内折行，不能让最小内容宽度
+ * 把网格撑破（`1fr` 的隐含下限是 `auto`，即最小内容宽度）。
+ * `align-items: start`：同一行两项一高一矮时不互相拉伸。
+ */
+.settings-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+/*
+ * 占满整行：词表编辑器与多行文本。
+ *
+ * 标在字段行上而不是用 `:has(textarea)` 推断：哪种字段该整宽是产品判断，不是 DOM
+ * 形状的推论——日后换了控件，规则不该跟着漂。
+ */
+.field--full {
+  grid-column: 1 / -1;
+}
+
 /* 标签始终可见；占位文字只放输入示例（规则文档要求） */
 .field__label {
   font-size: 13px;
@@ -350,6 +394,58 @@ button {
 .textarea:disabled {
   background: var(--muted);
   cursor: not-allowed;
+}
+
+/*
+ * 带右侧动作按钮的输入（目前只有密钥的「显示 / 隐藏」）。
+ *
+ * 按钮绝对定位叠在输入框右端，输入框右侧留出按钮宽度——不用 flex 并排，是因为
+ * 设置页的字段行本身已经是横排，再套一层 flex 会让两处对齐规则打架。
+ */
+.input-with-action {
+  position: relative;
+  width: 100%;
+}
+
+.input-with-action .input {
+  padding-right: 40px;
+}
+
+.secret-toggle {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.secret-toggle:hover:not(:disabled) {
+  color: var(--foreground);
+  background: var(--muted);
+}
+
+.secret-toggle:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
+
+.secret-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.secret-toggle__icon {
+  width: 16px;
+  height: 16px;
 }
 
 /* 行内开关（「用音箱朗读回复」） */
@@ -580,6 +676,59 @@ button {
   border-bottom-right-radius: 8px;
 }
 
+/* ---------- 请求记录：消息列 ---------- */
+
+/*
+ * 「用户说了什么 / 答了什么」这一列。
+ *
+ * 行高不能跟着摘要涨：一句 200 字的中文能把整行撑到五六行，一页 30 条就没法扫读了。
+ * 所以每条摘要都限制在两行内（`-webkit-line-clamp`），完整内容点开抽屉看——
+ * 摘要列的作用是「认出这一条是哪次提问」，不是阅读正文。
+ */
+.cell-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 200px;
+  max-width: 420px;
+}
+
+.cell-msg__q,
+.cell-msg__text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.cell-msg__q {
+  font-weight: 500;
+}
+
+.cell-msg__a {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+/* 「答」这个字是标签，不参与折行；回答本身可以折 */
+.cell-msg__tag {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.cell-msg__text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 窄屏：「一行一卡」时取消固定宽度，摘要跟着卡片走（规则写进唯一的窄屏块） */
+
 /* ---------- 分段标签 ---------- */
 
 .tabs {
@@ -687,6 +836,48 @@ button {
   color: var(--destructive);
 }
 
+/*
+ * 从别处跳过来时短暂高亮的那一项。
+ *
+ * 用描边而不是底色：底色会被读成「这一项出错了」；描边只回答「就是这一项」。
+ * 类由 `settings.ts` 在滚动后加上、约 2 秒后移除。
+ */
+.settings-field--flash {
+  border-radius: 8px;
+  box-shadow: 0 0 0 2px var(--ring);
+  transition: box-shadow 0.25s ease;
+}
+
+/* ---------- 可点项名（配置指引） ---------- */
+
+/*
+ * 用 `<button>` 而不是 `<a href>`：跳转走 hash 路由，`<a>` 会把地址栏写成真实链接、
+ * 让「在新标签页打开」看起来可用，而它并不支持。外观上去掉按钮的默认样式，
+ * 只留下划线与正文色——它读起来是句子里的一句话，不是一次操作。
+ */
+.link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.link:hover {
+  text-decoration-color: var(--foreground);
+}
+
+.link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 /* ---------- 空态 / 提示 ---------- */
 
 /* 空态必须写清「现在什么情况 + 下一步做什么」，不能只说「暂无数据」 */
@@ -709,6 +900,45 @@ button {
 .empty__hint {
   font-size: 13px;
   line-height: 1.6;
+}
+
+/*
+ * 加载占位：转圈 + 一句话。
+ *
+ * 与空态共用 `.empty` 的排版（位置一致，页面不会因为「加载态 → 空态」跳一下），
+ * 只是从纵向栈改成横向：转圈在左、文字在右，同一行里读完。
+ *
+ * 转圈用 `border` 三段透明 + 一段当前色，靠 `transform: rotate` 转：比 SVG 少一个
+ * 节点、比 `background-image` 少一次请求，还自动跟随 `currentColor`（深色与禁用态
+ * 都不用另配颜色）。
+ */
+.empty--loading {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+@keyframes console-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinner {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border: 2px solid transparent;
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: console-spin 0.8s linear infinite;
+}
+
+/* 按钮里的转圈与文字同高：16 px 会把 32 px 的小号按钮撑变形 */
+.spinner--sm {
+  width: 14px;
+  height: 14px;
+  border-width: 2px;
 }
 
 .notice {
@@ -833,18 +1063,12 @@ button {
   gap: 14px;
 }
 
-.login__foot {
-  margin-top: 14px;
-  font-size: 12px;
-  color: var(--muted-foreground);
-  line-height: 1.6;
-}
-
 /* ---------- 抽屉 ---------- */
 
 /*
- * 本版两个页面都没有打开抽屉，样式先按规则文档备好：将来请求详情面板会用到。
- * 组件预览页把这两种容器静态摆出来，保证它不会在无人察觉的情况下坏掉。
+ * 组件预览页把 `.drawer*` 两种容器静态摆出来，保证它不会在无人察觉的情况下坏掉。
+ * `.trace-drawer*` 是真正打开的那只（请求记录的「本次调用」与调试页共用），
+ * 挂在 `body` 上、固定定位，所以不依赖任何父级的 `overflow`。
  */
 
 .drawer-overlay {
@@ -878,6 +1102,182 @@ button {
   padding: 16px;
   overflow-y: auto;
   flex: 1;
+}
+
+/*
+ * 真正打开的侧边抽屉。
+ *
+ * 宽度取 min(720px, 100vw - 48px)：提示词与请求 JSON 是等宽长行，420px 下每行只能
+ * 放十几个字符，读起来比不折叠还费劲。小屏上留一条边，用户能看出「后面还有列表」。
+ */
+.trace-drawer {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+
+.trace-drawer__overlay {
+  position: absolute;
+  inset: 0;
+  background: var(--overlay);
+  /*
+   * 入场与退场都靠 `opacity`：遮罩从透明淡入，关闭时淡出。
+   * 默认值是「关闭态」，节点挂上后由脚本加 `trace-drawer--open` 拨到 1——
+   * 这样过渡方向由类决定，不需要在脚本里写两次时长（spec 要求时长只在样式表）。
+   */
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.trace-drawer__panel {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(720px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  background: var(--background);
+  border-left: 1px solid var(--border);
+  box-shadow: 0 0 32px var(--overlay);
+  /* 安全区：横屏刘海在左、竖屏底部指示条在下，正文都要能滚到 */
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  overscroll-behavior: contain;
+  /* 从右侧滑入；关闭时反向滑出（`--closing` 把位移拨回 100%） */
+  transform: translateX(100%);
+  transition: transform 0.18s ease;
+}
+
+.trace-drawer--open .trace-drawer__overlay {
+  opacity: 1;
+}
+
+.trace-drawer--open .trace-drawer__panel {
+  transform: none;
+}
+
+/*
+ * 退场：把两个属性拨回关闭态。不必另写新值——它们就是上面声明的默认值，
+ * 这里只保证在 `--open` 同时存在时也以关闭为准（`.trace-drawer--closing`
+ * 由脚本加在根节点上，与 `--open` 互斥切换）。
+ */
+.trace-drawer--closing .trace-drawer__overlay {
+  opacity: 0;
+}
+
+.trace-drawer--closing .trace-drawer__panel {
+  transform: translateX(100%);
+}
+
+.trace-drawer__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+
+.trace-drawer__titles {
+  min-width: 0;
+}
+
+.trace-drawer__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 0;
+}
+
+.trace-drawer__body {
+  flex: 1;
+  padding: 12px 16px 24px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 抽屉里的分区：白底、细边框，与列表卡片同一套观感 */
+.trace-drawer__section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.trace-drawer__section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 分区内的小标题（「实际发给模型的 JSON」这类） */
+.trace-drawer__label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  margin-top: 2px;
+}
+
+/*
+ * 抽屉摘要里的原话与回答。
+ *
+ * 收紧段落间距：抽屉顶部要在一屏内交代「问了什么、答了什么、成没成」，
+ * 三块之间各留 16px 会把状态行推到折叠线以下。
+ */
+.trace-drawer__summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-drawer__msg {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/*
+ * 等宽正文：请求 JSON、工具入参这类「缩进即结构」的内容。
+ *
+ * 折行而不是横向滚动：请求体里最长的是一条 `content`，横向滚动时用户永远看不见
+ * 句子后半段；折行会让缩进看起来跳一下，但内容能读全——排障时读全更重要。
+ */
+.trace-drawer__json {
+  margin: 0;
+  padding: 10px;
+  /*
+   * 不在块内再设滚动区：抽屉本身已经能滚，里面再套一个会让人在两层滚动条之间
+   * 来回找。长内容的限高交给上面的「折叠 + 展开全文」。
+   */
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  tab-size: 2;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+/* 窄屏：抽屉占满，留 16px 的边只是为了看见「背后还有页面」 */
+@media (width <= 640px) {
+  .trace-drawer__panel {
+    width: calc(100vw - 16px);
+  }
+}
+
+/* 抽屉打开期间锁住背景滚动，否则手指在遮罩上滑动会把页面滚走 */
+body.trace-drawer-open {
+  overflow: hidden;
 }
 
 /* 预览页用的定位容器：让绝对定位的抽屉有一个参照物 */
@@ -962,4 +1362,655 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/*
+ * 添加行：输入框占满剩余宽度，按钮贴着右侧。
+ * 不能用 `.row`：`.input` 是 `width: 100%`，在 flex 行里会把按钮挤到下一行。
+ */
+.wordlist__add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+/*
+ * 控件行：输入框占满剩余宽度，单位与行内按钮（「获取模型」）贴着右端。
+ *
+ * 用 flex 而不是 `.row`：`.input` 是 `width: 100%`，在普通 flex 行里会把单位挤到
+ * 下一条基线上；这里给输入框 `flex: 1 1 0` + `min-width: 0`，它会先收缩。
+ */
+.field__control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field__control > .input,
+.field__control > .textarea,
+.field__control > select {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+/* 单位、按钮这类附属物不参与伸展 */
+.field__control > .btn,
+.field__control > .small {
+  flex: 0 0 auto;
+}
+
+/*
+ * 开关类字段只有一个复选框：让它参与伸展会把原生方框拉成整行宽、方框画在中间，
+ * 看起来像「所有复选框都居中了」。固定尺寸、贴左。
+ */
+.field__control input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+/*
+ * 提示图标：默认只有一枚灰色 (i)，鼠标悬停 / 键盘聚焦时用原生 title 出提示。
+ *
+ * 只收两类：一是「下一步去哪儿做」（如保存后要点启动通道），二是「保存会付出什么
+ * 代价」（如当前地址当场失效、其它浏览器被退回登录页）。后者用警示色 (`.tip--warn`)。
+ * 「为什么这一项不能改」仍写在正文里——那是当下处境，不是可以悬停丢掉的补注。
+ */
+.tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted-foreground);
+  cursor: help;
+}
+
+.tip svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* 带代价的提示（「立即生效但会中断」的后果）：警示色，与普通 (i) 区分开 */
+.tip--warn {
+  color: var(--warning);
+}
+
+/* ==========================================================================
+ * 窄屏布局（视口 < 768 px）
+ * ==========================================================================
+ *
+ * ## 唯一断点与 767.98px 的写法
+ *
+ * 控制台只有一个业务断点：768 px。以下全部规则都写在 `max-width: 767.98px` 里，
+ * 而不是 `767px`——设备像素比不为 1 时，视口 CSS 宽度可以落在 767.5 这样的亚像素上，
+ * `max-width: 767px` 与 `min-width: 768px` 之间会留下一个空档：两套规则都不命中，
+ * 抽屉与侧栏会同时「半生效」。.98 让两段恰好首尾相接。
+ *
+ * **不要把这个 .98 清理成整数**：它看着像笔误，实际是断点闭合用的。
+ *
+ * ## 形态都在这里，页面代码不感知视口
+ *
+ * 顶栏、抽屉、表格卡片化全部由本块决定；页面函数只渲染一份 DOM
+ * （`shell.ts` 的顶栏/抽屉、`ui.ts` 的 dataTable）。切换视口不触发重新渲染，
+ * 页面里没提交的输入因此不会丢。
+ */
+
+/* ---------- 顶栏与遮罩：宽屏不显示 ---------- */
+
+/*
+ * 顶栏在宽屏完全退场（`display: none`），窄屏才出现。
+ * 用 `display` 而不是 `visibility`：它在宽屏不该占据任何高度，也不该被 Tab 到。
+ */
+.topbar {
+  display: none;
+}
+
+.nav-overlay {
+  display: none;
+}
+
+/* ---------- 窄屏块 ---------- */
+
+@media (max-width: 767.98px) {
+  /*
+   * 外壳从「左右两栏」变成「上下两块」：顶栏在上、内容区占满剩余高度并自己滚动。
+   *
+   * 用 flex 而不是 `height: calc(100dvh - 48px)`：顶栏实际高度由内容与安全区决定
+   * （48 px 只是 `min-height`，加上边框与 `env()` 会略高），写死一个减数会差 1–2 px，
+   * 表现为页面本身多出一条滚动条。`min-height: 0` 让内容区在 flex 里能真正收缩。
+   */
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  /*
+   * 顶栏：48 px，左侧汉堡、中间标题、右侧退出。
+   * 高度用 `min-height`：系统字号放大时标题折行会把顶栏撑高，固定高度会裁字。
+   */
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    /* 顶栏固定高度不参与收缩：内容区拿走剩下的全部高度 */
+    flex-shrink: 0;
+    min-height: 48px;
+    padding: 2px 8px;
+    /* 安全区：横屏 iPhone 的刘海在左，`env()` 不支持的浏览器求值为 0 */
+    padding-left: max(8px, env(safe-area-inset-left));
+    padding-right: max(8px, env(safe-area-inset-right));
+    padding-top: max(2px, env(safe-area-inset-top));
+    background: var(--sidebar);
+    border-bottom: 1px solid var(--sidebar-border);
+    position: relative;
+    z-index: 2;
+  }
+
+  .topbar__burger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    /* 44×44 是触控最小可点尺寸；比 36px 的按钮大一圈，拇指才好按 */
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--sidebar-foreground);
+    cursor: pointer;
+  }
+
+  .topbar__burger:hover {
+    background: var(--sidebar-accent);
+  }
+
+  .topbar__burger-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  /* 标题占满剩余宽度并随页面名更新；过长时截断而不挤压右侧退出按钮 */
+  .topbar__title {
+    flex: 1;
+    min-width: 0;
+    font-size: 15px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar__exit {
+    flex-shrink: 0;
+  }
+
+  /*
+   * 抽屉：同一个 `.nav`，窄屏改为贴着左边的浮层。
+   * `translateX(-100%)` 而不是 `display: none`，这样打开/关闭有过渡动画，
+   * 且关闭后仍在文档流之外（`position: fixed`），不占内容宽度。
+   */
+  .nav {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    /* 抽屉宽度取 min：小屏上留一条边给遮罩，用户能看出「后面还有页面」 */
+    width: min(280px, 80vw);
+    z-index: 20;
+    transform: translateX(-100%);
+    transition: transform 0.18s ease;
+    /*
+     * 安全区：抽屉从屏幕顶端开始，横屏刘海会压住品牌区；竖屏底部指示条会盖住
+     * 「退出登录」。两处都留出来。
+     */
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    /* 抽屉阴影取遮罩色：深色下 `--overlay` 更实，阴影跟着主题一起变，不写死黑 */
+    box-shadow: 0 0 24px var(--overlay);
+    overflow-y: auto;
+  }
+
+  .shell--nav-open .nav {
+    transform: none;
+  }
+
+  /* 抽屉头部：品牌与关闭按钮并排 */
+  .nav__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--sidebar-border);
+  }
+
+  .nav__head .nav__brand {
+    border-bottom: 0;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .nav__close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    margin-right: 8px;
+    flex-shrink: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--sidebar-foreground);
+    cursor: pointer;
+  }
+
+  .nav__close:hover {
+    background: var(--sidebar-accent);
+  }
+
+  .nav__close-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  /* 导航项在触屏上高一点：34px 对拇指偏窄，44px 是通行下限 */
+  .nav__item {
+    min-height: 44px;
+  }
+
+  /* 遮罩：抽屉打开时才出现，点击它关闭 */
+  .nav-overlay {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    background: var(--overlay);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
+  }
+
+  .shell--nav-open .nav-overlay {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* 抽屉打开时锁住背景滚动：否则手指在遮罩上滑动会把页面滚走 */
+  body.shell--nav-open {
+    overflow: hidden;
+  }
+
+  /*
+   * 内容区：从顶栏下方开始，占满剩余高度并自己滚动。
+   * 左右 24 → 16 px：手机上 24 px 的留白会吃掉两成屏宽。
+   */
+  .main {
+    flex: 1;
+    /* flex 子项默认 `min-height: auto`，内容一长就会把顶栏挤出视口；归零后它才滚动 */
+    min-height: 0;
+    padding: 16px;
+    padding-left: max(16px, env(safe-area-inset-left));
+    padding-right: max(16px, env(safe-area-inset-right));
+    overflow-y: auto;
+  }
+
+  /* 卡片内边距同步收窄 */
+  .card__body {
+    padding: 12px;
+  }
+
+  .card__head {
+    padding: 12px;
+  }
+
+  /*
+   * 设置页字段回到一列。
+   *
+   * 手机内容宽度只有 358 px（390 − 左右 16），两列各 171 px 连一个带单位的数字框
+   * 都放不下。整宽字段的 `grid-column: 1 / -1` 在单列下自然等于整行，不必另写。
+   */
+  .settings-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 小号按钮提到 40 px：32 px 在手机上系统性地点不中 */
+  .btn--sm {
+    min-height: 40px;
+  }
+
+  /* ---------- 页头与卡片标题：纵向排列 ---------- */
+
+  /*
+   * 页头从「标题左 / 动作右」改为上下两行。
+   * 一行放不下时宁可换行，也不要把标题压成两三行、或把按钮挤成半截。
+   */
+  .page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .page-head > .row {
+    justify-content: flex-start;
+  }
+
+  /* 卡片标题行同理：标题在上，动作换行后靠左 */
+  .card__head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .card__head > .row {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  /* 键值列表在窄屏不预留下限：`minmax(120px, max-content)` 会把值挤成窄条 */
+  .kv {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .kv__k {
+    margin-top: 6px;
+  }
+
+  /* ---------- 表格卡片化 ---------- */
+
+  /*
+   * 表格改成「一行一卡」。`<table>` 结构保留（读屏与既有测试都靠它），只换视觉：
+   * - 表头移出视觉流但仍可被读屏读到（`position: absolute` + 1px 裁剪）；
+   * - 每个数据格前用 `data-label` 显示列名，列名与表头同源生成，不会漂开；
+   * - 跨列行（工具页配置面板、删除确认）没有 `data-label`，不显示标签、占满整卡。
+   */
+  .table-wrap {
+    overflow-x: visible;
+  }
+
+  .table {
+    display: block;
+    font-size: 14px;
+  }
+
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .table tbody {
+    display: block;
+    padding: 8px;
+  }
+
+  .table tr {
+    display: block;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 8px 12px;
+  }
+
+  /* 卡片之间留 8px；首行不需要额外上边距，`tbody` 的内边距已经给过 */
+  .table tr + tr {
+    margin-top: 8px;
+  }
+
+  /*
+   * 行内面板与确认条要和它上面那条工具**合成一张卡**，而不是另起一张。
+   *
+   * 另起一张卡时，用户会以为「search_places 的配置」是清单里的下一条记录。
+   * 这里把上一条的下圆角、面板的上圆角与边框接缝去掉，视觉上接在一起。
+   * `:has()` 在目标浏览器（Chrome 105+ / Safari 15.4+ / Firefox 121+）都可用，
+   * 不支持时只是多一条缝，不影响可读与可点。
+   */
+  .table tr:has(+ tr.table__panel),
+  .table tr:has(+ tr.table__notice) {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .table tr.table__panel,
+  .table tr.table__notice {
+    margin-top: 0;
+    border-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+    background: var(--muted);
+  }
+
+  /* 原表格的行分隔线在卡片形态下没有意义，只保留卡片本身的边框 */
+  .table td {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 4px 0;
+    border-top: 0;
+    word-break: break-word;
+  }
+
+  /* 消息列在卡片里跟着卡片走：宽屏的固定宽度到窄屏会把整行撑出横向滚动 */
+  .cell-msg {
+    min-width: 0;
+    max-width: none;
+  }
+
+  /*
+   * 列名标签。宽度固定 84 px：不同列的标签长短不一，若按内容自适应，同一张卡里
+   * 各行的值起始位置就会参差；固定宽度让值对齐成一条竖线，扫读快得多。
+   */
+  .table td[data-label]::before {
+    content: attr(data-label);
+    flex: 0 0 84px;
+    color: var(--muted-foreground);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  /* 跨列行（行内面板、删除确认）：没有列名，内容占满卡片 */
+  .table td:not([data-label]) {
+    display: block;
+    padding: 0;
+  }
+
+  .table td:not([data-label])::before {
+    content: none;
+  }
+
+  /* 操作列内的按钮组在卡片里换行排列，不强制单行 */
+  .table td .row {
+    flex-wrap: wrap;
+  }
+
+  /* 分页条换行显示：一行放不下「第 1–20 条，共 57 条」与两个按钮 */
+  .pager {
+    flex-wrap: wrap;
+  }
+}
+
+/* ---------- JSON 树视图 ---------- */
+
+/*
+ * 树与原文共用同一套等宽字号与底色；树只是把「缩进 + 大括号」换成了可点的层级。
+ * 颜色只做辅助（键暗一点、类型淡一点），类型名始终是文字，不靠颜色认类型——
+ * 与状态点同一条口径。
+ */
+.json-tree {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--muted);
+  padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.json-tree__row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  padding-right: 10px;
+}
+
+/*
+ * 键不折行、值折行。
+ *
+ * 反过来（整行 `overflow-wrap: anywhere`）会让键在 flex 挤压时被逐字断开：`content`
+ * 变成 `co` / `nt` / `en` / `t` 四行，人得把碎字拼回来才知道这是哪个键。键是索引，
+ * 必须一眼可认；长到离谱时按省略号收尾，完整键名在 `title` 里。
+ */
+.json-tree__key {
+  flex: none;
+  max-width: 60%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.json-tree__summary {
+  cursor: pointer;
+  /* 列表标记去掉自绘：不同浏览器对 `::-webkit-details-marker` 的支持不一致 */
+  list-style: none;
+  padding-left: 0;
+}
+
+.json-tree__summary::-webkit-details-marker {
+  display: none;
+}
+
+.json-tree__summary::before {
+  content: "▸";
+  display: inline-block;
+  width: 14px;
+  flex: none;
+  color: var(--muted-foreground);
+}
+
+.json-tree__node[open] > .json-tree__summary::before {
+  content: "▾";
+}
+
+.json-tree__node[open] > .json-tree__summary {
+  margin-bottom: 2px;
+}
+
+.json-tree__sep {
+  color: var(--muted-foreground);
+}
+
+/*
+ * 类型标记：底色区分，文字保留。
+ *
+ * 不用语义色（成功/警告/危险）：那是状态的语汇，拿它标「字符串」会让红绿在页面
+ * 上承担两种意思。这里只用前景色的浓淡。
+ */
+.json-tree__type {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted-foreground);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  line-height: 1.5;
+  background: var(--card);
+}
+
+.json-tree__value {
+  color: var(--muted-foreground);
+  min-width: 0;
+  /* 值可以换行：字符串很长时按词折断，行高会变但内容读得全 */
+  overflow-wrap: anywhere;
+}
+
+.json-tree__note,
+.json-tree__empty {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  padding-right: 10px;
+}
+
+.json-tree__more {
+  padding: 2px 10px 2px 0;
+}
+
+.json-tree__raw {
+  margin: 0;
+  padding: 10px;
+  /*
+   * 用户主动切到原文，就是「我要看全」，所以不再按 800 字折叠；但也不让它把整屏
+   * 吃掉——限高 + 内部滚动，读完留在原处。
+   */
+  max-height: 60vh;
+  overflow: auto;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.json-tree__toolbar {
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* ---------- 加载态按钮 ---------- */
+
+/*
+ * 「刷新」这类原地重读的按钮在请求期间的样子。
+ *
+ * 转圈与文字同处一行，`gap` 由 `.btn` 的 6px 承担；这里只压住两件事：
+ * - 转圈不能被按钮的 `white-space: nowrap` 挤出可视区（`flex-shrink: 0` 在 `.spinner`）；
+ * - 禁用态的 0.5 透明度会让转圈变成一坨灰，`--loading` 下把不透明度还给转圈，
+ *   按钮文字仍按禁用色，看得清「正在做」而不是「坏了」。
+ */
+.btn--loading:disabled {
+  opacity: 0.75;
+}
+
+.btn--loading:disabled .spinner {
+  opacity: 1;
+}
+
+/* ---------- 动效降级 ---------- */
+
+/*
+ * 系统开启「减少动态效果」时，所有过渡与旋转都停掉，但**不能**把时长写成 `0s`：
+ * `transitionend` 就不会再触发，抽屉的收尾只能靠超时兜底，慢 180 ms 才消失。
+ * `0.01ms` 仍会触发结束事件，收尾逻辑不需要为降级模式写第二套分支。
+ *
+ * 放在样式表末尾一处声明，而不是每个组件旁各写一份——分散的降级规则最容易漏。
+ */
+@media (prefers-reduced-motion: reduce) {
+  .trace-drawer__overlay,
+  .trace-drawer__panel,
+  .nav,
+  .nav-overlay,
+  .btn,
+  .card,
+  .settings-field--flash {
+    transition-duration: 0.01ms;
+  }
+
+  .spinner {
+    animation: none;
+  }
 }

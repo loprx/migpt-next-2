@@ -194,6 +194,56 @@ test('能力关闭：给开关名，且不说成「没有设备」', async () =>
   assert.match(text, /DEVICES_ENABLED/, '开关名是唯一可照办的下一步');
   assert.match(text, /对话与其他页面不受影响/);
   assert.doesNotMatch(text, /账号下没有可枚举的设备/);
+  // 这一页就是来看设备的地方：就地给「打开」入口，不让用户为开关再跳设置页
+  assert.ok(button(container, '打开控制台设备页'), '关闭态要就地提供打开按钮');
+});
+
+test('设备页关闭时就地打开：写 devices.enabled 并带上 revision，成功后重读清单', async () => {
+  let enabled = false;
+  const calls = stubFetch((path, init) => {
+    if (path.endsWith('/settings') && (init.method ?? 'GET') === 'GET') {
+      return { body: JSON.stringify({ ok: true, fields: [], config: { revision: 7 } }) };
+    }
+    if (path.endsWith('/settings')) {
+      // 写库成功：之后重读清单就该是「已打开」
+      enabled = true;
+      return {
+        body: JSON.stringify({
+          ok: true,
+          results: [{ path: 'devices.enabled', ok: true }],
+          config: { revision: 8 },
+        }),
+      };
+    }
+    if (path.includes('/devices')) {
+      return {
+        body: JSON.stringify(
+          enabled
+            ? kTwoDevices
+            : { ok: true, kind: 'disabled', reason: 'DEVICES_ENABLED=0' },
+        ),
+      };
+    }
+    return { body: JSON.stringify({ ok: true }) };
+  });
+
+  const container = makeContainer();
+  await renderDevices(container, { onUnauthorized: () => {} });
+  await flush();
+
+  button(container, '打开控制台设备页').click();
+  await flush();
+
+  const post = calls.find((c) => c.path.endsWith('/settings') && c.init.method === 'POST');
+  assert.ok(post, '要发 POST /settings（与设置页同一条路径）');
+  const body = JSON.parse(String(post.init.body));
+  assert.deepEqual(body.set, { 'devices.enabled': true });
+  // 没带版本会被服务端判成并发冲突，项写进去了、响应却是 409
+  assert.equal(body.revision, 7, '写入要带上读到的 config.revision');
+
+  // 成功后重读清单：页面直接从「已关闭」变成设备表
+  await flush();
+  assert.match(textOf(container), /书房插座/);
 });
 
 test('通道未就绪：列出缺哪些环境变量名', async () => {

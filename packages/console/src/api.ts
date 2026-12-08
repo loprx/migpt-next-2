@@ -8,11 +8,11 @@
  * 前缀从页面里的 `<meta name="migpt-base">` 读（服务端发出 HTML 时写入）：页面挂
  * 在站点根上还是 `/migpt` 这样的子路径下，由服务端的 `BASE_PATH` 决定，前端不猜。
  *
- * 凭据用既有的 `Authorization: Bearer <API_TOKEN>`（design D4）。
+ * 凭据不再由页面携带：登录成功后服务端种下 `HttpOnly` Cookie（`server/src/auth.ts`），
+ * 同源请求自动带上。页面里没有凭据值，也就没有可泄漏的一份（design D4）。
  */
 
 import { apiPrefix } from './base.js';
-import { getToken } from './token.js';
 
 /**
  * 服务端返回 401 时的专用错误。
@@ -30,10 +30,18 @@ export class UnauthorizedError extends Error {
 /** 请求失败（非 2xx 且非 401）时携带服务端说明 */
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /**
+   * 服务端给这次请求分配的链路标识。
+   *
+   * 失败响应也带它（服务端在响应体与 `X-Trace-Id` 头各放一份）：调试页要能
+   * 「问一句失败了 → 直接去看那一句到底发了什么」，而这恰恰是最需要看的一次。
+   */
+  traceId?: string;
+  constructor(status: number, message: string, traceId?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.traceId = traceId;
   }
 }
 
@@ -41,8 +49,6 @@ export interface RequestOptions {
   method?: string;
   /** JSON 请求体；会被序列化 */
   body?: unknown;
-  /** 覆盖凭据：登录校验时用候选 token，而不是已保存的那份 */
-  token?: string | null;
   signal?: AbortSignal;
 }
 
@@ -59,9 +65,6 @@ interface FetchResult<T> {
  */
 async function request<T>(path: string, options: RequestOptions = {}): Promise<FetchResult<T>> {
   const headers: Record<string, string> = {};
-  const token = options.token === undefined ? getToken() : options.token;
-
-  if (token) headers.Authorization = `Bearer ${token}`;
 
   let body: string | undefined;
   if (options.body !== undefined) {
@@ -99,20 +102,21 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<F
   }
 
   if (response.status === 401) {
-    const message =
-      (data as { error?: string })?.error ?? '未授权：服务端拒绝了这次请求，请检查 API_TOKEN';
+    const message = (data as { error?: string })?.error ?? '未授权：请先登录控制台。';
     throw new UnauthorizedError(message);
   }
 
   return { status: response.status, data: data as T };
 }
 
-/** 期望成功；非 2xx 抛 ApiError，并带上服务端说明 */
+/** 期望成功；非 2xx 抛 ApiError，并带上服务端说明与链路标识 */
 async function expectOk<T>(path: string, options?: RequestOptions): Promise<T> {
   const { status, data } = await request<T>(path, options);
   if (status < 200 || status >= 300) {
     const message = (data as { error?: string })?.error ?? `请求失败（HTTP ${status}）`;
-    throw new ApiError(status, message);
+    // 失败也带 traceId：调试页据此在失败记录上同样给出「查看本次调用」
+    const traceId = (data as { traceId?: string })?.traceId;
+    throw new ApiError(status, message, typeof traceId === 'string' ? traceId : undefined);
   }
   return data;
 }
@@ -157,6 +161,13 @@ export interface Health {
   ok: boolean;
   configured: boolean;
   missingEnv: string[];
+  /**
+   * 同一批缺失项，带「补完怎么生效」。
+   *
+   * `channel` 项（小米账号、音箱名称）配完要点「启动通道」；`model` / `tool` 项保存
+   * 即生效。概览按它分组给入口，而不是自己再维护一张变量↔类别表。
+   */
+  missingDetail?: Array<{ name: string; fix: 'channel' | 'model' | 'tool' }>;
   configFile?: { path?: string; loaded?: boolean; error?: string; legacyFile?: string };
   runtimeConfig: HealthRuntimeConfig;
   invalidConfig: string[];
@@ -169,11 +180,159 @@ export interface Health {
   basePath?: string;
   /** 当前生效的接口前缀，例如 `/api` 或 `/migpt/api` */
   apiPrefix?: string;
+  /**
+   * 请求记录与上下文采集的生效配置。
+   *
+   * 调试页的「本次会话记录」拿 `records.maxRows` 当页面列表的上限，不再自己写死一个
+   * 数字——页面上看到的条数要与服务端真正会留下的条数同源。老版本服务端没有这组
+   * 字段，读取方按「未知」处理。
+   */
+  requests?: {
+    records?: { enabled?: boolean; maxRows?: number };
+    context?: { enabled?: boolean; maxTraces?: number; maxChars?: number };
+  };
+  /**
+   * 凭据的「有没有、从哪来」（`/health` 免鉴权，因此这里**永远不含掩码与明文**）。
+   *
+   * 启动分支靠它判断「服务端到底有没有登录凭据」：没有就渲染首次设置页，而不是
+   * 渲染一个任何输入都能通过的登录框——后者会让用户以为自己在受保护的界面里。
+   * 可选是因为老版本服务端的响应里没有这个字段，此时按「无法判断」处理（走登录页）。
+   */
+  credentialSources?: Array<{
+    name: string;
+    configured: boolean;
+    source: 'env' | 'store' | 'missing';
+  }>;
 }
 
 /** `/health` 免鉴权，任何情况下都能读；它也是唯一无凭据可用的数据源 */
 export function fetchHealth(signal?: AbortSignal) {
-  return expectOk<Health>('/health', { token: null, signal });
+  return expectOk<Health>('/health', { signal });
+}
+
+/* ---------- /auth/* ---------- */
+
+/** `/auth/session` 的形状：只报状态，不回任何凭据值 */
+export interface AuthSession {
+  ok: boolean;
+  /** 服务端是否启用了鉴权（没设 `API_TOKEN` 时为 false，页面要转首次设置） */
+  enabled: boolean;
+  /** 这次请求是否已通过鉴权；`enabled` 为 false 时恒为 true */
+  authenticated: boolean;
+  /** 登录会话的有效期（天），与 Cookie 的 Max-Age 同源 */
+  days?: number;
+}
+
+/**
+ * 问服务端「我现在登录着吗」。
+ *
+ * 取代旧的「用候选凭据探 `/settings` + 再探一次错误凭据」两步：这里一次请求就能
+ * 分清三种状态（未开鉴权 / 已登录 / 未登录），且不需要页面持有凭据。
+ */
+export function fetchAuthSession(signal?: AbortSignal) {
+  return expectOk<AuthSession>('/auth/session', { signal });
+}
+
+export interface LoginResult {
+  ok: boolean;
+  enabled?: boolean;
+  /** 服务端没设登录凭据：任何输入都会「成功」，页面必须转首次设置页 */
+  authDisabled?: boolean;
+  days?: number;
+}
+
+/**
+ * 用候选凭据换一条登录会话（Cookie 里是服务端签发的令牌，不是凭据原文）。
+ *
+ * 比对与种 Cookie 是服务端的同一个动作（`/auth/login`），所以这里不再有
+ * 「校验通过了但没登录上」的中间态。401 由 `request()` 翻成 `UnauthorizedError`，
+ * 调用方据此显示「凭据无效」。
+ */
+export function login(token: string, signal?: AbortSignal): Promise<LoginResult> {
+  return expectOk<LoginResult>('/auth/login', {
+    method: 'POST',
+    body: { token },
+    signal,
+  });
+}
+
+/** 退出登录：让服务端清掉 Cookie（`Max-Age=0`） */
+export async function logout(signal?: AbortSignal): Promise<void> {
+  await expectOk<{ ok: boolean }>('/auth/logout', { method: 'POST', signal });
+}
+
+/* ---------- /channel ---------- */
+
+/**
+ * 音箱通道的五种状态。
+ *
+ * 合并成「未就绪」一种会让用户无从判断该补配置、该点启动、还是该看错误——
+ * 三种处境的下一步完全不同。
+ */
+export type ChannelState = 'unconfigured' | 'idle' | 'starting' | 'ready' | 'failed';
+
+export interface ChannelStatus {
+  state: ChannelState;
+  /** 缺配置时列出缺哪几项（只有名字） */
+  missing?: string[];
+  /** 最近一次启动失败的原因；成功后清空 */
+  error?: string;
+  /** 就绪时刻（毫秒时间戳） */
+  startedAt?: number;
+}
+
+interface ChannelResponse extends ChannelStatus {
+  ok: boolean;
+}
+
+/** 读通道状态；启动/重启进行中时也读它来显示进度 */
+export function fetchChannel(signal?: AbortSignal) {
+  return expectOk<ChannelStatus>('/channel', { signal });
+}
+
+/**
+ * 409：缺配置，压根没尝试启动。
+ *
+ * 下一步是去补配置，不是重试——所以单独一个错误类型，带着缺哪几项。
+ */
+export class ChannelNotConfiguredError extends ApiError {
+  readonly missing: string[];
+  constructor(message: string, missing: string[] = []) {
+    super(409, message);
+    this.name = 'ChannelNotConfiguredError';
+    this.missing = missing;
+  }
+}
+
+/**
+ * 启动或重启通道。
+ *
+ * `start` 是幂等的「确保在跑」（已就绪不重来、在途不排队）；`restart` 是显式换一次
+ * （先停旧轮询、按当前配置重新登录）。接口在登录完成前就返回 `starting`，页面据此
+ * 显示「启动中」并禁用按钮，而不是等一个可能几十秒的请求。
+ *
+ * 409 单独翻成 `ChannelNotConfiguredError`；其余失败照常抛 `ApiError`。
+ * 不走 `expectOk` 是因为它只留 message，而 409 的响应体里还有 `missing`，
+ * 页面要照着它逐项给入口。
+ */
+export async function startChannel(
+  mode: 'start' | 'restart' = 'start',
+  signal?: AbortSignal,
+): Promise<ChannelStatus> {
+  const { status, data } = await request<ChannelResponse>(`/channel/${mode}`, {
+    method: 'POST',
+    signal,
+  });
+  if (status === 409) {
+    throw new ChannelNotConfiguredError(
+      data?.error ?? '配置不完整，通道没有启动',
+      data?.missing ?? [],
+    );
+  }
+  if (status < 200 || status >= 300 || !data?.ok) {
+    throw new ApiError(status, data?.error ?? `请求失败（HTTP ${status}）`);
+  }
+  return data;
 }
 
 /* ---------- /ask、/say ---------- */
@@ -184,6 +343,13 @@ export interface AskResponse {
   answer: string;
   /** 本次是否真的让音箱朗读了 */
   spoke: boolean;
+  /**
+   * 本次请求的链路标识（design D9）。
+   *
+   * 成功与失败都带（服务端在响应体与 `X-Trace-Id` 头各放一份）。老版本服务端没有
+   * 这个字段，所以可选：页面拿到就渲染「查看本次调用」，拿不到就不渲染。
+   */
+  traceId?: string;
 }
 
 /**
@@ -199,6 +365,8 @@ export function ask(text: string, speak: boolean, signal?: AbortSignal) {
 export interface SayResponse {
   ok: boolean;
   spoke: string;
+  /** 本次播报请求的链路标识；老版本服务端没有 */
+  traceId?: string;
 }
 
 /** 让音箱播报一段文本 */
@@ -206,40 +374,9 @@ export function say(text: string, signal?: AbortSignal) {
   return expectOk<SayResponse>('/say', { method: 'POST', body: { text }, signal });
 }
 
-/* ---------- 登录校验 ---------- */
+/* ---------- 登录校验（已被 /auth/* 取代，保留类型供兼容） ---------- */
 
 export type TokenCheck = 'valid' | 'invalid' | 'auth-disabled';
-
-/**
- * 校验一个候选凭据。
- *
- * 用 `GET /settings`：它是受保护接口、幂等、无副作用，且在任何部署形态下都存在
- * （原先的 `/config` 已随运行期配置文件一并移除）。
- * `/health` 免鉴权不能用；`/say` 与 `/ask` 有副作用不能拿来试探（design D4）。
- *
- * **同时探测「服务未启用鉴权」**：服务端 `authorized()` 在 `API_TOKEN` 为空时对任何
- * 请求都返回 true。若只发真实凭据，此时任何输入都会「登录成功」，用户会误以为鉴权
- * 正在生效。所以这里再发一次故意错误的随机凭据——它若同样被放行，说明服务根本没设
- * `API_TOKEN`，登录页必须据此给出警告。
- */
-export async function checkToken(candidate: string): Promise<TokenCheck> {
-  try {
-    await expectOk<SettingsResponse>('/settings', { token: candidate });
-  } catch (error) {
-    if (error instanceof UnauthorizedError) return 'invalid';
-    throw error;
-  }
-
-  // 真实凭据通过了。用一份不可能正确的凭据再试一次：它也被放行就说明鉴权没开。
-  const probe = `invalid-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  try {
-    await expectOk<SettingsResponse>('/settings', { token: probe });
-    return 'auth-disabled';
-  } catch (error) {
-    if (error instanceof UnauthorizedError) return 'valid';
-    throw error;
-  }
-}
 
 /* ---------- /tools ---------- */
 
@@ -258,19 +395,53 @@ export interface ToolState {
   available: boolean;
   /** 不可用的具体原因；可用时没有这个字段 */
   reason?: string;
+  /**
+   * 参数声明：服务端工具 `describe(ctx).function.parameters` 的原样转交。
+   *
+   * 试调用表单只能靠它画——注册表里只有工具名，没有示例值，预填也只能来自声明
+   * 自带的 `default`。字段缺席表示服务端没能给出声明（`describe()` 抛错或形状不对），
+   * 与「空对象 = 不需要参数」是两件事。
+   */
+  params?: ToolParameters;
+}
+
+/**
+ * 一段 JSON Schema：控制台只解释其中会画成表单的部分。
+ *
+ * 保留 `[key: string]: unknown`：`enum`、`description`、`default` 这些键原样读，
+ * 将来服务端补了别的约束（例如 `minimum`）也不会因为类型没声明就被丢掉。
+ */
+export interface ToolParameters {
+  type?: string;
+  properties?: Record<string, ToolParamSchema>;
+  required?: string[];
+  [key: string]: unknown;
+}
+
+export interface ToolParamSchema {
+  type?: string;
+  description?: string;
+  default?: unknown;
+  enum?: unknown[];
+  [key: string]: unknown;
 }
 
 export interface ToolsResponse {
   ok: boolean;
+  /** `settings`（设置库）/ `env`（TOOLS_FILE 只读挂载）/ `legacy`（刚迁移过） */
   source?: string;
+  /** 只读挂载的路径；清单来自设置库时没有这项 */
   path?: string;
   hotReload?: boolean;
-  mtime?: string;
+  /** 库里没有覆盖、当前生效的就是镜像内置清单 */
+  builtin?: boolean;
   reloads?: number;
   lastReloadAt?: string;
   lastError?: string;
-  /** 启动时文件里的内容就用不上，当前生效的是内置清单 */
+  /** 启动时库里那份就用不上，当前生效的是内置清单 */
   fallback?: boolean;
+  /** 启动时从旧版 `/data/tools.yaml` 导入过一次清单 */
+  migratedFrom?: string | null;
   /** 当前清单原文：编辑抽屉直接用它预填，不必再取一次 */
   content?: string;
   /** 单条清单项：来源、位置、是否关闭、声明原文（表单靠它预填） */
@@ -351,8 +522,15 @@ export interface ToolEnvVar {
   name: string;
   configured: boolean;
   source: 'env' | 'store' | 'missing';
-  /** 掩码；未配置时没有。**绝不是完整值** */
+  /** 掩码；未配置或已回显明文时没有 */
   masked?: string;
+  /**
+   * 当前取值。仅在实例设了控制台登录凭据时回明文；否则为 `null`（只给掩码）。
+   *
+   * 与设置页的密钥同一条规则：门关着时任何能打开页面的人都等同管理员，不能把
+   * 取值交出去；门开着时登录者已通过校验，回明文才能核对有没有填错。
+   */
+  value?: string | null;
   inStore: boolean;
   /** 哪些工具的请求头引用了它 */
   tools: string[];
@@ -580,11 +758,17 @@ export interface SessionListResponse {
   offset?: number;
   /** 匹配的会话总数，不受分页影响 */
   total?: number;
+  /**
+   * 生效的静默阈值（秒），与服务的 `memory.distill.silenceSeconds` 同源。
+   *
+   * 页面的空态说明要写「超过多久算分段」——写死一个「默认 60 秒」会在改过设置后
+   * 变成假话。老版本服务端没有这个字段，读取方按「未知」处理。
+   */
+  silenceSeconds?: number;
   sessions?: SessionRow[];
 }
 
-/** 会话里的一轮，按时间正序 */
-export interface SessionTurn {
+/** 会话里的一轮，按时间正序 */ export interface SessionTurn {
   ts: number;
   role: 'user' | 'assistant';
   text: string;
@@ -652,6 +836,14 @@ export interface RequestStep {
 /** 一次请求的结局。`interrupted` 是「被中途打断」，既不是成功也不是报错。 */
 export type RequestOutcome = 'ok' | 'failed' | 'interrupted';
 
+/**
+ * 一次请求从哪进的门。
+ *
+ * `http` 覆盖 `/api/ask` 与调试页提问（同一个接口）；`voice` 是音箱直接说话那一轮。
+ * 老版本服务端没有这个字段，按 `http` 处理。
+ */
+export type RequestSource = 'http' | 'voice';
+
 /** 列表里的一行：不带分段，分段是详情的活 */
 export interface RequestRow {
   traceId: string;
@@ -660,6 +852,12 @@ export interface RequestRow {
   durationMs: number;
   /** 该请求时段内**真实发生**的调用（回查 `tool_calls` 得出，不是从文本推断） */
   tools: string[];
+  /** 入口；老版本服务端没有这个字段，页面按「接口」处理 */
+  source?: RequestSource;
+  /** 用户原话摘要（最多 200 字符）；老版本服务端没有，页面如实标注 */
+  question?: string;
+  /** 最终回答摘要（最多 200 字符）；保留小爱原生回答时是它的原话 */
+  answer?: string;
   error?: string;
 }
 
@@ -711,6 +909,102 @@ export function fetchRequest(traceId: string, signal?: AbortSignal) {
   return expectOk<RequestDetailResponse>(`/requests/${encodeURIComponent(traceId)}`, { signal });
 }
 
+/* ---------- /requests/:traceId/context ---------- */
+
+/**
+ * 上下文里的一段：模型输入输出、工具调用、规则判定、最终回答各是一条。
+ *
+ * `kind` 是固定英文键，中文名由页面映射：键进了库，改了会破坏已有记录。
+ */
+export interface RequestContextSegment {
+  seq: number;
+  kind: 'question' | 'rule' | 'input' | 'output' | 'tool' | 'answer';
+  /** 这一段的用途，例如「首次模型输入」「工具注入后的模型输入」 */
+  label: string;
+  /** 模型名、阶段、工具名、完整入参等结构化信息 */
+  meta: Record<string, unknown>;
+  /** 截断前的原始长度 */
+  chars: number;
+  /** 是否在写入时被截断（页面要标注，否则会以为提示词就这么短） */
+  truncated: boolean;
+  body: string;
+  ts: number;
+}
+
+export interface RequestContextResponse {
+  ok: boolean;
+  /**
+   * 采集关闭或存储不可用。此时没有 `segments`，只有 `reason`。
+   *
+   * 与「这一段没有上下文」（`kind: 'none'`）必须分开：前者要去改开关或修存储，
+   * 后者是这条链路本来就没有。
+   */
+  disabled?: boolean;
+  /** `disabled` 时为什么不可用（开关名，或存储故障说明） */
+  reason?: string;
+  /** 200 但没有段落时的状态 */
+  kind?: 'ok' | 'none';
+  traceId?: string;
+  segments?: RequestContextSegment[];
+}
+
+/**
+ * 读一条链路的上下文。
+ *
+ * 410（已超出保留范围）与 404（没有这条链路）不在这里吞掉：页面要按状态码给
+ * 不同的下一步——调大保留次数，还是核对标识。`expectOk` 把它们抛成 `ApiError`，
+ * 而 `disabled` / `kind: 'none'` 是 200 的业务结果，原样返回给页面。
+ */
+export function fetchRequestContext(traceId: string, signal?: AbortSignal) {
+  return expectOk<RequestContextResponse>(`/requests/${encodeURIComponent(traceId)}/context`, {
+    signal,
+  });
+}
+
+export interface RequestContextDeleteResponse {
+  ok: boolean;
+  /** 删掉的段落数；删一条本来就没有的链路时为 0，`kind` 说明它属于哪种「没有」 */
+  removed: number;
+  kind?: 'ok' | 'none' | 'evicted' | 'unavailable';
+}
+
+/** 删除一条链路的上下文；链路摘要（`/requests`）不受影响 */
+export function deleteRequestContext(traceId: string, signal?: AbortSignal) {
+  return expectOk<RequestContextDeleteResponse>(
+    `/requests/${encodeURIComponent(traceId)}/context`,
+    { method: 'DELETE', signal },
+  );
+}
+
+export interface RequestContextClearResponse {
+  ok: boolean;
+  /** 清掉的链路数（不是段落数）；`GET` 预检时不存在 */
+  removed?: number;
+  note?: string;
+  /** `GET /requests/contexts` 的预检结果：现在共有多少条链路的上下文 */
+  traces?: number;
+  disabled?: boolean;
+  reason?: string;
+}
+
+/**
+ * 清空前的预检：现在共有多少条链路的上下文。
+ *
+ * 少了这一步，「清空全部」就只能写一句「会清掉全部」，用户无法据此决定是现在就清、
+ * 还是先只删某一条。数量由服务端算，页面不拿列表长度去猜（列表是分页的）。
+ */
+export function countRequestContexts(signal?: AbortSignal) {
+  return expectOk<RequestContextClearResponse>('/requests/contexts', { signal });
+}
+
+/** 清空所有链路的上下文；返回清掉了几条链路，页面用它如实回报 */
+export function clearRequestContexts(signal?: AbortSignal) {
+  return expectOk<RequestContextClearResponse>('/requests/contexts', {
+    method: 'DELETE',
+    signal,
+  });
+}
+
 /**
  * 记忆统计。
  *
@@ -742,6 +1036,13 @@ export interface MemoryStats {
   layers?: { episode: boolean; facts: boolean; turns: boolean };
   /** 记忆库所在目录 */
   dir?: string;
+  /**
+   * 生效的恢复窗口（秒），与 `memory.ttlSeconds` 同源。
+   *
+   * 工作记忆区说明「重启后只接回多久以内的内容」，这个数可热改——写死「默认 10 分钟」
+   * 会在改过设置后变成假话。老版本服务端没有这个字段，读取方按「未知」处理。
+   */
+  ttlSeconds?: number;
 }
 
 /** 一条长期事实；`history` 是被替换掉的旧值，按时间正序 */
@@ -880,16 +1181,43 @@ export interface SettingsField {
   /** `instant-interrupts` 必有的后果说明 */
   interrupt?: string;
   options?: string[];
+  /** 枚举项的中文显示名；缺省按原值显示 */
+  optionLabels?: Record<string, string>;
   min?: number;
   max?: number;
   unit?: string;
   cappedBy?: number;
   /** 词表类：代码内置清单，页面用它回填与「改为默认」 */
   defaults?: string[];
+  /**
+   * 这项配置属于哪些工具（工具清单里的 `name`）。
+   *
+   * 空数组 = 平台项，留在设置页；非空由工具页按「工具 → 展开面板」渲染。共用字段
+   * （高德 Key 同时属于三条工具）在多个面板出现，面板按长度补一句「共用同一个值」。
+   */
+  tools: string[];
+  /**
+   * 保存后还要点「启动通道」才生效。
+   *
+   * 与 `level: 'restart'` 分开：这一档不需要重启进程，只要按下启动/重启通道——
+   * 文案若写成「要重启服务」，用户会去重建 Pod。
+   */
+  needsChannelRestart?: boolean;
+  /**
+   * 存密钥表但**不是秘密**的项（模型地址）：`value` 会回显当前值，输入框预填。
+   *
+   * 其余 `secret` 项在实例设了登录凭据时也回明文（同一套预填逻辑）；没设时只回
+   * 掩码、输入框留空。两种情况都由服务端 `value` 是否为字符串决定，前端不另判。
+   */
+  revealValue?: boolean;
 
-  /** 当前值；密钥类是 `null`（能登录控制台不等于能拿走所有 Key） */
+  /**
+   * 当前值；密钥类在门关着时是 `null`（实例没设登录凭据 = 谁都能打开页面）。
+   *
+   * 门开着时密钥也回明文：页面要预填出来供核对，不然打错一位只能等 401 才发现。
+   */
   value: unknown;
-  /** 密钥类的掩码，只留末四位 */
+  /** 密钥类的掩码，只留末四位；回显明文时不给 */
   masked?: string;
   /** 密钥类：配没配 */
   configured?: boolean;
@@ -907,7 +1235,6 @@ export interface SettingsField {
 export interface SettingsGroup {
   id: string;
   title: string;
-  desc: string;
 }
 
 export interface SettingsResponse {
@@ -947,7 +1274,10 @@ export interface SettingsItemResult {
 export interface SaveSettingsBody {
   /** 点分路径 → 新值 */
   set?: Record<string, unknown>;
-  /** 要恢复默认值的路径（删掉库内那一行，或清掉库内密钥） */
+  /**
+   * 要删掉库内那一行的路径。页面已经没有单项重置入口，所以正常流程不发这个字段；
+   * 保留在类型里是因为服务端仍支持它（设置库排障时可用 API 直接清项）。
+   */
   unset?: string[];
   /** `GET` 拿到的 `config.revision`：不一致时服务端返回 409 */
   revision?: number;
@@ -978,4 +1308,33 @@ export function fetchSettings(signal?: AbortSignal) {
  */
 export function saveSettings(body: SaveSettingsBody, signal?: AbortSignal) {
   return expectOk<SaveSettingsResponse>('/settings', { method: 'POST', body, signal });
+}
+
+/* ---------- /models ---------- */
+
+/**
+ * 「获取模型」的结果。
+ *
+ * 失败也走 200（除了地址/Key 还没配置的 409）：供应商不支持 `/models`、Key 被拒、
+ * 超时——这些都不该让页面卡住，模型名本来就能手填。所以页面按 `ok` 分流，而不是
+ * 靠异常。
+ */
+export interface ModelListResponse {
+  ok: boolean;
+  models?: string[];
+  /** 机器原因码，页面不需要按它分支，但排障时有用 */
+  reason?: string;
+  /** 已经翻译好的人话；页面直接显示这一句 */
+  error?: string;
+  /** 上游 HTTP 状态（有的话） */
+  status?: number;
+}
+
+/**
+ * 让服务端用它当前生效的「模型请求地址 + Key」列出可用模型。
+ *
+ * 页面不直接请求供应商：Key 从不进入页面，且供应商基本不给控制台地址发 CORS 头。
+ */
+export function fetchModels(signal?: AbortSignal) {
+  return expectOk<ModelListResponse>('/models', { signal });
 }
