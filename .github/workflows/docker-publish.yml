@@ -97,10 +97,12 @@ jobs:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           echo "$TAGS"
-          for want in "$VERSION" "$MAJOR_MINOR"; do
+          # 取出每个 tag 行的最后一段（去掉 registry/repo 前缀），逐字比较
+          HAVE=$(printf '%s\n' "$TAGS" | sed 's/.*[:/]//')
+          for want in "$VERSION" "$MAJOR_MINOR" latest; do
             if [ -z "$want" ]; then continue; fi
-            if ! printf '%s\n' "$TAGS" | grep -qE "[:/]${want}\$"; then
-              echo "::error::正式发布没有生成 :${want} 标签（期望 $VERSION + $MAJOR_MINOR）。"
+            if ! printf '%s\n' "$HAVE" | grep -qxF "$want"; then
+              echo "::error::正式发布没有生成 :${want} 标签（期望 $VERSION + $MAJOR_MINOR + latest）。"
               echo "::error::检查 tags 块里的 enable 条件——被调用方不能用 github.event_name 判断，见 rules §5"
               exit 1
             fi

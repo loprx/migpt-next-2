@@ -229,6 +229,18 @@ test('卫语句：正式发布出了版本标签就放行（含只有主次版�
   assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '', TAGS: good }), 0);
 });
 
+test('卫语句：按完整标签名比较，缺 0.2 时不会被 0.2.0 蒙混过关', () => {
+  // 最容易写坏的卫语句：用子串匹配（`grep -qF 0.2`）或未转义的正则。这样就
+  // 只有 0.2.0 而缺 0.2 的情况会误判为通过。
+  const missingMajorMinor = ['ghcr.io/loprx/migpt-next-2:0.2.0', 'ghcr.io/loprx/migpt-next-2:latest'].join('\n');
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.2', TAGS: missingMajorMinor }), 1);
+});
+
+test('卫语句：latest 也算正式发布必须产出的标签', () => {
+  const noLatest = ['ghcr.io/loprx/migpt-next-2:0.2', 'ghcr.io/loprx/migpt-next-2:0.2.0'].join('\n');
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.2', TAGS: noLatest }), 1);
+});
+
 test('卫语句：复现 v0.2.0 事故（只有 edge + sha）必须失败', () => {
   assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.2', TAGS: likeV020Accident }), 1);
 });
