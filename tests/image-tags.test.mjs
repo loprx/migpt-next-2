@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -177,4 +178,62 @@ test("tag 启用条件不用 github.event_name == 'workflow_call' 判断调用�
     !/github\.event_name\s*==\s*'workflow_call'/.test(tagsBlock()),
     "tags 块不能用 `github.event_name == 'workflow_call'` 判断是否被 release.yml 调用",
   );
+});
+
+/* ---------- 发布前的卫语句 ---------- */
+
+/**
+ * 上一层的教训：标签算漏了，job 仍然「成功」。所以正式发布前要再验一遍
+ * `steps.meta.outputs.tags` 里真的有本次版本号——把「静默少标签」变成失败。
+ *
+ * 这里不只断言它存在，还把那段 shell 抠出来真跑四个场景，防止条件被改坏后
+ * 卫语句变成摆设（拼错变量名、gate 写成 `inputs.version == 'never'` 之类）。
+ */
+function guardRun() {
+  const lines = src.split('\n');
+  const start = lines.findIndex((line) => /name:\s*校验正式发布/.test(line));
+  assert.notEqual(start, -1, '缺少「校验正式发布确实生成了版本标签」这一步');
+  const runAt = lines.findIndex((line, index) => index > start && /^\s+run:\s*\|/.test(line));
+  assert.notEqual(runAt, -1, '校验步骤没有 run: | 脚本');
+  const indent = lines[runAt].match(/^\s*/)[0].length;
+  const body = [];
+  for (const line of lines.slice(runAt + 1)) {
+    if (line.trim() !== '' && line.match(/^\s*/)[0].length <= indent) break;
+    body.push(line);
+  }
+  const script = body.map((line) => line.slice(Math.min(...body.map((b) => b.match(/^\s*/)[0].length)))).join('\n');
+
+  // gate 也得在：没被 `inputs.version != ''` 限制住，快测会误报
+  const head = lines.slice(start, runAt).join('\n');
+  assert.match(head, /if:\s*inputs\.version != ''/, '校验只应在正式发布时执行');
+  return script;
+}
+
+const good = [
+  'ghcr.io/loprx/migpt-next-2:0.2',
+  'ghcr.io/loprx/migpt-next-2:0.2.0',
+  'ghcr.io/loprx/migpt-next-2:latest',
+  'ghcr.io/loprx/migpt-next-2:sha-2ad4026',
+].join('\n');
+const likeV020Accident = ['ghcr.io/loprx/migpt-next-2:edge', 'ghcr.io/loprx/migpt-next-2:sha-2ad4026'].join('\n');
+
+function guardExit(env) {
+  return spawnSync('bash', ['-c', guardRun()], {
+    env: { PATH: process.env.PATH, ...env },
+    encoding: 'utf8',
+  }).status;
+}
+
+test('卫语句：正式发布出了版本标签就放行（含只有主次版本的情况）', () => {
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.2', TAGS: good }), 0);
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '', TAGS: good }), 0);
+});
+
+test('卫语句：复现 v0.2.0 事故（只有 edge + sha）必须失败', () => {
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.2', TAGS: likeV020Accident }), 1);
+});
+
+test('卫语句：版本号对不上也必须失败', () => {
+  assert.equal(guardExit({ VERSION: '1.0.0', MAJOR_MINOR: '1.0', TAGS: good }), 1);
+  assert.equal(guardExit({ VERSION: '0.2.0', MAJOR_MINOR: '0.3', TAGS: good }), 1);
 });
