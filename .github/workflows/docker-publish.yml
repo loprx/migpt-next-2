@@ -71,10 +71,10 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
-            type=raw,value=${{ github.event.inputs.tag || 'edge' }},enable=${{ github.event_name == 'workflow_dispatch' }}
-            type=raw,value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_call' }}
-            type=raw,value=${{ inputs.version_major_minor }},enable=${{ github.event_name == 'workflow_call' && inputs.version_major_minor != '' }}
-            type=raw,value=latest,enable=${{ github.event_name == 'workflow_call' }}
+            type=raw,value=${{ github.event.inputs.tag || 'edge' }},enable=${{ inputs.version == '' && github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=raw,value=${{ inputs.version_major_minor }},enable=${{ inputs.version_major_minor != '' }}
+            type=raw,value=latest,enable=${{ inputs.version != '' }}
             type=sha,format=short,prefix=sha-
           labels: |
             org.opencontainers.image.title=MiGPT-Next 增强版
@@ -86,6 +86,27 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # v0.2.0 的教训：tag 规则写错时 job 照样「成功」，只是少了版本标签。
+      # 正式发布必须真的产出本次版本号，否则立刻失败——别让缺标签看起来像正常。
+      - name: 校验正式发布确实生成了版本标签
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+          MAJOR_MINOR: ${{ inputs.version_major_minor }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          echo "$TAGS"
+          # 取出每个 tag 行的最后一段（去掉 registry/repo 前缀），逐字比较
+          HAVE=$(printf '%s\n' "$TAGS" | sed 's/.*[:/]//')
+          for want in "$VERSION" "$MAJOR_MINOR" latest; do
+            if [ -z "$want" ]; then continue; fi
+            if ! printf '%s\n' "$HAVE" | grep -qxF "$want"; then
+              echo "::error::正式发布没有生成 :${want} 标签（期望 $VERSION + $MAJOR_MINOR + latest）。"
+              echo "::error::检查 tags 块里的 enable 条件——被调用方不能用 github.event_name 判断，见 rules §5"
+              exit 1
+            fi
+          done
 
       - name: 准备 QEMU（构建 arm64 需要）
         uses: docker/setup-qemu-action@v3
