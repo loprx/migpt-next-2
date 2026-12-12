@@ -148,6 +148,7 @@ test('语音入口产生采集记录：分段、原话、回答都在，结局�
       capture.steps.some((step) => step.name === 'receive'),
       '收到请求这一段必须有',
     );
+    assert.equal(capture.steps[0]?.detail, '原生答复为空，交给 MiGPT');
     assert.deepEqual(capture.calls[0], ['question', '合肥今天堵车吗'], '用户原话要进来');
     /**
      * 用户听到的那句话必须落进记录：只记原话不记回答，请求记录页就只回答得了
@@ -193,6 +194,7 @@ test('保留小爱原生回答时：记为成功，回答来自小爱而不是�
     assert.equal(calls.filter((call) => call[0] === 'askAI').length, 0);
     const capture = captures[0];
     assert.ok(capture, '即使没走外接模型，这一声也要留痕');
+    assert.equal(capture.steps[0]?.detail, '保留小爱原生答复。小爱原话：今天是星期六');
     /**
      * 这一轮确实答上了，只是答的人是小爱。记为 `ok` 而不是「被中断」：
      * 后者在列表里看起来像出了问题，而正常的语音唤醒恰恰就是这种形态。

@@ -1418,7 +1418,6 @@ export function createConfig(
         let answered = false;
         /** 这一轮是否真的调了外接模型；小爱原生回答时不该出现「模型作答」分段 */
         let usedModel = false;
-        capture?.step('receive', { durationMs: 0 });
         capture?.question(msg.text);
         try {
           const xiaoAIAnswer =
@@ -1431,12 +1430,21 @@ export function createConfig(
            * 用户听到的是随口一个数字。所以先判设备意图：命中就照常往下走 LLM。
            */
           const deviceQuery = settings.openai.homeDevice.enabled && !!detectDeviceQuery(msg.text);
+          const nativeFailure = isXiaoAIAnswerFailure(xiaoAIAnswer);
+          let routeReason = '保留小爱原生答复';
+          if (deviceQuery) routeReason = '设备查询，交给 MiGPT';
+          else if (!xiaoAIAnswer) routeReason = '原生答复为空，交给 MiGPT';
+          else if (nativeFailure) routeReason = '原生答复命中失败话术，交给 MiGPT';
+          capture?.step('receive', {
+            durationMs: 0,
+            detail: xiaoAIAnswer ? `${routeReason}。小爱原话：${xiaoAIAnswer}` : routeReason,
+          });
           if (deviceQuery) {
             log.info('设备相关问法，跳过小爱原生回答', {
               text: msg.text,
               nativeAnswer: xiaoAIAnswer || undefined,
             });
-          } else if (xiaoAIAnswer && !isXiaoAIAnswerFailure(xiaoAIAnswer)) {
+          } else if (xiaoAIAnswer && !nativeFailure) {
             log.info('保留小爱原生回答', { answer: xiaoAIAnswer });
             /**
              * 小爱自己答上了：这一轮没有走外接模型，但用户确实听到了一句回答。
